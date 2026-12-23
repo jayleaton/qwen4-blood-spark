@@ -179,6 +179,16 @@ __device__ __forceinline__ void mma_f16_m16n8k16(float (&d)[4], const uint32_t (
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
+// Row 0..7 only (M <= 8 / M=1) FP16 Tensor Core MMA: half the accumulator regs (2 vs 4), zero H2F!
+__device__ __forceinline__ void mma_f16_m16n8k16_m8(float (&d)[2], uint32_t a0, uint32_t a2, const uint32_t (&b)[2]) {
+    float z2 = 0.0f, z3 = 0.0f;
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%10,%11};\n"
+        : "+f"(d[0]), "+f"(d[1]), "=f"(z2), "=f"(z3)
+        : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b[0]), "r"(b[1]), "f"(0.0f), "f"(0.0f));
+}
+
 __device__ __forceinline__ void mma_bf16_m16n8k16(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "

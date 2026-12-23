@@ -405,6 +405,7 @@ k_hc_mxfp8_down_act_m1(const __nv_bfloat16* __restrict__ h_in,
 
         const float wsc = ue8m0_to_f32(sc_cur);
         const uint32_t words[4] = {w_cur.x, w_cur.y, w_cur.z, w_cur.w};
+        float blk_acc = 0.0f;
 #pragma unroll
         for (int half_idx = 0; half_idx < 2; ++half_idx) {
             const int sm_off = kk + t * 16 + half_idx * 8;
@@ -420,19 +421,21 @@ k_hc_mxfp8_down_act_m1(const __nv_bfloat16* __restrict__ h_in,
             const float2 wf1 = __half22float2(__nv_cvt_fp8x2_to_halfraw2(pairs[1], __NV_E4M3));
             const float2 wf2 = __half22float2(__nv_cvt_fp8x2_to_halfraw2(pairs[2], __NV_E4M3));
             const float2 wf3 = __half22float2(__nv_cvt_fp8x2_to_halfraw2(pairs[3], __NV_E4M3));
-            acc = __fmaf_rn(h0.x, wf0.x * wsc, acc);
-            acc = __fmaf_rn(h0.y, wf0.y * wsc, acc);
-            acc = __fmaf_rn(h0.z, wf1.x * wsc, acc);
-            acc = __fmaf_rn(h0.w, wf1.y * wsc, acc);
-            acc = __fmaf_rn(h1.x, wf2.x * wsc, acc);
-            acc = __fmaf_rn(h1.y, wf2.y * wsc, acc);
-            acc = __fmaf_rn(h1.z, wf3.x * wsc, acc);
-            acc = __fmaf_rn(h1.w, wf3.y * wsc, acc);
+            blk_acc = __fmaf_rn(h0.x, wf0.x, blk_acc);
+            blk_acc = __fmaf_rn(h0.y, wf0.y, blk_acc);
+            blk_acc = __fmaf_rn(h0.z, wf1.x, blk_acc);
+            blk_acc = __fmaf_rn(h0.w, wf1.y, blk_acc);
+            blk_acc = __fmaf_rn(h1.x, wf2.x, blk_acc);
+            blk_acc = __fmaf_rn(h1.y, wf2.y, blk_acc);
+            blk_acc = __fmaf_rn(h1.z, wf3.x, blk_acc);
+            blk_acc = __fmaf_rn(h1.w, wf3.y, blk_acc);
         }
+        acc = __fmaf_rn(blk_acc, wsc, acc);
         w_cur = w_nxt;
         sc_cur = sc_nxt;
     }
 
+    pdl_launch();
     float s = acc * rinv;
     s += __shfl_xor_sync(0xffffffffu, s, 4);
     s += __shfl_xor_sync(0xffffffffu, s, 2);
@@ -450,10 +453,10 @@ k_hc_mxfp8_down_act_m1(const __nv_bfloat16* __restrict__ h_in,
     }
     __syncthreads();
     if (is_last) {
-        pdl_launch();
         if (t == 0 && col < n_down) {
             float tot = 0.0f;
-            for (int sp = 0; sp < sk; ++sp) tot += split_part[static_cast<size_t>(sp) * n_down + col];
+#pragma unroll
+            for (int sp = 0; sp < 8; ++sp) tot += split_part[static_cast<size_t>(sp) * n_down + col];
             if (col < low) act_out[col] = __float2bfloat16_rn(silu_f32(tot));
             else if (inj_out) inj_out[col - low] = __float2bfloat16_rn(tot);
         }

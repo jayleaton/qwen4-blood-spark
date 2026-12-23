@@ -76,32 +76,30 @@ __device__ __forceinline__ void warp_softmax_topk(const float* __restrict__ row_
     }
 }
 
-// Single-launch fused M=1 MoE Router: EXACT 48 CTAs (1.00 wave on GB10 48 SMs!), 4 warps (128t):
-//   - Loads x[2048] ONCE into 4 KiB SMEM per CTA (5.3x less x traffic vs 256 CTAs!)
-//   - Each CTA processes 5-6 experts across 4 K-warps (512 K-elems/warp) with 2-ahead weight prefetch
-//   - Only 48 CTAs touch g_router_done (5.3x less atomic contention!); 48th CTA runs softmax+top-K!
-__global__ void __launch_bounds__(128, 4)
+// Single-launch fused M=1 MoE Router: 64 CTAs (exact 4 experts/CTA for E=256, 0% imbalance!), 4 warps (128t):
+//   - Holds entire warp slice of x[512] (16 floats/lane) IN REGISTERS -> ZERO x_s SMEM, ZERO pre-loop barrier!
+//   - Each CTA processes exact 4 experts across 4 K-warps (512 K-elems/warp) with 2-ahead weight prefetch
+//   - Last arriving CTA runs warp_softmax_topk!
+__global__ void __launch_bounds__(128, 6)
 k_moe_route_fused_m1(const __nv_bfloat16* __restrict__ x,
                      const half* __restrict__ w,
                      float* __restrict__ logits,
                      int32_t* __restrict__ expert_ids,
                      float* __restrict__ expert_wts,
                      int k, int E, int topk, int norm_topk, uint32_t flags) {
-    __shared__ __align__(16) __nv_bfloat16 x_s[2048];  // 4,096 B (fits K=2048!)
     __shared__ float w_part[6][4];
     __shared__ int is_last;
 
     const int n_ctas = static_cast<int>(gridDim.x);
     const int bid    = static_cast<int>(blockIdx.x);
     const int e_start = (E * bid) / n_ctas;
-    const int e_end   = (E * (bid + 1)) / n_ctas;  // <= 6 experts/CTA for E=256, grid=48!
+    const int e_end   = (E * (bid + 1)) / n_ctas;  // exact 4 experts/CTA for E=256, grid=64!
     const int n_exp   = e_end - e_start;
 
     const int tid  = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;   // 0..3 -> splits K into 4 quarters (512 each = 2 uint4/lane!)
+    const int warp = tid >> 5;   // 0..3 -> splits K=2048 into 4 quarters (512 each = 2 uint4/lane!)
     const int lane = tid & 31;
-    const int q_k  = k >> 2;
-    const int k0   = warp * q_k;
+    const int k0   = warp * 512;
 
     const uint64_t pol = (flags & Q4_FLAG_EVICT_FIRST) ? l2_evict_first_pol() : 0ull;
     auto ld_w = [&](int e, int kk) -> uint4 {
@@ -109,46 +107,40 @@ k_moe_route_fused_m1(const __nv_bfloat16* __restrict__ x,
         return (flags & Q4_FLAG_EVICT_FIRST) ? ld_v4_evict(wp, pol) : __ldg(reinterpret_cast<const uint4*>(wp));
     };
 
-    // Weight-first PDL: prefetch first expert's weights BEFORE pdl_wait()!
+    // Weight-first PDL: prefetch first expert's 2 uint4 weights BEFORE pdl_wait()!
     uint4 w_p0 = (n_exp > 0) ? ld_w(e_start, k0) : make_uint4(0u, 0u, 0u, 0u);
-    uint4 w_p1 = (n_exp > 0 && q_k > 256) ? ld_w(e_start, k0 + 256) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 w_p1 = (n_exp > 0) ? ld_w(e_start, k0 + 256) : make_uint4(0u, 0u, 0u, 0u);
     pdl_wait();
 
-    // Load entire x[0..k-1] ONCE into SMEM (2 uint4s/thread for k=2048)
-    for (int i = tid; i < (k >> 3); i += 128) {
-        *reinterpret_cast<uint4*>(&x_s[i * 8]) = __ldg(reinterpret_cast<const uint4*>(x + i * 8));
+    // Load this lane's 16 BF16 elements of x ONCE directly into registers (ZERO SMEM, ZERO barrier!)
+    const uint4 xu0 = __ldg(reinterpret_cast<const uint4*>(x + k0 + lane * 8));
+    const uint4 xu1 = __ldg(reinterpret_cast<const uint4*>(x + k0 + 256 + lane * 8));
+    const uint32_t xr0[4] = {xu0.x, xu0.y, xu0.z, xu0.w};
+    const uint32_t xr1[4] = {xu1.x, xu1.y, xu1.z, xu1.w};
+    float2 xf0[4], xf1[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        xf0[j] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xr0[j]));
+        xf1[j] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xr1[j]));
     }
-    __syncthreads();
 
-    // Preload this warp's x slice into registers if q_k == 512 (2 uint4s = 16 bf16 = 16 floats/lane!)
     for (int ei = 0; ei < n_exp; ++ei) {
         const int e = e_start + ei;
-        float acc = 0.0f;
-        for (int off_k = 0; off_k < q_k; off_k += 256) {
-            const int kk = k0 + off_k;
-            uint4 w_nxt;
-            if (off_k + 512 < q_k) {
-                w_nxt = ld_w(e, kk + 512);
-            } else if (ei + 1 < n_exp && off_k + 256 >= q_k) {
-                w_nxt = ld_w(e + 1, k0 + 256);
-            } else if (ei + 1 < n_exp) {
-                w_nxt = ld_w(e + 1, k0);
-            } else {
-                w_nxt = make_uint4(0u, 0u, 0u, 0u);
-            }
+        uint4 w_n0 = (ei + 1 < n_exp) ? ld_w(e + 1, k0) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 w_n1 = (ei + 1 < n_exp) ? ld_w(e + 1, k0 + 256) : make_uint4(0u, 0u, 0u, 0u);
 
-            const uint4 xr = *reinterpret_cast<const uint4*>(&x_s[kk + lane * 8]);
-            const uint32_t wraw[4] = {w_p0.x, w_p0.y, w_p0.z, w_p0.w};
-            const uint32_t xraw[4] = {xr.x, xr.y, xr.z, xr.w};
+        float acc = 0.0f;
+        const uint32_t wraw0[4] = {w_p0.x, w_p0.y, w_p0.z, w_p0.w};
+        const uint32_t wraw1[4] = {w_p1.x, w_p1.y, w_p1.z, w_p1.w};
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float2 wf = __half22float2(*reinterpret_cast<const half2*>(&wraw[j]));
-                const float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xraw[j]));
-                acc = __fmaf_rn(xf.x, wf.x, __fmaf_rn(xf.y, wf.y, acc));
-            }
-            w_p0 = w_p1;
-            w_p1 = w_nxt;
+        for (int j = 0; j < 4; ++j) {
+            const float2 wf0 = __half22float2(*reinterpret_cast<const half2*>(&wraw0[j]));
+            const float2 wf1 = __half22float2(*reinterpret_cast<const half2*>(&wraw1[j]));
+            acc = __fmaf_rn(xf0[j].x, wf0.x, __fmaf_rn(xf0[j].y, wf0.y, acc));
+            acc = __fmaf_rn(xf1[j].x, wf1.x, __fmaf_rn(xf1[j].y, wf1.y, acc));
         }
+        w_p0 = w_n0;
+        w_p1 = w_n1;
 #pragma unroll
         for (int sh = 16; sh > 0; sh >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, sh);
         if (lane == 0) w_part[ei][warp] = acc;
@@ -440,7 +432,7 @@ k_moe_softmax_topk(const float* __restrict__ logits,
 // ============================================================================
 
 template <int K2>
-__global__ void __launch_bounds__(128, 3)
+__global__ void __launch_bounds__(128, 4)
 k_moe_exl3_gate_up_swiglu(const __nv_bfloat16* __restrict__ x,
                           const int32_t* __restrict__ expert_ids,
                           const uint32_t* __restrict__ gate_t,
@@ -460,10 +452,6 @@ k_moe_exl3_gate_up_swiglu(const __nv_bfloat16* __restrict__ x,
     constexpr int STEP_W = 8 * TW;               // 256 for K2=8, 384 for K2=12
     constexpr int V4_PER_LANE = STEP_W / 128;    // 2 for K2=8, 3 for K2=12
 
-    // SMEM layout:
-    //   w_smem[4][STEP_W] u32 (4,096 B for K2=8; 6,144 B for K2=12)
-    //   xh_g[2][128] f16 + xh_u[2][128] f16 (1,024 B double-buffered -> 1 barrier/super-step!)
-    //   red[4][128] f32 (2,048 B, aliased with w_smem after loop)
     extern __shared__ __align__(128) uint8_t smem_raw[];
     __shared__ int is_last;
 
@@ -503,18 +491,17 @@ k_moe_exl3_gate_up_swiglu(const __nv_bfloat16* __restrict__ x,
     const int ks1 = (k_supers * (split + 1)) / sk;
     const uint64_t pol = (flags & Q4_FLAG_EVICT_FIRST) ? l2_evict_first_pol() : 0ull;
 
-    float acc[8][2][4];
+    // Half-reg Tensor Core HMMA accumulators (32 regs vs 64, ZERO H2F conversions!)
+    float acc[8][2][2];
 #pragma unroll
-    for (int i = 0; i < 8; ++i)
-#pragma unroll
-        for (int h = 0; h < 2; ++h)
-#pragma unroll
-            for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        acc[i][0][0] = 0.0f; acc[i][0][1] = 0.0f;
+        acc[i][1][0] = 0.0f; acc[i][1][1] = 0.0f;
+    }
 
     uint32_t* my_w = w_smem + warp * STEP_W;
     const half* xh_base = is_up ? xh_u : xh_g;
 
-    // Cross-super-step weight prefetch (pipelines ks -> ks+1 seamlessly!)
     uint4 pref_w[V4_PER_LANE];
     if (ks0 < ks1) {
         const uint32_t* src = t_ptr + static_cast<size_t>(ks0 * 8 + w_loc) * stride_k;
@@ -528,7 +515,6 @@ k_moe_exl3_gate_up_swiglu(const __nv_bfloat16* __restrict__ x,
 
     const bool pre_rot = ((ks1 - ks0) <= 4);
     if (pre_rot) {
-        // Both warps per branch pre-rotate all (ks1-ks0 <= 4) super-steps ONCE -> 1 barrier total!
         const half* suh_ptr = is_up ? (up_suh + static_cast<size_t>(e) * k) : (gate_suh + static_cast<size_t>(e) * k);
         half* xh_dst = is_up ? xh_u : xh_g;
         for (int s_off = w_loc; s_off < (ks1 - ks0); s_off += 2) {
@@ -549,7 +535,6 @@ k_moe_exl3_gate_up_swiglu(const __nv_bfloat16* __restrict__ x,
     for (int ks = ks0; ks < ks1; ++ks) {
         const int buf = pre_rot ? (ks - ks0) : ((ks - ks0) & 1);
         if (!pre_rot) {
-            // Warps 0 and 2 rotate x*suh_g and x*suh_u into alternating SMEM buffer (1 barrier/super-step!)
             if (w_loc == 0) {
                 const int k_base = ks * 128 + 4 * lane;
                 float xv[4], sc[4];
@@ -588,12 +573,9 @@ k_moe_exl3_gate_up_swiglu(const __nv_bfloat16* __restrict__ x,
             }
             __syncwarp();
 
-            uint32_t af[4];
-            const half* a0 = xh_mine + sub_k + 2 * t;
-            af[0] = *reinterpret_cast<const uint32_t*>(a0);
-            af[1] = af[0];
-            af[2] = *reinterpret_cast<const uint32_t*>(a0 + 8);
-            af[3] = af[2];
+            const half* ap = xh_mine + sub_k + 2 * t;
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(ap);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(ap + 8);
 
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -601,15 +583,16 @@ k_moe_exl3_gate_up_swiglu(const __nv_bfloat16* __restrict__ x,
                 exl3_sh_lane_words<K2>(my_w + i * TW, lane, lw);
                 uint32_t b0[2], b1[2];
                 exl3_decode_lane<K2, CB>(lw, lane, b0, b1);
-                mma_f16_m16n8k16(acc[i][0], af, b0);
-                mma_f16_m16n8k16(acc[i][1], af, b1);
+                mma_f16_m16n8k16_m8(acc[i][0], a0, a2, b0);
+                mma_f16_m16n8k16_m8(acc[i][1], a0, a2, b1);
             }
             __syncwarp();
         }
     }
+
+    pdl_launch();
     __syncthreads();
 
-    // Reduce across the 2 warps per branch into SMEM (row 0 = g == 0)
     float* red = reinterpret_cast<float*>(smem_raw);  // 4 warps * 128 floats = 2,048 B
     if (g == 0) {
         float* dst = red + warp * 128;
@@ -625,7 +608,6 @@ k_moe_exl3_gate_up_swiglu(const __nv_bfloat16* __restrict__ x,
 
     const int col0 = nb * 128;
     if (sk == 1) {
-        pdl_launch();
         if (warp == 0) {
             float gv[4], uv[4], sg[4], su[4], sd[4];
             const float4 g0 = *reinterpret_cast<const float4*>(red + 0 * 128 + 4 * lane);
@@ -734,7 +716,6 @@ k_moe_exl3_down(const half* __restrict__ xd,
     constexpr int V4_PER_LANE = STEP_W / 128;    // 2 for K2=8
 
     extern __shared__ __align__(128) uint8_t smem_raw[];
-    __shared__ int is_last;
     uint32_t* w_smem = reinterpret_cast<uint32_t*>(smem_raw);  // 4 * STEP_W u32
 
     const int nb_cnt = k_out >> 7;                // 16 for K=2048
@@ -763,17 +744,17 @@ k_moe_exl3_down(const half* __restrict__ xd,
     const int col0 = nb * 128;
 
     // Weight-first PDL: expert_ids were written by Router (before Gate||Up!), so prefetch
-    // the VERY FIRST down_trellis tile BEFORE griddepcontrol.wait on Gate||Up!
+    // the VERY FIRST down_trellis tile into pref_w BEFORE griddepcontrol.wait on Gate||Up!
     const int e_first = __ldg(expert_ids + row * topk + s0);
     const uint32_t* t_first = down_t + static_cast<size_t>(e_first) * expert_stride_w + nb * stride_nb;
-    uint4 pref_first[V4_PER_LANE];
+    uint4 pref_w[V4_PER_LANE];
     {
         const uint32_t* src = t_first + static_cast<size_t>(warp * kt_per_warp) * stride_k;
 #pragma unroll
         for (int q = 0; q < V4_PER_LANE; ++q) {
             const uint32_t* ptr = src + (q * 32 + lane) * 4;
-            pref_first[q] = (flags & Q4_FLAG_EVICT_FIRST) ? ld_v4_evict(ptr, pol)
-                                                          : __ldg(reinterpret_cast<const uint4*>(ptr));
+            pref_w[q] = (flags & Q4_FLAG_EVICT_FIRST) ? ld_v4_evict(ptr, pol)
+                                                      : __ldg(reinterpret_cast<const uint4*>(ptr));
         }
     }
 
@@ -789,6 +770,7 @@ k_moe_exl3_down(const half* __restrict__ xd,
         const uint32_t* t_ptr = down_t + static_cast<size_t>(e) * expert_stride_w + nb * stride_nb;
         const half* x_row = xd + static_cast<size_t>(rp) * inter;
 
+        // Full Tensor Core HMMA accumulators (zero extra 0.0f moves at 3 CTAs/SM)
         float acc[8][2][4];
 #pragma unroll
         for (int i = 0; i < 8; ++i)
@@ -796,10 +778,6 @@ k_moe_exl3_down(const half* __restrict__ xd,
             for (int h = 0; h < 2; ++h)
 #pragma unroll
                 for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.0f;
-
-        uint4 pref_w[V4_PER_LANE];
-#pragma unroll
-        for (int q = 0; q < V4_PER_LANE; ++q) pref_w[q] = pref_first[q];
 
         for (int p = 0; p < kt_per_warp; ++p) {
             const int kt = warp * kt_per_warp + p;
@@ -818,12 +796,10 @@ k_moe_exl3_down(const half* __restrict__ xd,
             }
             __syncwarp();
 
-            uint32_t af[4];
-            const half* a0 = x_row + kt * 16 + 2 * t;
-            af[0] = ld_u32_nc(a0);
-            af[1] = af[0];
-            af[2] = ld_u32_nc(a0 + 8);
-            af[3] = af[2];
+            const half* ap = x_row + kt * 16 + 2 * t;
+            const uint32_t a0 = ld_u32_nc(ap);
+            const uint32_t a2 = ld_u32_nc(ap + 8);
+            const uint32_t af[4] = {a0, a0, a2, a2};
 
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -871,49 +847,45 @@ k_moe_exl3_down(const half* __restrict__ xd,
 #pragma unroll
             for (int q = 0; q < V4_PER_LANE; ++q) {
                 const uint32_t* ptr = nsrc + (q * 32 + lane) * 4;
-                pref_first[q] = (flags & Q4_FLAG_EVICT_FIRST) ? ld_v4_evict(ptr, pol)
-                                                              : __ldg(reinterpret_cast<const uint4*>(ptr));
+                pref_w[q] = (flags & Q4_FLAG_EVICT_FIRST) ? ld_v4_evict(ptr, pol)
+                                                          : __ldg(reinterpret_cast<const uint4*>(ptr));
             }
         }
         if (slot + 1 < s1) __syncthreads();
     }
 
+    pdl_launch();
     if constexpr (SCRATCH_RED) {
-        if (warp == 0) {
-            const size_t s_off = (static_cast<size_t>(es) * m + row) * k_out + col0 + 4 * lane;
-            *reinterpret_cast<float4*>(scratch + s_off) = make_float4(final_v[0], final_v[1], final_v[2], final_v[3]);
-        }
+        if (warp != 0) return;
+        const size_t s_off = (static_cast<size_t>(es) * m + row) * k_out + col0 + 4 * lane;
+        *reinterpret_cast<float4*>(scratch + s_off) = make_float4(final_v[0], final_v[1], final_v[2], final_v[3]);
         __threadfence();
-        __syncthreads();
-        if (tid == 0) {
+        __syncwarp();
+        int last_f = 0;
+        if (lane == 0) {
             const int arr = atomicAdd(&counters[r_nb], 1) + 1;
-            is_last = (arr == exp_splits) ? 1 : 0;
-            if (is_last) counters[r_nb] = 0;
+            last_f = (arr == exp_splits) ? 1 : 0;
+            if (last_f) counters[r_nb] = 0;
         }
-        __syncthreads();
-        if (is_last) {
-            pdl_launch();
-            if (warp == 0) {
-                float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                for (int sp = 0; sp < exp_splits; ++sp) {
-                    const size_t s_off = (static_cast<size_t>(sp) * m + row) * k_out + col0 + 4 * lane;
-                    const float4 u = *reinterpret_cast<const float4*>(scratch + s_off);
-                    sum[0] += u.x; sum[1] += u.y; sum[2] += u.z; sum[3] += u.w;
-                }
-                const size_t y_off = static_cast<size_t>(row) * k_out + col0 + 4 * lane;
-                if (flags & Q4_FLAG_ACCUM_OUT) {
-                    float ov[4];
-                    load4_typed(y_out, y_dtype, y_off, ov);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) sum[j] += ov[j];
-                }
-                store4_typed(y_out, y_dtype, y_off, sum);
+        if (__shfl_sync(0xffffffffu, last_f, 0)) {
+            float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int sp = 0; sp < exp_splits; ++sp) {
+                const size_t sp_off = (static_cast<size_t>(sp) * m + row) * k_out + col0 + 4 * lane;
+                const float4 u = *reinterpret_cast<const float4*>(scratch + sp_off);
+                sum[0] += u.x; sum[1] += u.y; sum[2] += u.z; sum[3] += u.w;
             }
+            const size_t y_off = static_cast<size_t>(row) * k_out + col0 + 4 * lane;
+            if (flags & Q4_FLAG_ACCUM_OUT) {
+                float ov[4];
+                load4_typed(y_out, y_dtype, y_off, ov);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) sum[j] += ov[j];
+            }
+            store4_typed(y_out, y_dtype, y_off, sum);
         }
         return;
     }
 
-    pdl_launch();
     if (warp == 0) {
         const size_t y_off = static_cast<size_t>(row) * k_out + col0 + 4 * lane;
         if constexpr (ATOMIC_OUT) {
@@ -1585,7 +1557,7 @@ int32_t q4_moe_route_topk(const Q4MoeRouteDesc* d, Q4Stream stream) {
         return Q4_ERR_INVALID_ARG;
 
     if (d->m == 1 && d->k == 2048 && d->num_experts <= 256) {
-        const unsigned n_ctas = (d->num_experts >= 48) ? 48u : static_cast<unsigned>(d->num_experts);
+        const unsigned n_ctas = (d->num_experts >= 64) ? 64u : static_cast<unsigned>(d->num_experts);
         return launch_kernel(k_moe_route_fused_m1, dim3(n_ctas), dim3(128), 0, stream, d->flags,
                              static_cast<const __nv_bfloat16*>(d->x), static_cast<const half*>(d->gate_w),
                              static_cast<float*>(d->logits), static_cast<int32_t*>(d->expert_ids),
