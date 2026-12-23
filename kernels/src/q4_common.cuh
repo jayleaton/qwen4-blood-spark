@@ -102,6 +102,19 @@ __device__ __forceinline__ float4 ld_f4_evict(const void* p, uint64_t pol) {
 #endif
 }
 
+__device__ __forceinline__ uint2 ld_v2_evict(const void* p, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint2 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;\n"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(p), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return __ldg(reinterpret_cast<const uint2*>(p));
+#endif
+}
+
 __device__ __forceinline__ uint32_t ld_u32_nc(const void* p) {
     uint32_t v;
     asm volatile("ld.global.nc.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
@@ -255,6 +268,24 @@ __device__ __forceinline__ float silu_f32(float x) {
 
 __device__ __forceinline__ float sigmoid_f32(float x) {
     return 1.0f / (1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ void load4_typed_pdl(const void* p, int dtype, size_t idx, float (&v)[4]) {
+    if (dtype == Q4_DTYPE_F32) {
+        const uint4 u = ld_v4_pdl(static_cast<const float*>(p) + idx);
+        v[0] = __uint_as_float(u.x); v[1] = __uint_as_float(u.y);
+        v[2] = __uint_as_float(u.z); v[3] = __uint_as_float(u.w);
+    } else if (dtype == Q4_DTYPE_BF16) {
+        const uint2 u = ld_v2_pdl(static_cast<const __nv_bfloat16*>(p) + idx);
+        const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+        const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
+    } else {
+        const uint2 u = ld_v2_pdl(static_cast<const half*>(p) + idx);
+        const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+        const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
+    }
 }
 
 __device__ __forceinline__ void load4_typed(const void* p, int dtype, size_t idx, float (&v)[4]) {

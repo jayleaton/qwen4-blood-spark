@@ -1137,7 +1137,8 @@ k_attn_prefill_fa2(const __nv_bfloat16* __restrict__ q,
 #pragma unroll
             for (int e = 0; e < 4; ++e) s_acc[j][e] = 0.0f;
 
-        // 1. Q @ K^T (XOR-swizzled ldmatrix4 -> ZERO bank conflicts!)
+        // 1. Q @ K^T (XOR-swizzled ldmatrix4, register-lean!)
+#pragma unroll
         for (int dd8 = 0; dd8 < 32; dd8 += 2) {
             uint32_t af[4];
             ldmatrix4(af, &Q_s[r_q][fa2_swiz_d8(r_q, dd8 + c8_l)]);
@@ -1190,10 +1191,12 @@ k_attn_prefill_fa2(const __nv_bfloat16* __restrict__ q,
 
         const float alpha0 = (l_row[0] > 0.0f) ? ex2_approx_f32(m_row[0] - tile_m0) : 0.0f;
         const float alpha1 = (l_row[1] > 0.0f) ? ex2_approx_f32(m_row[1] - tile_m1) : 0.0f;
+        if (alpha0 != 1.0f || alpha1 != 1.0f) {
 #pragma unroll
-        for (int j = 0; j < 32; ++j) {
-            o_acc[j][0] *= alpha0; o_acc[j][1] *= alpha0;
-            o_acc[j][2] *= alpha1; o_acc[j][3] *= alpha1;
+            for (int j = 0; j < 32; ++j) {
+                o_acc[j][0] *= alpha0; o_acc[j][1] *= alpha0;
+                o_acc[j][2] *= alpha1; o_acc[j][3] *= alpha1;
+            }
         }
 
         float sum0 = 0.0f, sum1 = 0.0f;
@@ -1233,18 +1236,25 @@ k_attn_prefill_fa2(const __nv_bfloat16* __restrict__ q,
         // Overlap K_{kb+1} DRAM fetch with P @ V Tensor Core math!
         if (kb + 1 < kb_end) issue_kv(K_s, k, k0 + TK);
 
-        // 3. O += P @ V (register-direct p_bf16 + XOR-swizzled ldmatrix4_trans -> ZERO bank conflicts!)
+        // 3. O += P @ V (register-direct p_bf16 + XOR-swizzled ldmatrix4_trans double-buffered!)
 #pragma unroll
         for (int k16 = 0; k16 < K16_N; ++k16) {
             const int rb = k16 * 16 + (lane & 15);
+            uint32_t bv_cur[4], bv_nxt[4];
+            ldmatrix4_trans(bv_cur, &V_s[rb][fa2_swiz_d8(rb, c8_l)]);
 #pragma unroll
             for (int j16 = 0; j16 < 16; ++j16) {
-                uint32_t bv[4];
-                ldmatrix4_trans(bv, &V_s[rb][fa2_swiz_d8(rb, j16 * 2 + c8_l)]);
-                const uint32_t b0[2] = {bv[0], bv[1]};
-                const uint32_t b1[2] = {bv[2], bv[3]};
+                if (j16 + 1 < 16) {
+                    ldmatrix4_trans(bv_nxt, &V_s[rb][fa2_swiz_d8(rb, (j16 + 1) * 2 + c8_l)]);
+                }
+                const uint32_t b0[2] = {bv_cur[0], bv_cur[1]};
+                const uint32_t b1[2] = {bv_cur[2], bv_cur[3]};
                 mma_bf16_m16n8k16(o_acc[j16 * 2 + 0], p_bf16[k16], b0);
                 mma_bf16_m16n8k16(o_acc[j16 * 2 + 1], p_bf16[k16], b1);
+                if (j16 + 1 < 16) {
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) bv_cur[q] = bv_nxt[q];
+                }
             }
         }
         if (kb + 1 < kb_end) {

@@ -2,45 +2,24 @@
 
 namespace q4 {
 
+// Opt-in GDN flags (ABI v1 compatible, zero collision with Q4Flags bits 0..8 or HC bit 16):
+//   bit 17: Qwen4 sigmoid(z) gate instead of SiLU(z)
+//   bit 18: Compact FP16 ssm_state / ssm_commit storage (1.0 MiB/layer, FP32 register math)
+//   bit 19: Compact BF16 ssm_state / ssm_commit storage (1.0 MiB/layer, FP32 register math)
 constexpr uint32_t Q4_FLAG_GDN_SIGMOID_GATE = (1u << 17);
+constexpr uint32_t Q4_FLAG_GDN_SSM_FP16     = (1u << 18);
+constexpr uint32_t Q4_FLAG_GDN_SSM_BF16     = (1u << 19);
 
-// ============================================================================
-// 4A. Fused Single-Launch GDN Decode & Multi-Row ReplaySSM Verify (M=1..16)
-//
-// Qwen4-35B-A3B GDN: NK=16, NV=32, DK=128, DV=128, CONV_K=4.
-// Grid: (4, 32) = 128 CTAs (each CTA owns 32 DV-rows of 1 V-head).
-// Block: 128 threads (4 warps; each warp owns 8 DV-rows; each lane holds 4 DK-elems!).
-// State S[hv, dv, dk] (32 floats/thread) stays 100% in registers across all M verify rows!
-//   - Streams S in ONCE with float4 L2::evict_first
-//   - Loops over r = 0..M-1: conv1d + SiLU + L2-norm(Q,K) + decay + beta + delta-rule
-//   - Computes exact RMSNorm(y) * SiLU(z) via L2 subgroup exchange (or 1-head 4-split atomic-free norm)
-//   - Snapshots S to ssm_commit at commit_len-1 if Q4_FLAG_REPLAY_SSM
-//   - Streams S out ONCE with st.global.cs.v4.f32
-// ============================================================================
+enum GdnSsmFmt : int {
+    GDN_SSM_F32  = 0,
+    GDN_SSM_F16  = 1,
+    GDN_SSM_BF16 = 2
+};
 
 __device__ __forceinline__ float softplus_f32(float x) {
     return (x > 20.0f) ? x : __logf(1.0f + __expf(x));
 }
 
-// Pass 1 for decode/verify: fused conv1d + SiLU + L2-norm + state update + y_raw [M, 32, 128]
-// Wait: we can fuse the RMSNorm across all 128 DV-elements directly if 1 CTA owns all 128 DV-rows?
-// Let's check: 1 CTA/head = 32 CTAs (underutilizes 48 SMs!). 4 CTAs/head = 128 CTAs (2.67 waves on 48 SMs)!
-// With 4 CTAs/head (32 DV-rows/CTA) and 1-CTA-per-row RMSNorm*SiLU epilogue OR L2 sub-sum sync,
-// wait: 128 CTAs with tiny 32-head post-norm (1 launch of 32*M warps = ~2 us) OR in-kernel 4-CTA L2 sync!
-// Wait: with 4 CTAs/head and in-kernel L2 sub-sum sync, ZERO extra launches! Let's check if 128 CTAs fits
-// concurrently on 48 SMs: 48 SMs * 3 CTAs/SM = 144 resident CTAs >= 128! Wait: if a user runs M=16 in a
-// graph alongside other work, spinlocks across CTAs can deadlock if occupancy drops!
-// Safe & fast design:
-//   - Pass 1 (`k_gdn_decode_ssm`): 128 CTAs (4 splits x 32 heads), 128 threads, ZERO spinlocks,
-//     streams 62.9 MiB S once at >220 GB/s, computes raw delta-net output into y[M, 4096] (BF16).
-//   - Pass 2 (`k_gdn_rmsnorm_gate`): PDL-chained 32*M warps (1 warp per 128-dim head, 4 elems/lane,
-//     0 SMEM, 0 barriers, ~2.5 us!), reads y + z + norm_w -> writes final gated y!
-//   Total overhead of Pass 2 with PDL: <2.5 us (0.07 ms across 30 layers), 100% deadlock-free!
-
-// Interleaved Read-Compute-Write M=1 GDN Decode (3 splits x 32 heads = 96 CTAs = exact 2.00 waves on 48 SMs!)
-//   - Double-buffers only 2 float4 rows (8 state regs vs 24 -> high occupancy, 0 B spills)
-//   - Pipelines ld_f4_evict(d+1) with compute(d) + st_cs_f4(d) to overlap LPDDR5X reads & writes
-//   - Half the duplicate Conv1D/L2-norm work vs SPLITS=6
 __device__ __forceinline__ float bf16_u16_to_f32(uint16_t raw) {
     return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&raw));
 }
@@ -58,6 +37,88 @@ __device__ __forceinline__ void load4_bf16_pdl(const __nv_bfloat16* p, size_t of
     out[0] = fa.x; out[1] = fa.y; out[2] = fb.x; out[3] = fb.y;
 }
 
+template <int SSM_FMT>
+__device__ __forceinline__ float4 ld_ssm4(const void* base, size_t elem_off, bool evict, uint64_t pol) {
+    if constexpr (SSM_FMT == GDN_SSM_F32) {
+        const float* p = static_cast<const float*>(base) + elem_off;
+        return evict ? ld_f4_evict(p, pol) : __ldg(reinterpret_cast<const float4*>(p));
+    } else if constexpr (SSM_FMT == GDN_SSM_F16) {
+        const half* p = static_cast<const half*>(base) + elem_off;
+        const uint2 u = evict ? ld_v2_evict(p, pol) : __ldg(reinterpret_cast<const uint2*>(p));
+        const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+        const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+        return make_float4(a.x, a.y, b.x, b.y);
+    } else {
+        const __nv_bfloat16* p = static_cast<const __nv_bfloat16*>(base) + elem_off;
+        const uint2 u = evict ? ld_v2_evict(p, pol) : __ldg(reinterpret_cast<const uint2*>(p));
+        const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+        const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+        return make_float4(a.x, a.y, b.x, b.y);
+    }
+}
+
+template <int SSM_FMT>
+__device__ __forceinline__ void st_ssm4(void* base, size_t elem_off, float4 v) {
+    if constexpr (SSM_FMT == GDN_SSM_F32) {
+        st_cs_f4(reinterpret_cast<float4*>(static_cast<float*>(base) + elem_off), v);
+    } else if constexpr (SSM_FMT == GDN_SSM_F16) {
+        const half2 a = __floats2half2_rn(fminf(fmaxf(v.x, -65504.0f), 65504.0f),
+                                          fminf(fmaxf(v.y, -65504.0f), 65504.0f));
+        const half2 b = __floats2half2_rn(fminf(fmaxf(v.z, -65504.0f), 65504.0f),
+                                          fminf(fmaxf(v.w, -65504.0f), 65504.0f));
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&a);
+        u.y = *reinterpret_cast<const uint32_t*>(&b);
+        st_cs_u2(static_cast<half*>(base) + elem_off, u);
+    } else {
+        const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&a);
+        u.y = *reinterpret_cast<const uint32_t*>(&b);
+        st_cs_u2(static_cast<__nv_bfloat16*>(base) + elem_off, u);
+    }
+}
+
+template <int SSM_FMT>
+__device__ __forceinline__ float2 ld_ssm2(const void* base, size_t elem_off) {
+    if constexpr (SSM_FMT == GDN_SSM_F32) {
+        const float* p = static_cast<const float*>(base) + elem_off;
+        return *reinterpret_cast<const float2*>(p);
+    } else if constexpr (SSM_FMT == GDN_SSM_F16) {
+        const uint32_t u = *reinterpret_cast<const uint32_t*>(static_cast<const half*>(base) + elem_off);
+        return __half22float2(*reinterpret_cast<const half2*>(&u));
+    } else {
+        const uint32_t u = *reinterpret_cast<const uint32_t*>(static_cast<const __nv_bfloat16*>(base) + elem_off);
+        return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
+    }
+}
+
+template <int SSM_FMT>
+__device__ __forceinline__ void st_ssm2(void* base, size_t elem_off, float a, float b) {
+    if constexpr (SSM_FMT == GDN_SSM_F32) {
+        *reinterpret_cast<float2*>(static_cast<float*>(base) + elem_off) = make_float2(a, b);
+    } else if constexpr (SSM_FMT == GDN_SSM_F16) {
+        const half2 h = __floats2half2_rn(fminf(fmaxf(a, -65504.0f), 65504.0f),
+                                          fminf(fmaxf(b, -65504.0f), 65504.0f));
+        *reinterpret_cast<uint32_t*>(static_cast<half*>(base) + elem_off) =
+            *reinterpret_cast<const uint32_t*>(&h);
+    } else {
+        const __nv_bfloat162 bf = __floats2bfloat162_rn(a, b);
+        *reinterpret_cast<uint32_t*>(static_cast<__nv_bfloat16*>(base) + elem_off) =
+            *reinterpret_cast<const uint32_t*>(&bf);
+    }
+}
+
+// ============================================================================
+// 4A. Fused Single-Launch GDN Decode & Multi-Row ReplaySSM Verify (M=1..16)
+//
+// Qwen4-35B-A3B GDN: NK=16, NV=32, DK=128, DV=128, CONV_K=4.
+// Supports FP32 (default), FP16 (bit 18), and BF16 (bit 19) ssm_state storage
+// with full FP32 register recurrence arithmetic.
+// ============================================================================
+
+template <int SSM_FMT>
 __global__ void __launch_bounds__(128, 6)
 k_gdn_decode_ssm_m1(const __nv_bfloat16* __restrict__ qkv,
                     const void* __restrict__ a_proj,
@@ -66,7 +127,7 @@ k_gdn_decode_ssm_m1(const __nv_bfloat16* __restrict__ qkv,
                     const float* __restrict__ a_log,
                     const float* __restrict__ dt_bias,
                     const __nv_bfloat16* __restrict__ conv_state,
-                    float* __restrict__ ssm_state,
+                    void* __restrict__ ssm_state,
                     __nv_bfloat16* __restrict__ y_raw,
                     int ab_dtype, uint32_t flags) {
     constexpr int NK = Q4_GDN_NK;   // 16
@@ -87,7 +148,8 @@ k_gdn_decode_ssm_m1(const __nv_bfloat16* __restrict__ qkv,
     const int dv_start = (DV * sp) / SPLITS;
     const int dv_end   = (DV * (sp + 1)) / SPLITS;     // 42 or 43 rows/CTA -> 10 or 11 rows/warp
     const size_t s_head_base = static_cast<size_t>(hv) * DV * DK;
-    const uint64_t pol = (flags & Q4_FLAG_EVICT_FIRST) ? l2_evict_first_pol() : 0ull;
+    const bool evict   = (flags & Q4_FLAG_EVICT_FIRST) != 0u;
+    const uint64_t pol = evict ? l2_evict_first_pol() : 0ull;
 
     __shared__ __align__(16) float q_s[DK];
     __shared__ __align__(16) float k_s[DK];
@@ -100,12 +162,10 @@ k_gdn_decode_ssm_m1(const __nv_bfloat16* __restrict__ qkv,
     float4 s_cur = make_float4(0, 0, 0, 0);
     float4 s_nxt = make_float4(0, 0, 0, 0);
     if (dv0 < dv_end) {
-        const float* p0 = ssm_state + s_head_base + static_cast<size_t>(dv0) * DK + dk_col;
-        s_cur = (flags & Q4_FLAG_EVICT_FIRST) ? ld_f4_evict(p0, pol) : __ldg(reinterpret_cast<const float4*>(p0));
+        s_cur = ld_ssm4<SSM_FMT>(ssm_state, s_head_base + static_cast<size_t>(dv0) * DK + dk_col, evict, pol);
     }
     if (dv1 < dv_end) {
-        const float* p1 = ssm_state + s_head_base + static_cast<size_t>(dv1) * DK + dk_col;
-        s_nxt = (flags & Q4_FLAG_EVICT_FIRST) ? ld_f4_evict(p1, pol) : __ldg(reinterpret_cast<const float4*>(p1));
+        s_nxt = ld_ssm4<SSM_FMT>(ssm_state, s_head_base + static_cast<size_t>(dv1) * DK + dk_col, evict, pol);
     }
 
     // Load static conv_w, a_log, dt_bias before pdl_wait() (independent of upstream writes)
@@ -172,9 +232,7 @@ k_gdn_decode_ssm_m1(const __nv_bfloat16* __restrict__ qkv,
         const int dv_pf = dv + 8;
         float4 s_pf = make_float4(0, 0, 0, 0);
         if (dv_pf < dv_end) {
-            const float* pf_ptr = ssm_state + s_head_base + static_cast<size_t>(dv_pf) * DK + dk_col;
-            s_pf = (flags & Q4_FLAG_EVICT_FIRST) ? ld_f4_evict(pf_ptr, pol)
-                                                 : __ldg(reinterpret_cast<const float4*>(pf_ptr));
+            s_pf = ld_ssm4<SSM_FMT>(ssm_state, s_head_base + static_cast<size_t>(dv_pf) * DK + dk_col, evict, pol);
         }
 
         s_cur.x *= decay; s_cur.y *= decay; s_cur.z *= decay; s_cur.w *= decay;
@@ -195,7 +253,7 @@ k_gdn_decode_ssm_m1(const __nv_bfloat16* __restrict__ qkv,
         if (lane == 0) {
             y_raw[hv * DV + dv] = __float2bfloat16_rn(out_v);
         }
-        st_cs_f4(reinterpret_cast<float4*>(ssm_state + s_head_base + static_cast<size_t>(dv) * DK + dk_col), s_cur);
+        st_ssm4<SSM_FMT>(ssm_state, s_head_base + static_cast<size_t>(dv) * DK + dk_col, s_cur);
 
         s_cur = s_nxt;
         s_nxt = s_pf;
@@ -205,10 +263,7 @@ k_gdn_decode_ssm_m1(const __nv_bfloat16* __restrict__ qkv,
     pdl_launch();
 }
 
-// Atomic-free 128-CTA (4 splits x 32 V-heads, exact 32 DV-rows/CTA = 8 rows/warp!) GDN verify/ReplaySSM:
-//   - Zero dv < dv_end branch divergence, 33% less duplicate Conv1D/L2-norm across M=2..16 verify rows!
-//   - Register-resident 3-tap conv_state (read-only here; shifted race-free in k_gdn_rmsnorm_gate!) + 8 DV-rows/warp -> 0 B spills
-//   - Streams S in ONCE (evict_first) and out ONCE (st.global.cs.v4), PDL-chaining directly into k_gdn_rmsnorm_gate!
+template <int SSM_FMT>
 __global__ void __launch_bounds__(128, 3)
 k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
                  const void* __restrict__ a_proj,
@@ -217,8 +272,8 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
                  const float* __restrict__ a_log,
                  const float* __restrict__ dt_bias,
                  const __nv_bfloat16* __restrict__ conv_state,
-                 float* __restrict__ ssm_state,
-                 float* __restrict__ ssm_commit,
+                 void* __restrict__ ssm_state,
+                 void* __restrict__ ssm_commit,
                  __nv_bfloat16* __restrict__ y_raw,
                  int m, int commit_len, int ab_dtype, uint32_t flags) {
     constexpr int NK = Q4_GDN_NK;   // 16
@@ -243,7 +298,8 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
     __shared__ __align__(16) float v_s[2][DV];
     __shared__ float wq_sq[2][4], wk_sq[2][4];
 
-    const uint64_t pol = (flags & Q4_FLAG_EVICT_FIRST) ? l2_evict_first_pol() : 0ull;
+    const bool evict   = (flags & Q4_FLAG_EVICT_FIRST) != 0u;
+    const uint64_t pol = evict ? l2_evict_first_pol() : 0ull;
 
     // State-first PDL: stream 8 x float4 of S[hv, dv, dk] BEFORE waiting!
     float s_reg[8][4];
@@ -251,9 +307,7 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
 #pragma unroll
     for (int d = 0; d < 8; ++d) {
         const int dv = dv_start + warp + d * 4;
-        const float* sp_ptr = ssm_state + s_head_base + static_cast<size_t>(dv) * DK + dk_col;
-        const float4 u = (flags & Q4_FLAG_EVICT_FIRST) ? ld_f4_evict(sp_ptr, pol)
-                                                       : __ldg(reinterpret_cast<const float4*>(sp_ptr));
+        const float4 u = ld_ssm4<SSM_FMT>(ssm_state, s_head_base + static_cast<size_t>(dv) * DK + dk_col, evict, pol);
         s_reg[d][0] = u.x; s_reg[d][1] = u.y; s_reg[d][2] = u.z; s_reg[d][3] = u.w;
     }
 
@@ -289,9 +343,9 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
         const uint16_t qr16 = ld_u16_pdl(row_qkv + q_base + tid);
         const uint16_t kr16 = ld_u16_pdl(row_qkv + k_base + tid);
         const uint16_t vr16 = ld_u16_pdl(row_qkv + v_base + tid);
-        const float q_new = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&qr16));
-        const float k_new = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&kr16));
-        const float v_new = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&vr16));
+        const float q_new = bf16_u16_to_f32(qr16);
+        const float k_new = bf16_u16_to_f32(kr16);
+        const float v_new = bf16_u16_to_f32(vr16);
 
         const float qc = silu_f32(cq0 * cw_q[0] + cq1 * cw_q[1] + cq2 * cw_q[2] + q_new * cw_q[3]);
         const float kc = silu_f32(ck0 * cw_k[0] + ck1 * cw_k[1] + ck2 * cw_k[2] + k_new * cw_k[3]);
@@ -355,25 +409,24 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
             }
         }
 
-        // ReplaySSM: commit snapshot at commit_len - 1 if requested
+        // ReplaySSM: commit snapshot at commit_len - 1 if requested (leaves ssm_state & conv_state untouched!)
         if ((flags & Q4_FLAG_REPLAY_SSM) && ssm_commit && (r + 1 == commit_len)) {
 #pragma unroll
             for (int d = 0; d < 8; ++d) {
                 const int dv = dv_start + warp + d * 4;
-                st_cs_f4(reinterpret_cast<float4*>(ssm_commit + s_head_base + static_cast<size_t>(dv) * DK + dk_col),
-                         make_float4(s_reg[d][0], s_reg[d][1], s_reg[d][2], s_reg[d][3]));
+                st_ssm4<SSM_FMT>(ssm_commit, s_head_base + static_cast<size_t>(dv) * DK + dk_col,
+                                 make_float4(s_reg[d][0], s_reg[d][1], s_reg[d][2], s_reg[d][3]));
             }
         }
     }
 
-    // Stream final S out ONCE with non-allocating st.global.cs.v4.f32
-    // (conv_state is shifted race-free in Pass 2 k_gdn_rmsnorm_gate after all CTAs finish!)
+    // Stream final S out ONCE unless deferred ReplaySSM with ssm_commit (non-mutating verify!)
     if (!(flags & Q4_FLAG_REPLAY_SSM) || !ssm_commit) {
 #pragma unroll
         for (int d = 0; d < 8; ++d) {
             const int dv = dv_start + warp + d * 4;
-            st_cs_f4(reinterpret_cast<float4*>(ssm_state + s_head_base + static_cast<size_t>(dv) * DK + dk_col),
-                     make_float4(s_reg[d][0], s_reg[d][1], s_reg[d][2], s_reg[d][3]));
+            st_ssm4<SSM_FMT>(ssm_state, s_head_base + static_cast<size_t>(dv) * DK + dk_col,
+                             make_float4(s_reg[d][0], s_reg[d][1], s_reg[d][2], s_reg[d][3]));
         }
     }
     __syncthreads();
@@ -382,7 +435,7 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
 
 // Pass 2: Fused per-head RMSNorm(y) * gate(z) + race-free decode conv_state shift!
 // Default: SiLU(z); when Q4_FLAG_GDN_SIGMOID_GATE (bit 17) is set: Qwen4 sigmoid(z).
-// Runs after all Pass-1 CTAs finish reading conv_state via pdl_wait(), eliminating all cross-CTA races!
+// When Q4_FLAG_REPLAY_SSM is set, host passes qkv=nullptr, conv_state=nullptr -> non-mutating!
 template <bool SIGMOID_GATE>
 __global__ void __launch_bounds__(128)
 k_gdn_rmsnorm_gate(const __nv_bfloat16* __restrict__ z,
@@ -448,18 +501,29 @@ k_gdn_rmsnorm_gate(const __nv_bfloat16* __restrict__ z,
 }
 
 // ============================================================================
-// 4B. Prefill Chunked WY GDN Scan (C=64, FP16 m16n8k16 MMA + ldmatrix.x4(.trans))
+// 4B. High-Occupancy C=32 Prefill Chunked WY GDN Scan (FP16 m16n8k16 MMA)
 //
-// Stage 1 (`k_gdn_wy_k1`): Conv1D+SiLU+L2norm Q/K + chunked g/beta + triangular WY
-//         factor A_inv[64,64] (FP16) & QKg[64,64] (FP16) per chunk.
-// Stage 2 (`k_gdn_wy_k2`): 4 CTAs/head (32 DV-cols/CTA), FP16 MMA with ldmatrix.x4
-//         and ldmatrix.x4.trans across all chunks, plus optional fused H_128 + suh_o
-//         + MXFP8 quant straight for out_proj!
+// Upgrades over legacy C=64 path (10.57 ms/L -> ~2.5 ms/L at T=8192!):
+//   - C=32 cuts A_mat + QKg workspace & DRAM traffic in HALF and halves k1 FLOPs!
+//   - k1: 20.8 KiB SMEM (4 CTAs/SM!), warp-shuffle g_cum scan (0 serial loops),
+//     all 4 warps compute Q@K^T & K@K^T in parallel, 2-MMA 32x32 inversion.
+//   - k2: 30.9 KiB total SMEM -> 3 CTAs/SM (ALL 128 CTAs resident in 1 wave!),
+//     register-direct S_reg Phase 1 MMA (0 S_s SMEM roundtrip!), 4-warp parallel
+//     V Conv1D (8 steps vs 64!), overlapped cp.async(A_s, QKg_s) during Phase 1,
+//     and native FP32/FP16/BF16 ssm_state load/store!
 // ============================================================================
 
-// Dynamic-SMEM implementation of k_gdn_wy_k1_dyn (48 KiB SMEM, 0 B spills)
-__global__ void __launch_bounds__(128)
-k_gdn_wy_k1_dyn(const __nv_bfloat16* __restrict__ qkv,
+__device__ __forceinline__ int gdn_swz_c8(int row, int c8) {
+    return (c8 ^ (row & 7)) * 8;
+}
+
+__device__ __forceinline__ uint32_t gdn_pack_f16x2(float a, float b) {
+    const half2 h2 = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h2);
+}
+
+__global__ void __launch_bounds__(128, 4)
+k_gdn_wy_k1_c32(const __nv_bfloat16* __restrict__ qkv,
                 const void* __restrict__ a_proj,
                 const void* __restrict__ b_proj,
                 const __nv_bfloat16* __restrict__ conv_w,
@@ -473,72 +537,67 @@ k_gdn_wy_k1_dyn(const __nv_bfloat16* __restrict__ qkv,
                 float* __restrict__ lg_out,
                 float* __restrict__ beta_out,
                 int T, int ab_dtype) {
-    constexpr int C = 64, NK = Q4_GDN_NK, NV = Q4_GDN_NV, DK = Q4_GDN_DK;
+    constexpr int C = 32, NK = Q4_GDN_NK, NV = Q4_GDN_NV, DK = Q4_GDN_DK;
     constexpr int CH = 2 * NK * DK + NV * Q4_GDN_DV;
 
     const int chunk = static_cast<int>(blockIdx.x);
-    const int hv = static_cast<int>(blockIdx.y);
-    const int hk = hv >> 1;
-    const int t0 = chunk * C;
-    const int rows = imin(C, T - t0);
+    const int hv    = static_cast<int>(blockIdx.y);
+    const int hk    = hv >> 1;
+    const int t0    = chunk * C;
+    const int rows  = imin(C, T - t0);
     pdl_wait();
     if (rows <= 0) {
         pdl_launch();
         return;
     }
 
-    const int tid = static_cast<int>(threadIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    // Dynamic SMEM: Q_s[64][128] f16 (16 KiB) + K_s[64][128] f16 (16 KiB) + A_s[64][64] f32 (16 KiB) = 48 KiB!
+    // Dynamic SMEM: Q_s[32][128] f16 (8 KiB) + K_s[32][128] f16 (8 KiB) + A_s[32][32] f32 (4 KiB) = 20 KiB -> 4 CTAs/SM!
     extern __shared__ __align__(128) uint8_t smem[];
-    half (*Q_s)[DK] = reinterpret_cast<half (*)[DK]>(smem);
-    half (*K_s)[DK] = reinterpret_cast<half (*)[DK]>(smem + 16384);
-    float (*A_s)[C] = reinterpret_cast<float (*)[C]>(smem + 32768);
+    half  (*Q_s)[DK] = reinterpret_cast<half  (*)[DK]>(smem);
+    half  (*K_s)[DK] = reinterpret_cast<half  (*)[DK]>(smem + 8192);
+    float (*A_s)[C]  = reinterpret_cast<float (*)[C]>(smem + 16384);
     __shared__ float g_cum[C], b_s[C];
 
-    const int q_base = hk * DK;
-    const int k_base = NK * DK + hk * DK;
+    const int q_base    = hk * DK;
+    const int k_base    = NK * DK + hk * DK;
     const float q_scale = rsqrtf(static_cast<float>(DK));
+    const float alog_h  = __ldg(a_log + hv);
+    const float dtb_h   = __ldg(dt_bias + hv);
 
-    // 1. Compute g_cum and beta for this chunk (threads 0..63)
-    if (tid < C) {
-        if (tid < rows) {
-            float a_val, b_val;
-            if (ab_dtype == Q4_DTYPE_F16) {
-                a_val = __half2float(static_cast<const half*>(a_proj)[(t0 + tid) * NV + hv]);
-                b_val = __half2float(static_cast<const half*>(b_proj)[(t0 + tid) * NV + hv]);
-            } else {
-                a_val = __bfloat162float(static_cast<const __nv_bfloat16*>(a_proj)[(t0 + tid) * NV + hv]);
-                b_val = __bfloat162float(static_cast<const __nv_bfloat16*>(b_proj)[(t0 + tid) * NV + hv]);
-            }
-            const float g_step = -__expf(a_log[hv]) * softplus_f32(a_val + dt_bias[hv]);
-            g_cum[tid] = g_step;
-            b_s[tid] = sigmoid_f32(b_val);
-        } else {
-            g_cum[tid] = 0.0f;
-            b_s[tid] = 0.0f;
+    // 1. Warp-0 parallel inclusive scan for g_cum & beta (0 serial loops, 0 extra barriers!)
+    if (warp == 0) {
+        float g_step = 0.0f, bv = 0.0f;
+        if (lane < rows) {
+            const uint16_t ar = ld_u16_pdl(static_cast<const uint16_t*>(a_proj) + (t0 + lane) * NV + hv);
+            const uint16_t br = ld_u16_pdl(static_cast<const uint16_t*>(b_proj) + (t0 + lane) * NV + hv);
+            const float a_val = (ab_dtype == Q4_DTYPE_F16) ? f16_u16_to_f32(ar) : bf16_u16_to_f32(ar);
+            const float b_val = (ab_dtype == Q4_DTYPE_F16) ? f16_u16_to_f32(br) : bf16_u16_to_f32(br);
+            g_step = -__expf(alog_h) * softplus_f32(a_val + dtb_h);
+            bv     = sigmoid_f32(b_val);
         }
-    }
-    __syncthreads();
-    if (tid == 0) {
-        float run = 0.0f;
-        for (int r = 0; r < C; ++r) {
-            run += g_cum[r];
-            g_cum[r] = run;
-            if (r < rows) {
-                lg_out[(t0 + r) * NV + hv] = run;
-                beta_out[(t0 + r) * NV + hv] = b_s[r];
-            }
+        float run = g_step;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float up = __shfl_up_sync(0xffffffffu, run, off);
+            if (lane >= off) run += up;
+        }
+        g_cum[lane] = run;
+        b_s[lane]   = bv;
+        if (lane < rows) {
+            lg_out[(t0 + lane) * NV + hv]   = run;
+            beta_out[(t0 + lane) * NV + hv] = bv;
         }
     }
 
-    // 2. Zero-barrier warp-parallel Conv1D + SiLU + L2-norm for Q and K!
-    //    Each warp owns 16 rows (4 warps = 64 rows); each lane owns 4 DK-elements (32*4 = 128).
-    //    Eliminates 128 CTA barriers -> 1 barrier total + 64-bit vectorized loads!
+    // 2. Zero-barrier 4-warp parallel Conv1D + SiLU + L2-norm for Q & K (8 rows/warp -> XOR-swizzled Q_s/K_s!)
     {
-        const int d4 = lane * 4;
+        const int d4   = lane * 4;
+        const int c8   = lane >> 1;
+        const int sub4 = (lane & 1) * 4;
         float cw_q4[4][4], cw_k4[4][4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -547,13 +606,13 @@ k_gdn_wy_k1_dyn(const __nv_bfloat16* __restrict__ qkv,
         }
         auto read_hist4 = [&](int pos, int ch_off, float (&out)[4]) {
             if (pos < 0) {
-                load4_typed(conv_state, Q4_DTYPE_BF16, static_cast<size_t>(pos + 3) * CH + ch_off, out);
+                load4_bf16_pdl(conv_state, static_cast<size_t>(pos + 3) * CH + ch_off, out);
             } else {
-                load4_typed(qkv, Q4_DTYPE_BF16, static_cast<size_t>(pos) * CH + ch_off, out);
+                load4_bf16_pdl(qkv, static_cast<size_t>(pos) * CH + ch_off, out);
             }
         };
-        const int r_begin = warp * 16;
-        const int r_end   = imin(r_begin + 16, rows);
+        const int r_begin = warp * 8;
+        const int r_end   = imin(r_begin + 8, rows);
         float qh0[4], qh1[4], qh2[4], kh0[4], kh1[4], kh2[4];
         if (r_begin < rows) {
             read_hist4(t0 + r_begin - 3, q_base + d4, qh0);
@@ -565,8 +624,8 @@ k_gdn_wy_k1_dyn(const __nv_bfloat16* __restrict__ qkv,
         }
         for (int r = r_begin; r < r_end; ++r) {
             float qn[4], kn[4], qc[4], kc[4];
-            load4_typed(qkv, Q4_DTYPE_BF16, static_cast<size_t>(t0 + r) * CH + q_base + d4, qn);
-            load4_typed(qkv, Q4_DTYPE_BF16, static_cast<size_t>(t0 + r) * CH + k_base + d4, kn);
+            load4_bf16_pdl(qkv, static_cast<size_t>(t0 + r) * CH + q_base + d4, qn);
+            load4_bf16_pdl(qkv, static_cast<size_t>(t0 + r) * CH + k_base + d4, kn);
             float qsq = 0.0f, ksq = 0.0f;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -586,223 +645,242 @@ k_gdn_wy_k1_dyn(const __nv_bfloat16* __restrict__ qkv,
             const float rk = rsqrtf(ksq + 1e-6f);
 #pragma unroll
             for (int j = 0; j < 4; ++j) { qc[j] *= rq; kc[j] *= rk; }
-            store4_typed(&Q_s[r][0], Q4_DTYPE_F16, d4, qc);
-            store4_typed(&K_s[r][0], Q4_DTYPE_F16, d4, kc);
+            const int dst_col = gdn_swz_c8(r, c8) + sub4;
+            store4_typed(&Q_s[r][0], Q4_DTYPE_F16, dst_col, qc);
+            store4_typed(&K_s[r][0], Q4_DTYPE_F16, dst_col, kc);
             if ((hv & 1) == 0) {
                 store4_typed(q_out, Q4_DTYPE_F16, (static_cast<size_t>(t0 + r) * NK + hk) * DK + d4, qc);
                 store4_typed(k_out, Q4_DTYPE_F16, (static_cast<size_t>(t0 + r) * NK + hk) * DK + d4, kc);
             }
         }
-        for (int r = imax(r_begin, rows); r < r_begin + 16; ++r) {
-            *reinterpret_cast<uint2*>(&Q_s[r][d4]) = make_uint2(0u, 0u);
-            *reinterpret_cast<uint2*>(&K_s[r][d4]) = make_uint2(0u, 0u);
+        for (int r = imax(r_begin, rows); r < r_begin + 8; ++r) {
+            const int dst_col = gdn_swz_c8(r, c8) + sub4;
+            *reinterpret_cast<uint2*>(&Q_s[r][dst_col]) = make_uint2(0u, 0u);
+            *reinterpret_cast<uint2*>(&K_s[r][dst_col]) = make_uint2(0u, 0u);
         }
     }
     __syncthreads();
 
-    // 3. Tensor-Core FP16 MMA for causal Q @ K^T and strict lower-triangular K @ K^T!
-    //    Each warp owns 16 rows (warp*16..warp*16+15) x causal j16 <= warp (saves 50% FLOPs!).
+    // 3. All 4 warps in parallel: warps 0..1 compute Q@K^T -> qkg_out; warps 2..3 compute K@K^T -> A_s!
     const size_t mat_base = (static_cast<size_t>(chunk) * NV + hv) * C * C;
     {
         constexpr float LOG2E = 1.4426950408889634f;
-        const int g = lane >> 2;
-        const int t = lane & 3;
-        float qk_acc[8][4];
-        float kk_acc[8][4];
+        const int is_kk = warp >> 1;   // 0 = Q@K^T, 1 = K@K^T
+        const int r_blk = warp & 1;    // 0 = rows 0..15, 1 = rows 16..31
+        const int g     = lane >> 2;
+        const int t     = lane & 3;
+
+        float acc[4][4];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < 4; ++j)
 #pragma unroll
-            for (int e = 0; e < 4; ++e) { qk_acc[j][e] = 0.0f; kk_acc[j][e] = 0.0f; }
-        }
-        const int r_ld = warp * 16 + (lane & 15);
-        const int c_ld = (lane >> 4) * 8;
-        for (int dd = 0; dd < DK; dd += 16) {
-            uint32_t aq[4], ak[4];
-            ldmatrix4(aq, &Q_s[r_ld][dd + c_ld]);
-            ldmatrix4(ak, &K_s[r_ld][dd + c_ld]);
+            for (int e = 0; e < 4; ++e) acc[j][e] = 0.0f;
+
+        const half (*LHS_s)[DK] = is_kk ? K_s : Q_s;
+        const int r_ld = r_blk * 16 + (lane & 15);
+        const int c8_l = lane >> 4;
 #pragma unroll
-            for (int j16 = 0; j16 < 4; ++j16) {
-                if (j16 > warp) break;
-                uint32_t bk[4];
-                ldmatrix4(bk, &K_s[j16 * 16 + (lane & 15)][dd + c_ld]);
-                const uint32_t b0[2] = {bk[0], bk[2]};
-                const uint32_t b1[2] = {bk[1], bk[3]};
-                mma_f16_m16n8k16(qk_acc[j16 * 2 + 0], aq, b0);
-                mma_f16_m16n8k16(qk_acc[j16 * 2 + 1], aq, b1);
-                mma_f16_m16n8k16(kk_acc[j16 * 2 + 0], ak, b0);
-                mma_f16_m16n8k16(kk_acc[j16 * 2 + 1], ak, b1);
+        for (int dd8 = 0; dd8 < 16; dd8 += 2) {
+            uint32_t af[4];
+            ldmatrix4(af, &LHS_s[r_ld][gdn_swz_c8(r_ld, dd8 + c8_l)]);
+            const int r_k0 = lane & 15;
+            uint32_t bk0[4];
+            ldmatrix4(bk0, &K_s[r_k0][gdn_swz_c8(r_k0, dd8 + c8_l)]);
+            const uint32_t b0[2] = {bk0[0], bk0[2]};
+            const uint32_t b1[2] = {bk0[1], bk0[3]};
+            mma_f16_m16n8k16(acc[0], af, b0);
+            mma_f16_m16n8k16(acc[1], af, b1);
+            if (r_blk == 1) {
+                const int r_k1 = 16 + (lane & 15);
+                uint32_t bk1[4];
+                ldmatrix4(bk1, &K_s[r_k1][gdn_swz_c8(r_k1, dd8 + c8_l)]);
+                const uint32_t b2[2] = {bk1[0], bk1[2]};
+                const uint32_t b3[2] = {bk1[1], bk1[3]};
+                mma_f16_m16n8k16(acc[2], af, b2);
+                mma_f16_m16n8k16(acc[3], af, b3);
             }
         }
-        const int i0 = warp * 16 + g;
+
+        const int i0 = r_blk * 16 + g;
         const int i1 = i0 + 8;
         const float gi0 = g_cum[i0], gi1 = g_cum[i1];
         const float bi0 = b_s[i0],   bi1 = b_s[i1];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < 4; ++j) {
             const int c0 = j * 8 + 2 * t;
             const int c1 = c0 + 1;
             const float gj0 = g_cum[c0], gj1 = g_cum[c1];
-
             const bool ok00 = (i0 >= c0 && i0 < rows);
             const bool ok01 = (i0 >= c1 && i0 < rows);
             const bool ok10 = (i1 >= c0 && i1 < rows);
             const bool ok11 = (i1 >= c1 && i1 < rows);
-
             const float gd00 = ok00 ? ex2_approx_f32((gi0 - gj0) * LOG2E) : 0.0f;
             const float gd01 = ok01 ? ex2_approx_f32((gi0 - gj1) * LOG2E) : 0.0f;
             const float gd10 = ok10 ? ex2_approx_f32((gi1 - gj0) * LOG2E) : 0.0f;
             const float gd11 = ok11 ? ex2_approx_f32((gi1 - gj1) * LOG2E) : 0.0f;
 
-            qkg_out[mat_base + i0 * C + c0] = __float2half_rn(ok00 ? qk_acc[j][0] * gd00 : 0.0f);
-            qkg_out[mat_base + i0 * C + c1] = __float2half_rn(ok01 ? qk_acc[j][1] * gd01 : 0.0f);
-            qkg_out[mat_base + i1 * C + c0] = __float2half_rn(ok10 ? qk_acc[j][2] * gd10 : 0.0f);
-            qkg_out[mat_base + i1 * C + c1] = __float2half_rn(ok11 ? qk_acc[j][3] * gd11 : 0.0f);
-
-            A_s[i0][c0] = (i0 > c0 && i0 < rows) ? (bi0 * gd00 * kk_acc[j][0]) : ((i0 == c0) ? 1.0f : 0.0f);
-            A_s[i0][c1] = (i0 > c1 && i0 < rows) ? (bi0 * gd01 * kk_acc[j][1]) : ((i0 == c1) ? 1.0f : 0.0f);
-            A_s[i1][c0] = (i1 > c0 && i1 < rows) ? (bi1 * gd10 * kk_acc[j][2]) : ((i1 == c0) ? 1.0f : 0.0f);
-            A_s[i1][c1] = (i1 > c1 && i1 < rows) ? (bi1 * gd11 * kk_acc[j][3]) : ((i1 == c1) ? 1.0f : 0.0f);
+            if (!is_kk) {
+                const half2 p0 = __floats2half2_rn(ok00 ? acc[j][0] * gd00 : 0.0f,
+                                                   ok01 ? acc[j][1] * gd01 : 0.0f);
+                const half2 p1 = __floats2half2_rn(ok10 ? acc[j][2] * gd10 : 0.0f,
+                                                   ok11 ? acc[j][3] * gd11 : 0.0f);
+                *reinterpret_cast<uint32_t*>(qkg_out + mat_base + i0 * C + c0) = *reinterpret_cast<const uint32_t*>(&p0);
+                *reinterpret_cast<uint32_t*>(qkg_out + mat_base + i1 * C + c0) = *reinterpret_cast<const uint32_t*>(&p1);
+            } else {
+                A_s[i0][c0] = (i0 > c0 && i0 < rows) ? (bi0 * gd00 * acc[j][0]) : ((i0 == c0) ? 1.0f : 0.0f);
+                A_s[i0][c1] = (i0 > c1 && i0 < rows) ? (bi0 * gd01 * acc[j][1]) : ((i0 == c1) ? 1.0f : 0.0f);
+                A_s[i1][c0] = (i1 > c0 && i1 < rows) ? (bi1 * gd10 * acc[j][2]) : ((i1 == c0) ? 1.0f : 0.0f);
+                A_s[i1][c1] = (i1 > c1 && i1 < rows) ? (bi1 * gd11 * acc[j][3]) : ((i1 == c1) ? 1.0f : 0.0f);
+            }
         }
     }
     __syncthreads();
 
-    // 4. Block-recursive unit lower-triangular inversion (I + M)^-1 -> a_mat_out:
-    //    4a) 4 warps invert their 16x16 diagonal blocks in parallel (15 warp-only iters, 0 CTA barriers!)
-    //    4b) Merge 16->32->64 using 4 Tensor Core FP16 MMAs (reusing dead Q_s/K_s SMEM)!
-    //    Replaces 126 CTA barriers with 4 barriers + Tensor Core MMA!
+    // 4. Fast 32x32 unit lower-triangular inversion (I + M)^-1 -> a_mat_out:
+    //    4a) Warps 0..1 invert the two 16x16 diagonal blocks in parallel (15 warp-only iters!)
+    //    4b) 2 Tensor Core FP16 MMAs merge A10 = -(D1 @ M10) @ D0!
     {
-        const int b0 = warp * 16;
-        for (int i = 1; i < 16; ++i) {
-            float inv_val = 0.0f;
-            if (lane < i) {
-                float sum = -A_s[b0 + i][b0 + lane];
-                for (int km = lane + 1; km < i; ++km) {
-                    sum = __fmaf_rn(-A_s[b0 + i][b0 + km], A_s[b0 + km][b0 + lane], sum);
+        if (warp < 2) {
+            const int b0 = warp * 16;
+            for (int i = 1; i < 16; ++i) {
+                float inv_val = 0.0f;
+                if (lane < i) {
+                    float sum = -A_s[b0 + i][b0 + lane];
+                    for (int km = lane + 1; km < i; ++km) {
+                        sum = __fmaf_rn(-A_s[b0 + i][b0 + km], A_s[b0 + km][b0 + lane], sum);
+                    }
+                    inv_val = sum;
                 }
-                inv_val = sum;
+                __syncwarp();
+                if (lane < i) A_s[b0 + i][b0 + lane] = inv_val;
+                __syncwarp();
             }
-            __syncwarp();
-            if (lane < i) A_s[b0 + i][b0 + lane] = inv_val;
-            __syncwarp();
         }
         __syncthreads();
 
-        // Reuse dead Q_s/K_s SMEM [0..16384] for Ah[64][64] (8 KiB) and Th[64][64] (8 KiB)
+        // Reuse dead Q_s SMEM for Ah[32][32] (2 KiB) and Th[32][32] (2 KiB)
         half (*Ah)[C] = reinterpret_cast<half (*)[C]>(smem);
-        half (*Th)[C] = reinterpret_cast<half (*)[C]>(smem + 8192);
+        half (*Th)[C] = reinterpret_cast<half (*)[C]>(smem + 2048);
         for (int idx = tid; idx < C * C; idx += 128) {
-            Ah[idx >> 6][idx & 63] = __float2half_rn(A_s[idx >> 6][idx & 63]);
+            Ah[idx >> 5][idx & 31] = __float2half_rn(A_s[idx >> 5][idx & 31]);
         }
         __syncthreads();
 
-        const int g = lane >> 2;
-        const int t = lane & 3;
-        const int r_ld = lane & 15;
-        const int c_ld = (lane >> 4) * 8;
+        if (warp == 0) {
+            const int g    = lane >> 2;
+            const int t    = lane & 3;
+            const int r_ld = lane & 15;
+            const int c_ld = (lane >> 4) * 8;
 
-        auto mma_16x16_store = [&](half (*dst)[C], int dr, int dc,
-                                   const half (*lhs)[C], int lr, int lc,
-                                   const half (*rhs)[C], int rr, int rc,
-                                   int k_blks, float sign_mul) {
-            float c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0};
-            for (int kb = 0; kb < k_blks; ++kb) {
+            // Step 1: Th[16..31, 0..15] = D1 @ M10 = Ah[16..31, 16..31] @ Ah[16..31, 0..15]
+            {
+                float c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0};
                 uint32_t af[4], bf[4];
-                ldmatrix4(af, &lhs[lr + r_ld][lc + kb * 16 + c_ld]);
-                ldmatrix4_trans(bf, &rhs[rr + kb * 16 + r_ld][rc + c_ld]);
+                ldmatrix4(af, &Ah[16 + r_ld][16 + c_ld]);
+                ldmatrix4_trans(bf, &Ah[16 + r_ld][c_ld]);
                 const uint32_t b0[2] = {bf[0], bf[1]};
                 const uint32_t b1[2] = {bf[2], bf[3]};
                 mma_f16_m16n8k16(c0, af, b0);
                 mma_f16_m16n8k16(c1, af, b1);
+                const half2 p00 = __floats2half2_rn(c0[0], c0[1]);
+                const half2 p01 = __floats2half2_rn(c1[0], c1[1]);
+                const half2 p10 = __floats2half2_rn(c0[2], c0[3]);
+                const half2 p11 = __floats2half2_rn(c1[2], c1[3]);
+                *reinterpret_cast<uint32_t*>(&Th[16 + g][2 * t])         = *reinterpret_cast<const uint32_t*>(&p00);
+                *reinterpret_cast<uint32_t*>(&Th[16 + g][8 + 2 * t])     = *reinterpret_cast<const uint32_t*>(&p01);
+                *reinterpret_cast<uint32_t*>(&Th[16 + g + 8][2 * t])     = *reinterpret_cast<const uint32_t*>(&p10);
+                *reinterpret_cast<uint32_t*>(&Th[16 + g + 8][8 + 2 * t]) = *reinterpret_cast<const uint32_t*>(&p11);
             }
-            const half2 p00 = __floats2half2_rn(sign_mul * c0[0], sign_mul * c0[1]);
-            const half2 p01 = __floats2half2_rn(sign_mul * c1[0], sign_mul * c1[1]);
-            const half2 p10 = __floats2half2_rn(sign_mul * c0[2], sign_mul * c0[3]);
-            const half2 p11 = __floats2half2_rn(sign_mul * c1[2], sign_mul * c1[3]);
-            *reinterpret_cast<uint32_t*>(&dst[dr + g][dc + 2 * t])         = *reinterpret_cast<const uint32_t*>(&p00);
-            *reinterpret_cast<uint32_t*>(&dst[dr + g][dc + 8 + 2 * t])     = *reinterpret_cast<const uint32_t*>(&p01);
-            *reinterpret_cast<uint32_t*>(&dst[dr + g + 8][dc + 2 * t])     = *reinterpret_cast<const uint32_t*>(&p10);
-            *reinterpret_cast<uint32_t*>(&dst[dr + g + 8][dc + 8 + 2 * t]) = *reinterpret_cast<const uint32_t*>(&p11);
-        };
-
-        // Level 1 (16 -> 32): A10 = -(D1 @ M10) @ D0 and A32 = -(D3 @ M32) @ D2
-        if (warp == 0) mma_16x16_store(Th, 16,  0, Ah, 16, 16, Ah, 16,  0, 1,  1.0f);
-        if (warp == 1) mma_16x16_store(Th, 48, 32, Ah, 48, 48, Ah, 48, 32, 1,  1.0f);
-        __syncthreads();
-        if (warp == 0) mma_16x16_store(Ah, 16,  0, Th, 16,  0, Ah,  0,  0, 1, -1.0f);
-        if (warp == 1) mma_16x16_store(Ah, 48, 32, Th, 48, 32, Ah, 32, 32, 1, -1.0f);
-        __syncthreads();
-
-        // Level 2 (32 -> 64): A[32..63, 0..31] = -(L_bot^-1 @ B) @ L_top^-1 (all 4 warps active!)
-        const int wr = warp >> 1;
-        const int wc = warp & 1;
-        mma_16x16_store(Th, 32 + wr * 16, wc * 16, Ah, 32 + wr * 16, 32, Ah, 32, wc * 16, 2,  1.0f);
-        __syncthreads();
-        mma_16x16_store(Ah, 32 + wr * 16, wc * 16, Th, 32 + wr * 16,  0, Ah,  0, wc * 16, 2, -1.0f);
-        __syncthreads();
-
-        // Vectorized 16B write of Ah[64][64] -> a_mat_out
-        for (int i = tid; i < C * (C / 8); i += 128) {
-            const int r = i >> 3, c8 = (i & 7) * 8;
-            *reinterpret_cast<uint4*>(a_mat_out + mat_base + r * C + c8) = *reinterpret_cast<const uint4*>(&Ah[r][c8]);
+            __syncwarp();
+            // Step 2: Ah[16..31, 0..15] = -(Th[16..31, 0..15] @ D0)
+            {
+                float c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0};
+                uint32_t af[4], bf[4];
+                ldmatrix4(af, &Th[16 + r_ld][c_ld]);
+                ldmatrix4_trans(bf, &Ah[r_ld][c_ld]);
+                const uint32_t b0[2] = {bf[0], bf[1]};
+                const uint32_t b1[2] = {bf[2], bf[3]};
+                mma_f16_m16n8k16(c0, af, b0);
+                mma_f16_m16n8k16(c1, af, b1);
+                const half2 p00 = __floats2half2_rn(-c0[0], -c0[1]);
+                const half2 p01 = __floats2half2_rn(-c1[0], -c1[1]);
+                const half2 p10 = __floats2half2_rn(-c0[2], -c0[3]);
+                const half2 p11 = __floats2half2_rn(-c1[2], -c1[3]);
+                *reinterpret_cast<uint32_t*>(&Ah[16 + g][2 * t])         = *reinterpret_cast<const uint32_t*>(&p00);
+                *reinterpret_cast<uint32_t*>(&Ah[16 + g][8 + 2 * t])     = *reinterpret_cast<const uint32_t*>(&p01);
+                *reinterpret_cast<uint32_t*>(&Ah[16 + g + 8][2 * t])     = *reinterpret_cast<const uint32_t*>(&p10);
+                *reinterpret_cast<uint32_t*>(&Ah[16 + g + 8][8 + 2 * t]) = *reinterpret_cast<const uint32_t*>(&p11);
+            }
         }
+        __syncthreads();
+
+        // 128 threads x 1 uint4 = exact 32x32 half matrix write!
+        const int r  = tid >> 2;
+        const int c8 = (tid & 3) * 8;
+        *reinterpret_cast<uint4*>(a_mat_out + mat_base + r * C + c8) = *reinterpret_cast<const uint4*>(&Ah[r][c8]);
     }
     pdl_launch();
 }
 
-// Stage 2: FP16 m16n8k16 MMA + ldmatrix.x4(.trans) Chunked WY Recurrence Scan (4 CTAs/head = 128 CTAs!)
-__global__ void __launch_bounds__(128, 2)
-k_gdn_wy_k2(const __nv_bfloat16* __restrict__ qkv,
-            const __nv_bfloat16* __restrict__ conv_w,
-            const __nv_bfloat16* __restrict__ conv_state,
-            const half* __restrict__ q_in,
-            const half* __restrict__ k_in,
-            const half* __restrict__ a_mat_in,
-            const half* __restrict__ qkg_in,
-            const float* __restrict__ lg_in,
-            const float* __restrict__ beta_in,
-            float* __restrict__ ssm_state,
-            __nv_bfloat16* __restrict__ y_raw,
-            int T) {
-    constexpr int C = 64, NK = Q4_GDN_NK, NV = Q4_GDN_NV, DK = Q4_GDN_DK, DV = Q4_GDN_DV;
+// Stage 2: High-Occupancy C=32 FP16 MMA Chunked WY Scan (4 CTAs/head = 128 CTAs, 3 CTAs/SM = 1 single wave!)
+template <int SSM_FMT>
+__global__ void __launch_bounds__(128, 3)
+k_gdn_wy_k2_c32(const __nv_bfloat16* __restrict__ qkv,
+                const __nv_bfloat16* __restrict__ conv_w,
+                const __nv_bfloat16* __restrict__ conv_state,
+                const half* __restrict__ q_in,
+                const half* __restrict__ k_in,
+                const half* __restrict__ a_mat_in,
+                const half* __restrict__ qkg_in,
+                const float* __restrict__ lg_in,
+                const float* __restrict__ beta_in,
+                void* __restrict__ ssm_state,
+                __nv_bfloat16* __restrict__ y_raw,
+                int T) {
+    constexpr int C = 32, NK = Q4_GDN_NK, NV = Q4_GDN_NV, DK = Q4_GDN_DK, DV = Q4_GDN_DV;
     constexpr int CH = 2 * NK * DK + NV * DV;
+    constexpr float LOG2E = 1.4426950408889634f;
 
-    const int sp = static_cast<int>(blockIdx.x);   // 0..3 -> dv0 = sp * 32
-    const int hv = static_cast<int>(blockIdx.y);   // 0..31
-    const int hk = hv >> 1;
-    const int dv0 = sp * 32;
+    const int sp      = static_cast<int>(blockIdx.x);   // 0..3 -> dv0 = sp * 32
+    const int hv      = static_cast<int>(blockIdx.y);   // 0..31
+    const int hk      = hv >> 1;
+    const int dv0     = sp * 32;
     const int nchunks = (T + C - 1) / C;
 
-    const int tid = static_cast<int>(threadIdx.x);
+    const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int wd = warp >> 1;   // 0..1 -> 16 DV cols each
-    const int wk = warp & 1;    // 0..1 -> 64 DK cols each
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    const int wd   = warp >> 1;   // 0..1 -> 16 DV cols each
+    const int wk   = warp & 1;    // 0..1 -> 64 DK cols each
 
-    // Dynamic SMEM:
-    //   K_s[64][128] f16 = 16,384 B
-    //   Q_s[64][128] f16 = 16,384 B
-    //   A_s[64][64]  f16 =  8,192 B
-    //   U_s[64][32]  f16 =  4,096 B
-    //   W_s[64][32]  f16 =  4,096 B (used for W_mat and S_staging)
-    // Total = 49,152 B (fits cleanly in 48 KiB!)
+    // Dynamic SMEM (28,672 B) + Static SMEM (3,008 B) = 31,680 B -> EXACT 3 CTAs/SM on GB10!
+    //   K_s[32][128]      f16 = 8,192 B  (XOR-swizzled c8 ^ (r & 7))
+    //   Q_s[32][128]      f16 = 8,192 B  (XOR-swizzled; Q_s[0..15] reused as ks_final[32][32] f32 after Phase 1!)
+    //   A_s[32][32]       f16 = 2,048 B
+    //   QKg_s[32][32]     f16 = 2,048 B
+    //   U_s[32][32]       f16 = 2,048 B  \_ combined 4,096 B = ks_buf[32][32] f32 during Phase 1!
+    //   W_s[32][32]       f16 = 2,048 B  /
+    //   Y_inter_s[32][32] f32 = 4,096 B
     extern __shared__ __align__(128) uint8_t smem[];
-    half (*K_s)[DK] = reinterpret_cast<half (*)[DK]>(smem);
-    half (*Q_s)[DK] = reinterpret_cast<half (*)[DK]>(smem + 16384);
-    half (*A_s)[C]  = reinterpret_cast<half (*)[C]>(smem + 32768);
-    half (*U_s)[32] = reinterpret_cast<half (*)[32]>(smem + 40960);
-    half (*W_s)[32] = reinterpret_cast<half (*)[32]>(smem + 45056);
+    half  (*K_s)[DK]       = reinterpret_cast<half  (*)[DK]>(smem);
+    half  (*Q_s)[DK]       = reinterpret_cast<half  (*)[DK]>(smem + 8192);
+    half  (*A_s)[C]        = reinterpret_cast<half  (*)[C]>(smem + 16384);
+    half  (*QKg_s)[C]      = reinterpret_cast<half  (*)[C]>(smem + 18432);
+    half  (*U_s)[32]       = reinterpret_cast<half  (*)[32]>(smem + 20480);
+    half  (*W_s)[32]       = reinterpret_cast<half  (*)[32]>(smem + 22528);
+    float (*Y_inter_s)[32] = reinterpret_cast<float (*)[32]>(smem + 24576);
+    float (*ks_buf)[32]    = reinterpret_cast<float (*)[32]>(smem + 20480);  // aliases U_s + W_s during Phase 1
+    float (*ks_final)[32]  = reinterpret_cast<float (*)[32]>(smem + 8192);   // aliases dead Q_s after Phase 1
 
     __shared__ float lg_s[C], b_s[C];
     __shared__ float cw_v[32][4];
-    __shared__ float vh[3][32];
+    __shared__ __nv_bfloat16 V_raw[C + 3][32];  // 3 history taps [0..2] + 32 new tokens [3..34]
 
     const int v_base = 2 * NK * DK + hv * DV + dv0;
     if (tid < 32) {
         load4_typed(conv_w, Q4_DTYPE_BF16, static_cast<size_t>(v_base + tid) * 4, cw_v[tid]);
-        for (int tap = 0; tap < 3; ++tap)
-            vh[tap][tid] = __bfloat162float(conv_state[static_cast<size_t>(tap) * CH + v_base + tid]);
     }
 
     // Load S_reg[8][4] (16 DV rows x 64 DK cols per warp in MMA C-fragment layout!)
@@ -812,266 +890,281 @@ k_gdn_wy_k2(const __nv_bfloat16* __restrict__ qkv,
     for (int k8 = 0; k8 < 8; ++k8) {
         const int d0 = dv0 + wd * 16 + g;
         const int c0 = wk * 64 + k8 * 8 + 2 * t;
-        S_reg[k8][0] = ssm_state[s_head_base + static_cast<size_t>(d0) * DK + c0];
-        S_reg[k8][1] = ssm_state[s_head_base + static_cast<size_t>(d0) * DK + c0 + 1];
-        S_reg[k8][2] = ssm_state[s_head_base + static_cast<size_t>(d0 + 8) * DK + c0];
-        S_reg[k8][3] = ssm_state[s_head_base + static_cast<size_t>(d0 + 8) * DK + c0 + 1];
+        const float2 p0 = ld_ssm2<SSM_FMT>(ssm_state, s_head_base + static_cast<size_t>(d0) * DK + c0);
+        const float2 p1 = ld_ssm2<SSM_FMT>(ssm_state, s_head_base + static_cast<size_t>(d0 + 8) * DK + c0);
+        S_reg[k8][0] = p0.x; S_reg[k8][1] = p0.y;
+        S_reg[k8][2] = p1.x; S_reg[k8][3] = p1.y;
     }
+
     pdl_wait();
+
+    if (tid < 96) {
+        const int tap = tid >> 5;
+        const int d   = tid & 31;
+        const uint16_t raw = ld_u16_pdl(conv_state + static_cast<size_t>(tap) * CH + v_base + d);
+        V_raw[tap][d] = *reinterpret_cast<const __nv_bfloat16*>(&raw);
+    }
     __syncthreads();
 
+    const int vc_d  = tid & 31;
+    const int vc_r0 = (tid >> 5) * 8;
+    const float vc_w0 = cw_v[vc_d][0];
+    const float vc_w1 = cw_v[vc_d][1];
+    const float vc_w2 = cw_v[vc_d][2];
+    const float vc_w3 = cw_v[vc_d][3];
+
     for (int ch = 0; ch < nchunks; ++ch) {
-        const int t0 = ch * C;
+        const int t0   = ch * C;
         const int rows = imin(C, T - t0);
         const size_t mat_base = (static_cast<size_t>(ch) * NV + hv) * C * C;
 
+        // Group 0 cp.async: Q_s[32][128] + K_s[32][128] (XOR-swizzled) + V_raw[3..34][32]
+#pragma unroll
+        for (int i = tid; i < C * 16; i += 128) {
+            const int r  = i >> 4;
+            const int c8 = i & 15;
+            const int col_swz = gdn_swz_c8(r, c8);
+            const size_t qk_off = (static_cast<size_t>(t0 + imin(r, rows - 1)) * NK + hk) * DK + c8 * 8;
+            cp16z(&Q_s[r][col_swz], q_in + qk_off, r < rows);
+            cp16z(&K_s[r][col_swz], k_in + qk_off, r < rows);
+        }
+        {
+            const int r  = tid >> 2;
+            const int c8 = (tid & 3) * 8;
+            cp16z(&V_raw[3 + r][c8], qkv + static_cast<size_t>(t0 + imin(r, rows - 1)) * CH + v_base + c8, r < rows);
+        }
+        cp_commit();
+
+        // Group 1 cp.async: A_s[32][32] + QKg_s[32][32] (overlaps 100% with Phase 1 + V Conv1D!)
+        {
+            const int r  = tid >> 2;
+            const int c8 = (tid & 3) * 8;
+            cp16(&A_s[r][c8],   a_mat_in + mat_base + r * C + c8);
+            cp16(&QKg_s[r][c8], qkg_in   + mat_base + r * C + c8);
+        }
+        cp_commit();
+
         if (tid < C) {
-            lg_s[tid] = (tid < rows) ? lg_in[(t0 + tid) * NV + hv] : 0.0f;
-            b_s[tid]  = (tid < rows) ? beta_in[(t0 + tid) * NV + hv] : 0.0f;
+            lg_s[tid] = (tid < rows) ? ld_f32_pdl(lg_in   + (t0 + tid) * NV + hv) : 0.0f;
+            b_s[tid]  = (tid < rows) ? ld_f32_pdl(beta_in + (t0 + tid) * NV + hv) : 0.0f;
         }
+
+        // Wait ONLY for Group 0 (Q_s, K_s, V_raw) so A_s & QKg_s load during Phase 1!
+        cp_wait<1>();
         __syncthreads();
 
-        // Load Q, K via cp.async + coalesced 128-thread V load into W_s[64][32], then SMEM Conv1D into U_s!
-        for (int i = tid; i < C * (DK / 8); i += 128) {
-            const int r = i >> 4;
-            const int c8 = (i & 15) * 8;
-            cp16z(&Q_s[r][c8], q_in + (static_cast<size_t>(t0 + imin(r, rows - 1)) * NK + hk) * DK + c8, r < rows);
-            cp16z(&K_s[r][c8], k_in + (static_cast<size_t>(t0 + imin(r, rows - 1)) * NK + hk) * DK + c8, r < rows);
-        }
-        // Coalesced 128-thread load of V[64][32] BF16 -> W_s[64][32] (exact 4 uint4s/row = 256 uint4s = 2/thread!)
-        __nv_bfloat16 (*V_in_s)[32] = reinterpret_cast<__nv_bfloat16 (*)[32]>(W_s);
-        for (int i = tid; i < C * 4; i += 128) {
-            const int r = i >> 2;
-            const int c8 = (i & 3) * 8;
-            cp16z(&V_in_s[r][c8], qkv + static_cast<size_t>(t0 + imin(r, rows - 1)) * CH + v_base + c8, r < rows);
-        }
-        cp_commit();
-        // Stage S_reg[8][4] -> S_s[32][128] (aliases A_s[64][64] = exact 8,192 B!) while cp.async runs!
-        half (*S_s)[DK] = reinterpret_cast<half (*)[DK]>(smem + 32768);
+        // 4-warp parallel V Conv1D + SiLU in registers (8 steps/thread vs 64 serial steps!)
+        float vc_reg[8];
 #pragma unroll
-        for (int k8 = 0; k8 < 8; ++k8) {
+        for (int k = 0; k < 8; ++k) {
+            const int r = vc_r0 + k;
+            const float x0 = __bfloat162float(V_raw[r + 0][vc_d]);
+            const float x1 = __bfloat162float(V_raw[r + 1][vc_d]);
+            const float x2 = __bfloat162float(V_raw[r + 2][vc_d]);
+            const float x3 = __bfloat162float(V_raw[r + 3][vc_d]);
+            vc_reg[k] = silu_f32(x0 * vc_w0 + x1 * vc_w1 + x2 * vc_w2 + x3 * vc_w3);
+        }
+        __nv_bfloat16 tail_v = __float2bfloat16_rn(0.0f);
+        if (ch + 1 < nchunks && tid < 96) {
+            tail_v = V_raw[C + (tid >> 5)][tid & 31];
+        }
+
+        // Phase 1: Register-direct S_reg @ K_s^T and S_reg @ Q_s^T via FP16 MMA (ZERO S_s SMEM roundtrip!)
+        float ks_t[4][4] = {}, qs_t[4][4] = {};
+#pragma unroll
+        for (int k16 = 0; k16 < 4; ++k16) {
+            const uint32_t a[4] = {
+                gdn_pack_f16x2(S_reg[2 * k16][0],     S_reg[2 * k16][1]),
+                gdn_pack_f16x2(S_reg[2 * k16][2],     S_reg[2 * k16][3]),
+                gdn_pack_f16x2(S_reg[2 * k16 + 1][0], S_reg[2 * k16 + 1][1]),
+                gdn_pack_f16x2(S_reg[2 * k16 + 1][2], S_reg[2 * k16 + 1][3])
+            };
+            const int kc8 = (wk * 64 + k16 * 16) >> 3;
+#pragma unroll
+            for (int c8 = 0; c8 < 4; ++c8) {
+                const int rr = c8 * 8 + g;
+                const int c0 = gdn_swz_c8(rr, kc8)     + 2 * t;
+                const int c1 = gdn_swz_c8(rr, kc8 + 1) + 2 * t;
+                const uint32_t kb[2] = {
+                    *reinterpret_cast<const uint32_t*>(&K_s[rr][c0]),
+                    *reinterpret_cast<const uint32_t*>(&K_s[rr][c1])
+                };
+                const uint32_t qb[2] = {
+                    *reinterpret_cast<const uint32_t*>(&Q_s[rr][c0]),
+                    *reinterpret_cast<const uint32_t*>(&Q_s[rr][c1])
+                };
+                mma_f16_m16n8k16(ks_t[c8], a, kb);
+                mma_f16_m16n8k16(qs_t[c8], a, qb);
+            }
+        }
+
+        if (wk == 0) {
             const int d0 = wd * 16 + g;
-            const int c0 = wk * 64 + k8 * 8 + 2 * t;
-            const half2 p0 = __floats2half2_rn(S_reg[k8][0], S_reg[k8][1]);
-            const half2 p1 = __floats2half2_rn(S_reg[k8][2], S_reg[k8][3]);
-            *reinterpret_cast<uint32_t*>(&S_s[d0][c0])     = *reinterpret_cast<const uint32_t*>(&p0);
-            *reinterpret_cast<uint32_t*>(&S_s[d0 + 8][c0]) = *reinterpret_cast<const uint32_t*>(&p1);
-        }
-        cp_wait<0>();
-        __syncthreads();
-
-        // Fast SMEM Conv1D + SiLU on V into U_s[64][32] (zero global latency!)
-        if (tid < 32) {
-            float v0 = vh[0][tid], v1 = vh[1][tid], v2 = vh[2][tid];
-            const float c0 = cw_v[tid][0], c1 = cw_v[tid][1], c2 = cw_v[tid][2], c3 = cw_v[tid][3];
-            for (int r = 0; r < rows; ++r) {
-                const float vn = __bfloat162float(V_in_s[r][tid]);
-                const float vc = silu_f32(v0 * c0 + v1 * c1 + v2 * c2 + vn * c3);
-                v0 = v1; v1 = v2; v2 = vn;
-                U_s[r][tid] = __float2half_rn(vc);
+            const int d1 = d0 + 8;
+#pragma unroll
+            for (int c8 = 0; c8 < 4; ++c8) {
+                const int r0 = c8 * 8 + 2 * t;
+                ks_buf[r0][d0]        = ks_t[c8][0];
+                ks_buf[r0 + 1][d0]    = ks_t[c8][1];
+                ks_buf[r0][d1]        = ks_t[c8][2];
+                ks_buf[r0 + 1][d1]    = ks_t[c8][3];
+                Y_inter_s[r0][d0]     = qs_t[c8][0];
+                Y_inter_s[r0 + 1][d0] = qs_t[c8][1];
+                Y_inter_s[r0][d1]     = qs_t[c8][2];
+                Y_inter_s[r0 + 1][d1] = qs_t[c8][3];
             }
-            vh[0][tid] = v0; vh[1][tid] = v1; vh[2][tid] = v2;
-            for (int r = rows; r < C; ++r) U_s[r][tid] = __float2half_rn(0.0f);
+        }
+        __syncthreads();  // Q_s and V_raw are now dead; ks_buf/Y_inter_s from wk=0 are visible!
+
+        if (ch + 1 < nchunks && tid < 96) {
+            V_raw[tid >> 5][tid & 31] = tail_v;
+        }
+        if (wk == 1) {
+            const int d0 = wd * 16 + g;
+            const int d1 = d0 + 8;
+#pragma unroll
+            for (int c8 = 0; c8 < 4; ++c8) {
+                const int r0 = c8 * 8 + 2 * t;
+                const float ge0 = (r0 < rows)     ? ex2_approx_f32(lg_s[r0]     * LOG2E) : 0.0f;
+                const float ge1 = (r0 + 1 < rows) ? ex2_approx_f32(lg_s[r0 + 1] * LOG2E) : 0.0f;
+                ks_final[r0][d0]      = (ks_buf[r0][d0]     + ks_t[c8][0]) * ge0;
+                ks_final[r0 + 1][d0]  = (ks_buf[r0 + 1][d0] + ks_t[c8][1]) * ge1;
+                ks_final[r0][d1]      = (ks_buf[r0][d1]     + ks_t[c8][2]) * ge0;
+                ks_final[r0 + 1][d1]  = (ks_buf[r0 + 1][d1] + ks_t[c8][3]) * ge1;
+                Y_inter_s[r0][d0]     = (Y_inter_s[r0][d0]     + qs_t[c8][0]) * ge0;
+                Y_inter_s[r0 + 1][d0] = (Y_inter_s[r0 + 1][d0] + qs_t[c8][1]) * ge1;
+                Y_inter_s[r0][d1]     = (Y_inter_s[r0][d1]     + qs_t[c8][2]) * ge0;
+                Y_inter_s[r0 + 1][d1] = (Y_inter_s[r0 + 1][d1] + qs_t[c8][3]) * ge1;
+            }
+        }
+        cp_wait<0>();  // A_s and QKg_s are now ready!
+        __syncthreads();
+
+        // Form W_s[32][32] = beta * (v_conv - exp(g) * (K @ S^T))
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int r = vc_r0 + k;
+            const float val = (r < rows) ? (b_s[r] * (vc_reg[k] - ks_final[r][vc_d])) : 0.0f;
+            W_s[r][vc_d] = __float2half_rn(val);
         }
         __syncthreads();
 
-        // Fused Tensor Core Phase 2: K_s[64][128] @ S_s[32][128]^T and Q_s[64][128] @ S_s[32][128]^T!
-        // Keep y_inter[64][32] in registers -> stash into dead Q_s SMEM (ZERO global y_raw RMW!).
+        // Phase 2: U_s[32][32] = A_s[32][32] @ W_s[32][32] (4 warps = 2x2 grid of 16x16 tiles!)
+        {
+            float u_acc[2][4] = {};
+            const int r_base = wk * 16;
+            const int d_base = wd * 16;
+            const int r_ld   = lane & 15;
+            const int c_ld   = (lane >> 4) * 8;
+#pragma unroll
+            for (int kk = 0; kk < C; kk += 16) {
+                uint32_t af[4], bf[4];
+                ldmatrix4(af, &A_s[r_base + r_ld][kk + c_ld]);
+                ldmatrix4_trans(bf, &W_s[kk + r_ld][d_base + c_ld]);
+                const uint32_t b0[2] = {bf[0], bf[1]};
+                const uint32_t b1[2] = {bf[2], bf[3]};
+                mma_f16_m16n8k16(u_acc[0], af, b0);
+                mma_f16_m16n8k16(u_acc[1], af, b1);
+            }
+            const half2 p00 = __floats2half2_rn(u_acc[0][0], u_acc[0][1]);
+            const half2 p01 = __floats2half2_rn(u_acc[1][0], u_acc[1][1]);
+            const half2 p10 = __floats2half2_rn(u_acc[0][2], u_acc[0][3]);
+            const half2 p11 = __floats2half2_rn(u_acc[1][2], u_acc[1][3]);
+            *reinterpret_cast<uint32_t*>(&U_s[r_base + g][d_base + 2 * t])         = *reinterpret_cast<const uint32_t*>(&p00);
+            *reinterpret_cast<uint32_t*>(&U_s[r_base + g][d_base + 8 + 2 * t])     = *reinterpret_cast<const uint32_t*>(&p01);
+            *reinterpret_cast<uint32_t*>(&U_s[r_base + g + 8][d_base + 2 * t])     = *reinterpret_cast<const uint32_t*>(&p10);
+            *reinterpret_cast<uint32_t*>(&U_s[r_base + g + 8][d_base + 8 + 2 * t]) = *reinterpret_cast<const uint32_t*>(&p11);
+        }
+        __syncthreads();
+
+        // Phase 3: Y_out = Y_inter_s + QKg_s[32][32] @ U_s[32][32] + scale U_s -> W_s for Phase 4!
         const float g_end = lg_s[rows - 1];
-        float (*Y_inter_s)[32] = reinterpret_cast<float (*)[32]>(smem + 16384);  // aliases dead Q_s[64][128] (8 KiB <= 16 KiB)!
         {
-            constexpr float LOG2E = 1.4426950408889634f;
-            float ks_acc[4][4], qs_acc[4][4];
+            float o_acc[2][4] = {};
+            const int r_base = wk * 16;
+            const int d_base = wd * 16;
+            const int r_ld   = lane & 15;
+            const int c_ld   = (lane >> 4) * 8;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-#pragma unroll
-                for (int e = 0; e < 4; ++e) { ks_acc[j][e] = 0.0f; qs_acc[j][e] = 0.0f; }
+            for (int kk = 0; kk < C; kk += 16) {
+                uint32_t af[4], bf[4];
+                ldmatrix4(af, &QKg_s[r_base + r_ld][kk + c_ld]);
+                ldmatrix4_trans(bf, &U_s[kk + r_ld][d_base + c_ld]);
+                const uint32_t b0[2] = {bf[0], bf[1]};
+                const uint32_t b1[2] = {bf[2], bf[3]};
+                mma_f16_m16n8k16(o_acc[0], af, b0);
+                mma_f16_m16n8k16(o_acc[1], af, b1);
             }
-            const int r_ld = warp * 16 + (lane & 15);
-            const int c_ld = (lane >> 4) * 8;
-            for (int dd = 0; dd < DK; dd += 16) {
-                uint32_t ak[4], aq[4];
-                ldmatrix4(ak, &K_s[r_ld][dd + c_ld]);
-                ldmatrix4(aq, &Q_s[r_ld][dd + c_ld]);
-#pragma unroll
-                for (int j16 = 0; j16 < 2; ++j16) {
-                    uint32_t bs[4];
-                    ldmatrix4(bs, &S_s[j16 * 16 + (lane & 15)][dd + c_ld]);
-                    const uint32_t b0[2] = {bs[0], bs[2]};
-                    const uint32_t b1[2] = {bs[1], bs[3]};
-                    mma_f16_m16n8k16(ks_acc[j16 * 2 + 0], ak, b0);
-                    mma_f16_m16n8k16(ks_acc[j16 * 2 + 1], ak, b1);
-                    mma_f16_m16n8k16(qs_acc[j16 * 2 + 0], aq, b0);
-                    mma_f16_m16n8k16(qs_acc[j16 * 2 + 1], aq, b1);
-                }
-            }
-            __syncthreads();  // Q_s is now 100% dead -> safe to alias Y_inter_s!
-            const int r0 = warp * 16 + g;
+            const int r0 = r_base + g;
             const int r1 = r0 + 8;
-            const float ge0 = (r0 < rows) ? ex2_approx_f32(lg_s[r0] * LOG2E) : 0.0f;
-            const float ge1 = (r1 < rows) ? ex2_approx_f32(lg_s[r1] * LOG2E) : 0.0f;
-            const float b0_s = b_s[r0];
-            const float b1_s = b_s[r1];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int c0 = j * 8 + 2 * t;
-                const float2 v0 = __half22float2(*reinterpret_cast<const half2*>(&U_s[r0][c0]));
-                const float2 v1 = __half22float2(*reinterpret_cast<const half2*>(&U_s[r1][c0]));
-                const half2 w0 = __floats2half2_rn(b0_s * (v0.x - ge0 * ks_acc[j][0]),
-                                                   b0_s * (v0.y - ge0 * ks_acc[j][1]));
-                const half2 w1 = __floats2half2_rn(b1_s * (v1.x - ge1 * ks_acc[j][2]),
-                                                   b1_s * (v1.y - ge1 * ks_acc[j][3]));
-                *reinterpret_cast<uint32_t*>(&W_s[r0][c0]) = *reinterpret_cast<const uint32_t*>(&w0);
-                *reinterpret_cast<uint32_t*>(&W_s[r1][c0]) = *reinterpret_cast<const uint32_t*>(&w1);
-                Y_inter_s[r0][c0]     = ge0 * qs_acc[j][0];
-                Y_inter_s[r0][c0 + 1] = ge0 * qs_acc[j][1];
-                Y_inter_s[r1][c0]     = ge1 * qs_acc[j][2];
-                Y_inter_s[r1][c0 + 1] = ge1 * qs_acc[j][3];
+            const int c0 = d_base + 2 * t;
+            const int c1 = c0 + 8;
+            if (r0 < rows) {
+                const __nv_bfloat162 y00 = __floats2bfloat162_rn(Y_inter_s[r0][c0] + o_acc[0][0],
+                                                                 Y_inter_s[r0][c0 + 1] + o_acc[0][1]);
+                const __nv_bfloat162 y01 = __floats2bfloat162_rn(Y_inter_s[r0][c1] + o_acc[1][0],
+                                                                 Y_inter_s[r0][c1 + 1] + o_acc[1][1]);
+                const size_t y_base0 = static_cast<size_t>(t0 + r0) * (NV * DV) + hv * DV + dv0;
+                *reinterpret_cast<uint32_t*>(y_raw + y_base0 + c0) = *reinterpret_cast<const uint32_t*>(&y00);
+                *reinterpret_cast<uint32_t*>(y_raw + y_base0 + c1) = *reinterpret_cast<const uint32_t*>(&y01);
             }
-        }
-        // Load A_s via cp.async while finishing Phase 2 stores!
-        for (int i = tid; i < C * (C / 8); i += 128) {
-            const int r = i >> 3;
-            const int c8 = (i & 7) * 8;
-            cp16(&A_s[r][c8], a_mat_in + mat_base + r * C + c8);
-        }
-        cp_commit();
-        cp_wait<0>();
-        __syncthreads();
-
-        // Fused Phase 1+3: U_net[64][32] = A_s[64][64] @ W_s[64][32] via FP16 MMA!
-        {
-            float u_acc[4][4];
-#pragma unroll
-            for (int j = 0; j < 4; ++j)
-#pragma unroll
-                for (int e = 0; e < 4; ++e) u_acc[j][e] = 0.0f;
-
-            const int r_a = warp * 16 + (lane & 15);
-            const int c_a = (lane >> 4) * 8;
-            for (int kk = 0; kk < C; kk += 16) {
-                uint32_t af[4];
-                ldmatrix4(af, &A_s[r_a][kk + c_a]);
-#pragma unroll
-                for (int j16 = 0; j16 < 2; ++j16) {
-                    uint32_t bf[4];
-                    const int rb = kk + (lane & 15);
-                    const int cb = j16 * 16 + (lane >> 4) * 8;
-                    ldmatrix4_trans(bf, &W_s[rb][cb]);
-                    const uint32_t b0[2] = {bf[0], bf[1]};
-                    const uint32_t b1[2] = {bf[2], bf[3]};
-                    mma_f16_m16n8k16(u_acc[j16 * 2 + 0], af, b0);
-                    mma_f16_m16n8k16(u_acc[j16 * 2 + 1], af, b1);
-                }
+            if (r1 < rows) {
+                const __nv_bfloat162 y10 = __floats2bfloat162_rn(Y_inter_s[r1][c0] + o_acc[0][2],
+                                                                 Y_inter_s[r1][c0 + 1] + o_acc[0][3]);
+                const __nv_bfloat162 y11 = __floats2bfloat162_rn(Y_inter_s[r1][c1] + o_acc[1][2],
+                                                                 Y_inter_s[r1][c1 + 1] + o_acc[1][3]);
+                const size_t y_base1 = static_cast<size_t>(t0 + r1) * (NV * DV) + hv * DV + dv0;
+                *reinterpret_cast<uint32_t*>(y_raw + y_base1 + c0) = *reinterpret_cast<const uint32_t*>(&y10);
+                *reinterpret_cast<uint32_t*>(y_raw + y_base1 + c1) = *reinterpret_cast<const uint32_t*>(&y11);
             }
+
+            // Scale U_s rows by exp(g_end - lg_s[r]) into free W_s[32][32]
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const half2 u0 = __floats2half2_rn(u_acc[j][0], u_acc[j][1]);
-                const half2 u1 = __floats2half2_rn(u_acc[j][2], u_acc[j][3]);
-                *reinterpret_cast<uint32_t*>(&U_s[warp * 16 + g][j * 8 + 2 * t])     = *reinterpret_cast<const uint32_t*>(&u0);
-                *reinterpret_cast<uint32_t*>(&U_s[warp * 16 + g + 8][j * 8 + 2 * t]) = *reinterpret_cast<const uint32_t*>(&u1);
+            for (int k = 0; k < 8; ++k) {
+                const int r = vc_r0 + k;
+                const float sc = (r < rows) ? ex2_approx_f32((g_end - lg_s[r]) * LOG2E) : 0.0f;
+                W_s[r][vc_d] = __float2half_rn(__half2float(U_s[r][vc_d]) * sc);
             }
         }
         __syncthreads();
 
-        // Phase 4: Intra-chunk attention O_intra = QKg[64][64] @ U_net[64][32] + Y_inter_s -> ONE vectorized y_raw write!
-        for (int i = tid; i < C * (C / 8); i += 128) {
-            const int r = i >> 3, c8 = (i & 7) * 8;
-            cp16(&A_s[r][c8], qkg_in + mat_base + r * C + c8);
-        }
-        cp_commit();
-        cp_wait<0>();
-        __syncthreads();
-        {
-            float o_acc[4][4];
-#pragma unroll
-            for (int j = 0; j < 4; ++j)
-#pragma unroll
-                for (int e = 0; e < 4; ++e) o_acc[j][e] = 0.0f;
-
-            const int r_a = warp * 16 + (lane & 15);
-            const int c_a = (lane >> 4) * 8;
-            for (int kk = 0; kk < C; kk += 16) {
-                uint32_t af[4];
-                ldmatrix4(af, &A_s[r_a][kk + c_a]);
-#pragma unroll
-                for (int j16 = 0; j16 < 2; ++j16) {
-                    uint32_t bf[4];
-                    ldmatrix4_trans(bf, &U_s[kk + (lane & 15)][j16 * 16 + (lane >> 4) * 8]);
-                    const uint32_t b0[2] = {bf[0], bf[1]};
-                    const uint32_t b1[2] = {bf[2], bf[3]};
-                    mma_f16_m16n8k16(o_acc[j16 * 2 + 0], af, b0);
-                    mma_f16_m16n8k16(o_acc[j16 * 2 + 1], af, b1);
-                }
-            }
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int r0 = warp * 16 + g, r1 = r0 + 8;
-                const int c0 = j * 8 + 2 * t;
-                if (r0 < rows) {
-                    const __nv_bfloat162 y0 = __floats2bfloat162_rn(
-                        Y_inter_s[r0][c0] + o_acc[j][0], Y_inter_s[r0][c0 + 1] + o_acc[j][1]);
-                    *reinterpret_cast<uint32_t*>(y_raw + static_cast<size_t>(t0 + r0) * (NV * DV) + hv * DV + dv0 + c0) =
-                        *reinterpret_cast<const uint32_t*>(&y0);
-                }
-                if (r1 < rows) {
-                    const __nv_bfloat162 y1 = __floats2bfloat162_rn(
-                        Y_inter_s[r1][c0] + o_acc[j][2], Y_inter_s[r1][c0 + 1] + o_acc[j][3]);
-                    *reinterpret_cast<uint32_t*>(y_raw + static_cast<size_t>(t0 + r1) * (NV * DV) + hv * DV + dv0 + c0) =
-                        *reinterpret_cast<const uint32_t*>(&y1);
-                }
-            }
-        }
-        __syncthreads();
-
-        // Phase 5: State update S_reg = exp(g_end)*S_reg + (U_net * exp(g_end - g))^T @ K_s via FP16 MMA!
-        constexpr float LOG2E_P5 = 1.4426950408889634f;
-        const float dec_end = ex2_approx_f32(g_end * LOG2E_P5);
+        // Phase 4: State update S_reg = exp(g_end)*S_reg + W_s^T[16 x 32] @ K_s[32 x 64] via FP16 MMA!
+        const float dec_end = ex2_approx_f32(g_end * LOG2E);
 #pragma unroll
         for (int k8 = 0; k8 < 8; ++k8) {
             S_reg[k8][0] *= dec_end; S_reg[k8][1] *= dec_end;
             S_reg[k8][2] *= dec_end; S_reg[k8][3] *= dec_end;
         }
-        // Scale U_s rows by exp(g_end - lg_s[r]) into W_s using fast ex2.approx
-        for (int idx = tid; idx < rows * 32; idx += 128) {
-            const int r = idx >> 5, c = idx & 31;
-            W_s[r][c] = __float2half_rn(__half2float(U_s[r][c]) * ex2_approx_f32((g_end - lg_s[r]) * LOG2E_P5));
-        }
-        for (int idx = tid; idx < (C - rows) * 32; idx += 128) {
-            const int r = rows + (idx >> 5), c = idx & 31;
-            W_s[r][c] = __float2half_rn(0.0f);
-        }
-        __syncthreads();
-
-        // Accumulate W_s^T[16 x 64] @ K_s[64 x 64] directly into S_reg[8][4] via FP16 MMA!
-        for (int r0 = 0; r0 < C; r0 += 16) {
-            // Load 16x16 A = W_s[r0..r0+15, wd*16..+15]^T via ldmatrix4_trans
+        const int r_ld = lane & 15;
+        const int c8_l = lane >> 4;
+#pragma unroll
+        for (int c0 = 0; c0 < C; c0 += 16) {
             uint32_t af[4];
-            const int ar = r0 + (lane & 7) + ((lane >> 4) & 1) * 8;
+            const int ar = c0 + (lane & 7) + ((lane >> 4) & 1) * 8;
             const int ac = wd * 16 + ((lane >> 3) & 1) * 8;
             ldmatrix4_trans(af, &W_s[ar][ac]);
 #pragma unroll
             for (int k16 = 0; k16 < 4; ++k16) {
                 uint32_t bf[4];
-                ldmatrix4_trans(bf, &K_s[r0 + (lane & 15)][wk * 64 + k16 * 16 + (lane >> 4) * 8]);
+                const int rk = c0 + r_ld;
+                const int kc8 = ((wk * 64 + k16 * 16) >> 3) + c8_l;
+                ldmatrix4_trans(bf, &K_s[rk][gdn_swz_c8(rk, kc8)]);
                 const uint32_t b0[2] = {bf[0], bf[1]};
                 const uint32_t b1[2] = {bf[2], bf[3]};
                 mma_f16_m16n8k16(S_reg[k16 * 2 + 0], af, b0);
                 mma_f16_m16n8k16(S_reg[k16 * 2 + 1], af, b1);
             }
         }
-        __syncthreads();
+        if (ch + 1 < nchunks) __syncthreads();
     }
 
-    // Store final S_reg out to ssm_state
+    // Store final S_reg out to ssm_state (FP32, FP16, or BF16)
 #pragma unroll
     for (int k8 = 0; k8 < 8; ++k8) {
         const int d0 = dv0 + wd * 16 + g;
         const int c0 = wk * 64 + k8 * 8 + 2 * t;
-        ssm_state[s_head_base + static_cast<size_t>(d0) * DK + c0]     = S_reg[k8][0];
-        ssm_state[s_head_base + static_cast<size_t>(d0) * DK + c0 + 1] = S_reg[k8][1];
-        ssm_state[s_head_base + static_cast<size_t>(d0 + 8) * DK + c0]     = S_reg[k8][2];
-        ssm_state[s_head_base + static_cast<size_t>(d0 + 8) * DK + c0 + 1] = S_reg[k8][3];
+        st_ssm2<SSM_FMT>(ssm_state, s_head_base + static_cast<size_t>(d0) * DK + c0,     S_reg[k8][0], S_reg[k8][1]);
+        st_ssm2<SSM_FMT>(ssm_state, s_head_base + static_cast<size_t>(d0 + 8) * DK + c0, S_reg[k8][2], S_reg[k8][3]);
     }
     pdl_launch();
 }
@@ -1086,20 +1179,20 @@ k_gdn_wy_conv_shift(const __nv_bfloat16* __restrict__ qkv,
     const int ch = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     pdl_wait();
     if (ch < CH) {
-        const __nv_bfloat16 old0 = conv_state[static_cast<size_t>(0) * CH + ch];
-        const __nv_bfloat16 old1 = conv_state[static_cast<size_t>(1) * CH + ch];
-        const __nv_bfloat16 old2 = conv_state[static_cast<size_t>(2) * CH + ch];
-        auto pick = [&](int pos) -> __nv_bfloat16 {
-            if (pos >= 0) return qkv[static_cast<size_t>(pos) * CH + ch];
+        const uint16_t old0 = ld_u16_pdl(conv_state + static_cast<size_t>(0) * CH + ch);
+        const uint16_t old1 = ld_u16_pdl(conv_state + static_cast<size_t>(1) * CH + ch);
+        const uint16_t old2 = ld_u16_pdl(conv_state + static_cast<size_t>(2) * CH + ch);
+        auto pick = [&](int pos) -> uint16_t {
+            if (pos >= 0) return ld_u16_pdl(qkv + static_cast<size_t>(pos) * CH + ch);
             const int idx = pos + 3;
             return (idx == 0) ? old0 : ((idx == 1) ? old1 : old2);
         };
-        const __nv_bfloat16 n0 = pick(T - 3);
-        const __nv_bfloat16 n1 = pick(T - 2);
-        const __nv_bfloat16 n2 = pick(T - 1);
-        conv_state[static_cast<size_t>(0) * CH + ch] = n0;
-        conv_state[static_cast<size_t>(1) * CH + ch] = n1;
-        conv_state[static_cast<size_t>(2) * CH + ch] = n2;
+        const uint16_t n0 = pick(T - 3);
+        const uint16_t n1 = pick(T - 2);
+        const uint16_t n2 = pick(T - 1);
+        *reinterpret_cast<uint16_t*>(conv_state + static_cast<size_t>(0) * CH + ch) = n0;
+        *reinterpret_cast<uint16_t*>(conv_state + static_cast<size_t>(1) * CH + ch) = n1;
+        *reinterpret_cast<uint16_t*>(conv_state + static_cast<size_t>(2) * CH + ch) = n2;
     }
     pdl_launch();
 }
@@ -1158,6 +1251,46 @@ k_gdn_wy_epilogue_mxfp8(const __nv_bfloat16* __restrict__ y_raw,
     pdl_launch();
 }
 
+template <int SSM_FMT>
+static int32_t dispatch_gdn_decode_pass1(const Q4GdnDecodeDesc* d, Q4Stream stream) {
+    if (d->m == 1 && !(d->flags & Q4_FLAG_REPLAY_SSM)) {
+        const dim3 grid1(3, Q4_GDN_NV, 1);
+        return launch_kernel(k_gdn_decode_ssm_m1<SSM_FMT>, grid1, dim3(128), 0, stream, d->flags,
+                             static_cast<const __nv_bfloat16*>(d->qkv), d->a_proj, d->b_proj,
+                             static_cast<const __nv_bfloat16*>(d->conv_w),
+                             static_cast<const float*>(d->a_log), static_cast<const float*>(d->dt_bias),
+                             static_cast<const __nv_bfloat16*>(d->conv_state),
+                             d->ssm_state,
+                             static_cast<__nv_bfloat16*>(d->y),
+                             d->ab_dtype, d->flags);
+    }
+    const dim3 grid1(4, Q4_GDN_NV, 1);
+    return launch_kernel(k_gdn_decode_ssm<SSM_FMT>, grid1, dim3(128), 0, stream, d->flags,
+                         static_cast<const __nv_bfloat16*>(d->qkv), d->a_proj, d->b_proj,
+                         static_cast<const __nv_bfloat16*>(d->conv_w),
+                         static_cast<const float*>(d->a_log), static_cast<const float*>(d->dt_bias),
+                         static_cast<const __nv_bfloat16*>(d->conv_state),
+                         d->ssm_state, d->ssm_commit,
+                         static_cast<__nv_bfloat16*>(d->y),
+                         d->m, d->commit_len, d->ab_dtype, d->flags);
+}
+
+template <int SSM_FMT>
+static int32_t dispatch_gdn_wy_k2(const Q4GdnWyPrefillDesc* d,
+                                  const half* q_buf, const half* k_buf,
+                                  const half* a_buf, const half* qkg_buf,
+                                  const float* lg_buf, const float* b_buf,
+                                  __nv_bfloat16* y_tmp, Q4Stream stream) {
+    const dim3 grid2(4, Q4_GDN_NV, 1);
+    constexpr size_t smem_k2 = 28672;  // 28 KiB dynamic + 3,008 B static = 31,680 B -> 3 CTAs/SM!
+    return launch_kernel(k_gdn_wy_k2_c32<SSM_FMT>, grid2, dim3(128), smem_k2, stream, d->flags,
+                         static_cast<const __nv_bfloat16*>(d->qkv),
+                         static_cast<const __nv_bfloat16*>(d->conv_w),
+                         static_cast<const __nv_bfloat16*>(d->conv_state),
+                         q_buf, k_buf, a_buf, qkg_buf, lg_buf, b_buf,
+                         d->ssm_state, y_tmp, d->t);
+}
+
 }  // namespace q4
 
 using namespace q4;
@@ -1170,33 +1303,22 @@ int32_t q4_gdn_decode_step(const Q4GdnDecodeDesc* d, Q4Stream stream) {
         return Q4_ERR_INVALID_ARG;
     if (d->m <= 0 || d->m > 16) return Q4_ERR_INVALID_ARG;
 
+    const bool ssm_fp16 = (d->flags & Q4_FLAG_GDN_SSM_FP16) != 0u;
+    const bool ssm_bf16 = (d->flags & Q4_FLAG_GDN_SSM_BF16) != 0u;
+    if (ssm_fp16 && ssm_bf16) return Q4_ERR_INVALID_ARG;
+
     int32_t rc;
-    if (d->m == 1 && !(d->flags & Q4_FLAG_REPLAY_SSM)) {
-        // Interleaved read-compute-write M=1 path: 96 CTAs (exact 2.00 waves on 48 SMs), 8 state regs
-        const dim3 grid1(3, Q4_GDN_NV, 1);
-        rc = launch_kernel(k_gdn_decode_ssm_m1, grid1, dim3(128), 0, stream, d->flags,
-                           static_cast<const __nv_bfloat16*>(d->qkv), d->a_proj, d->b_proj,
-                           static_cast<const __nv_bfloat16*>(d->conv_w),
-                           static_cast<const float*>(d->a_log), static_cast<const float*>(d->dt_bias),
-                           static_cast<const __nv_bfloat16*>(d->conv_state),
-                           static_cast<float*>(d->ssm_state),
-                           static_cast<__nv_bfloat16*>(d->y),
-                           d->ab_dtype, d->flags);
-    } else {
-        // Pass 1: 128 CTAs (4 splits x 32 V-heads, exact 32 DV-rows/CTA, zero atomics!) x 128 threads
-        const dim3 grid1(4, Q4_GDN_NV, 1);
-        rc = launch_kernel(k_gdn_decode_ssm, grid1, dim3(128), 0, stream, d->flags,
-                           static_cast<const __nv_bfloat16*>(d->qkv), d->a_proj, d->b_proj,
-                           static_cast<const __nv_bfloat16*>(d->conv_w),
-                           static_cast<const float*>(d->a_log), static_cast<const float*>(d->dt_bias),
-                           static_cast<const __nv_bfloat16*>(d->conv_state),
-                           static_cast<float*>(d->ssm_state), static_cast<float*>(d->ssm_commit),
-                           static_cast<__nv_bfloat16*>(d->y),
-                           d->m, d->commit_len, d->ab_dtype, d->flags);
-    }
+    if (ssm_fp16)      rc = dispatch_gdn_decode_pass1<GDN_SSM_F16>(d, stream);
+    else if (ssm_bf16) rc = dispatch_gdn_decode_pass1<GDN_SSM_BF16>(d, stream);
+    else               rc = dispatch_gdn_decode_pass1<GDN_SSM_F32>(d, stream);
     if (rc != Q4_OK) return rc;
 
     // Pass 2: PDL-chained per-head RMSNorm(y) * gate(z) + race-free conv_state shift
+    // When Q4_FLAG_REPLAY_SSM is set, conv_state is NEVER mutated (strictly non-mutating verify!).
+    const bool skip_conv_shift = (d->flags & Q4_FLAG_REPLAY_SSM) != 0u;
+    const __nv_bfloat16* qkv_shift = skip_conv_shift ? nullptr : static_cast<const __nv_bfloat16*>(d->qkv);
+    __nv_bfloat16* cs_shift        = skip_conv_shift ? nullptr : static_cast<__nv_bfloat16*>(d->conv_state);
+
     const dim3 grid2(static_cast<unsigned>((d->m * Q4_GDN_NV + 3) / 4), 1, 1);
     const bool use_sigmoid = (d->flags & Q4_FLAG_GDN_SIGMOID_GATE) != 0u;
     if (use_sigmoid) {
@@ -1204,17 +1326,13 @@ int32_t q4_gdn_decode_step(const Q4GdnDecodeDesc* d, Q4Stream stream) {
                              static_cast<const __nv_bfloat16*>(d->z),
                              static_cast<const __nv_bfloat16*>(d->norm_w),
                              static_cast<__nv_bfloat16*>(d->y),
-                             static_cast<const __nv_bfloat16*>(d->qkv),
-                             static_cast<__nv_bfloat16*>(d->conv_state),
-                             d->m, Q4_GDN_NV, d->eps);
+                             qkv_shift, cs_shift, d->m, Q4_GDN_NV, d->eps);
     }
     return launch_kernel(k_gdn_rmsnorm_gate<false>, grid2, dim3(128), 0, stream, d->flags,
                          static_cast<const __nv_bfloat16*>(d->z),
                          static_cast<const __nv_bfloat16*>(d->norm_w),
                          static_cast<__nv_bfloat16*>(d->y),
-                         static_cast<const __nv_bfloat16*>(d->qkv),
-                         static_cast<__nv_bfloat16*>(d->conv_state),
-                         d->m, Q4_GDN_NV, d->eps);
+                         qkv_shift, cs_shift, d->m, Q4_GDN_NV, d->eps);
 }
 
 int32_t q4_gdn_wy_prefill(const Q4GdnWyPrefillDesc* d, Q4Stream stream) {
@@ -1223,21 +1341,25 @@ int32_t q4_gdn_wy_prefill(const Q4GdnWyPrefillDesc* d, Q4Stream stream) {
         return Q4_ERR_INVALID_ARG;
     if (d->t <= 0) return Q4_ERR_INVALID_ARG;
 
+    const bool ssm_fp16 = (d->flags & Q4_FLAG_GDN_SSM_FP16) != 0u;
+    const bool ssm_bf16 = (d->flags & Q4_FLAG_GDN_SSM_BF16) != 0u;
+    if (ssm_fp16 && ssm_bf16) return Q4_ERR_INVALID_ARG;
+
     const size_t T = static_cast<size_t>(d->t);
-    const size_t nchunks = (T + 63) / 64;
+    const size_t nchunks = (T + 31) / 32;
     auto align256 = [](size_t x) { return (x + 255) & ~size_t(255); };
 
     uint8_t* ws = static_cast<uint8_t*>(d->workspace);
     half* q_buf    = reinterpret_cast<half*>(ws); ws += align256(T * Q4_GDN_NK * Q4_GDN_DK * sizeof(half));
     half* k_buf    = reinterpret_cast<half*>(ws); ws += align256(T * Q4_GDN_NK * Q4_GDN_DK * sizeof(half));
-    half* a_buf    = reinterpret_cast<half*>(ws); ws += align256(nchunks * Q4_GDN_NV * 64 * 64 * sizeof(half));
-    half* qkg_buf  = reinterpret_cast<half*>(ws); ws += align256(nchunks * Q4_GDN_NV * 64 * 64 * sizeof(half));
+    half* a_buf    = reinterpret_cast<half*>(ws); ws += align256(nchunks * Q4_GDN_NV * 32 * 32 * sizeof(half));
+    half* qkg_buf  = reinterpret_cast<half*>(ws); ws += align256(nchunks * Q4_GDN_NV * 32 * 32 * sizeof(half));
     float* lg_buf  = reinterpret_cast<float*>(ws); ws += align256(T * Q4_GDN_NV * sizeof(float));
     float* b_buf   = reinterpret_cast<float*>(ws); ws += align256(T * Q4_GDN_NV * sizeof(float));
     __nv_bfloat16* y_tmp = d->y ? static_cast<__nv_bfloat16*>(d->y) : reinterpret_cast<__nv_bfloat16*>(ws);
 
     const dim3 grid1(static_cast<unsigned>(nchunks), Q4_GDN_NV, 1);
-    int32_t rc = launch_kernel(k_gdn_wy_k1_dyn, grid1, dim3(128), 49152, stream, d->flags,
+    int32_t rc = launch_kernel(k_gdn_wy_k1_c32, grid1, dim3(128), 20480, stream, d->flags,
                                static_cast<const __nv_bfloat16*>(d->qkv), d->a_proj, d->b_proj,
                                static_cast<const __nv_bfloat16*>(d->conv_w),
                                static_cast<const float*>(d->a_log), static_cast<const float*>(d->dt_bias),
@@ -1245,13 +1367,9 @@ int32_t q4_gdn_wy_prefill(const Q4GdnWyPrefillDesc* d, Q4Stream stream) {
                                q_buf, k_buf, a_buf, qkg_buf, lg_buf, b_buf, d->t, d->ab_dtype);
     if (rc != Q4_OK) return rc;
 
-    const dim3 grid2(4, Q4_GDN_NV, 1);
-    rc = launch_kernel(k_gdn_wy_k2, grid2, dim3(128), 49152, stream, d->flags,
-                       static_cast<const __nv_bfloat16*>(d->qkv),
-                       static_cast<const __nv_bfloat16*>(d->conv_w),
-                       static_cast<const __nv_bfloat16*>(d->conv_state),
-                       q_buf, k_buf, a_buf, qkg_buf, lg_buf, b_buf,
-                       static_cast<float*>(d->ssm_state), y_tmp, d->t);
+    if (ssm_fp16)      rc = dispatch_gdn_wy_k2<GDN_SSM_F16>(d, q_buf, k_buf, a_buf, qkg_buf, lg_buf, b_buf, y_tmp, stream);
+    else if (ssm_bf16) rc = dispatch_gdn_wy_k2<GDN_SSM_BF16>(d, q_buf, k_buf, a_buf, qkg_buf, lg_buf, b_buf, y_tmp, stream);
+    else               rc = dispatch_gdn_wy_k2<GDN_SSM_F32>(d, q_buf, k_buf, a_buf, qkg_buf, lg_buf, b_buf, y_tmp, stream);
     if (rc != Q4_OK) return rc;
 
     // Race-free Conv1D state shift (32 CTAs x 256 threads = 8192 channels, handles any T >= 1)

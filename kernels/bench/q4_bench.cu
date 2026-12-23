@@ -26,9 +26,11 @@ namespace {
 constexpr double GB10_DRAM_ROOF_GBS    = 235.8;   // Measured GB10 sustained DRAM ceiling
 constexpr double GB10_MXFP8_ROOF_TFLOP = 148.0;   // Measured GB10 sustained MXFP8 floor (peak ~176)
 
-// Phase 9 ABI-preserving flag bits (reserved upper bits of desc->flags; q4_kernels.h unchanged):
+// Phase 9 & 10 ABI-preserving flag bits (reserved upper bits of desc->flags; q4_kernels.h unchanged):
 constexpr uint32_t Q4_FLAG_HC_GATED_RESIDUAL = (1u << 16);
 constexpr uint32_t Q4_FLAG_GDN_SIGMOID_GATE  = (1u << 17);
+constexpr uint32_t Q4_FLAG_GDN_SSM_FP16      = (1u << 18);
+constexpr uint32_t Q4_FLAG_GDN_SSM_BF16      = (1u << 19);
 
 #define Q4_CHECK(expr) do { \
     int32_t _st = (expr); \
@@ -433,6 +435,74 @@ bool test_parity_exl3_dense(Q4Stream stream) {
         Q4_CHECK(q4_cuda_free(d_tr)); Q4_CHECK(q4_cuda_free(d_suh)); Q4_CHECK(q4_cuda_free(d_svh));
         Q4_CHECK(q4_cuda_free(d_x)); Q4_CHECK(q4_cuda_free(d_y));
         Q4_CHECK(q4_cuda_free(d_z)); Q4_CHECK(q4_cuda_free(d_cnt));
+    }
+
+    // Phase 10: FP16-TC Exact EXL3 Dense Prefill for M > 256 (odd M=300 & M=512, K2=8/12/16, FUSED_ROT_IN + pre-rot xh + ACCUM_OUT)
+    for (int k2 : k2_list) {
+        const int pk = 256, pn = 256;
+        const size_t t_words = static_cast<size_t>(pk / 16) * (pn / 16) * (4 * k2);
+        std::vector<uint32_t> h_trellis(t_words);
+        for (auto& w : h_trellis) w = rng.u32();
+        std::vector<half> h_suh(pk), h_svh(pn);
+        for (int i = 0; i < pk; ++i) h_suh[i] = __float2half(rng.uniform(-1.0f, 1.0f));
+        for (int i = 0; i < pn; ++i) h_svh[i] = __float2half(rng.uniform(-1.0f, 1.0f));
+
+        void *d_tr = nullptr, *d_suh = nullptr, *d_svh = nullptr;
+        Q4_CHECK(q4_cuda_malloc(&d_tr, t_words * 4));
+        Q4_CHECK(q4_cuda_malloc(&d_suh, pk * 2));
+        Q4_CHECK(q4_cuda_malloc(&d_svh, pn * 2));
+        Q4_CHECK(q4_cuda_memcpy_h2d(d_tr, h_trellis.data(), t_words * 4));
+        Q4_CHECK(q4_cuda_memcpy_h2d(d_suh, h_suh.data(), pk * 2));
+        Q4_CHECK(q4_cuda_memcpy_h2d(d_svh, h_svh.data(), pn * 2));
+
+        for (int pm : {300, 512}) {
+            std::vector<__nv_bfloat16> h_x_bf16(static_cast<size_t>(pm) * pk);
+            std::vector<float> h_x_f32(static_cast<size_t>(pm) * pk);
+            for (size_t i = 0; i < h_x_bf16.size(); ++i) {
+                h_x_bf16[i] = __float2bfloat16(rng.uniform(-1.0f, 1.0f));
+                h_x_f32[i] = __bfloat162float(h_x_bf16[i]);
+            }
+            std::vector<float> ref;
+            cpu_exl3_matvec_ref(h_x_f32, h_trellis, h_suh, h_svh, pm, pn, pk, k2, ref);
+
+            void *d_x = nullptr, *d_xh = nullptr, *d_y = nullptr;
+            Q4_CHECK(q4_cuda_malloc(&d_x, h_x_bf16.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_xh, h_x_bf16.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_y, static_cast<size_t>(pm) * pn * 4));
+            Q4_CHECK(q4_cuda_memcpy_h2d(d_x, h_x_bf16.data(), h_x_bf16.size() * 2));
+
+            // Mode A: FUSED_ROT_IN + PDL
+            Q4Exl3DenseDesc desc{};
+            desc.x = d_x; desc.trellis = d_tr; desc.suh = d_suh; desc.svh = d_svh; desc.y = d_y;
+            desc.m = pm; desc.n = pn; desc.k = pk; desc.k2 = k2; desc.codebook = Q4_CB_MUL1;
+            desc.x_dtype = Q4_DTYPE_BF16; desc.y_dtype = Q4_DTYPE_F32;
+            desc.flags = Q4_FLAG_FUSED_ROT_IN | Q4_FLAG_EVICT_FIRST | Q4_FLAG_PDL;
+            Q4_CHECK(q4_exl3_dense_decode(&desc, stream));
+            Q4_CHECK(q4_cuda_stream_sync(stream));
+            std::vector<float> gpu(static_cast<size_t>(pm) * pn);
+            Q4_CHECK(q4_cuda_memcpy_d2h(gpu.data(), d_y, gpu.size() * 4));
+            ErrStats st = compare_vecs(gpu, ref);
+
+            // Mode B: Pre-rotated xh + ACCUM_OUT (doubles ref!)
+            Q4_CHECK(q4_exl3_rot_in(d_x, d_suh, d_xh, pm, pk, Q4_DTYPE_BF16, Q4_FLAG_PDL, stream));
+            desc.x = d_xh; desc.x_dtype = Q4_DTYPE_F16;
+            desc.flags = Q4_FLAG_ACCUM_OUT | Q4_FLAG_PDL;
+            Q4_CHECK(q4_exl3_dense_decode(&desc, stream));
+            Q4_CHECK(q4_cuda_stream_sync(stream));
+            std::vector<float> gpu2(static_cast<size_t>(pm) * pn), ref2(ref.size());
+            for (size_t i = 0; i < ref.size(); ++i) ref2[i] = 2.0f * ref[i];
+            Q4_CHECK(q4_cuda_memcpy_d2h(gpu2.data(), d_y, gpu2.size() * 4));
+            ErrStats st2 = compare_vecs(gpu2, ref2);
+
+            bool pass = (st.cosine > 0.9999 && st.rmse < 0.02 && st2.cosine > 0.9999 && st2.rmse < 0.04);
+            if (!pass) ok = false;
+            std::printf("  [PARITY] EXL3 Dense Prefill FP16-TC K2=%2d M=%3d: fused_cos=%.6f accum_cos=%.6f rmse=%.5f %s\n",
+                        k2, pm, st.cosine, st2.cosine, st.rmse, pass ? "PASS" : "FAIL");
+
+            Q4_CHECK(q4_cuda_free(d_x)); Q4_CHECK(q4_cuda_free(d_xh)); Q4_CHECK(q4_cuda_free(d_y));
+        }
+
+        Q4_CHECK(q4_cuda_free(d_tr)); Q4_CHECK(q4_cuda_free(d_suh)); Q4_CHECK(q4_cuda_free(d_svh));
     }
     return ok;
 }
@@ -1237,18 +1307,27 @@ bool test_parity_gdn(Q4Stream stream) {
         Q4_CHECK(q4_gdn_decode_step(&d, stream));
         Q4_CHECK(q4_cuda_stream_sync(stream));
 
-        std::vector<__nv_bfloat16> gy_bf16(M * NV * DV);
+        std::vector<__nv_bfloat16> gy_bf16(M * NV * DV), gcst_after(3 * CH);
         std::vector<float> gy(M * NV * DV), g_cmit(h_ssm.size());
         Q4_CHECK(q4_cuda_memcpy_d2h(gy_bf16.data(), d_y, gy_bf16.size() * 2));
         Q4_CHECK(q4_cuda_memcpy_d2h(g_cmit.data(), d_cmit, g_cmit.size() * 4));
+        Q4_CHECK(q4_cuda_memcpy_d2h(gcst_after.data(), d_cst, gcst_after.size() * 2));
         for (size_t i = 0; i < gy.size(); ++i) gy[i] = __bfloat162float(gy_bf16[i]);
+
+        int conv_mutated = 0;
+        for (size_t i = 0; i < h_cst.size(); ++i) {
+            uint16_t a = 0, b = 0;
+            std::memcpy(&a, &h_cst[i], 2);
+            std::memcpy(&b, &gcst_after[i], 2);
+            if (a != b) ++conv_mutated;
+        }
 
         ErrStats st_y = compare_vecs(gy, ref_y);
         ErrStats st_s = compare_vecs(g_cmit, ref_ssm_c3);
-        bool pass = (st_y.cosine > 0.9998 && st_s.cosine > 0.99999);
+        bool pass = (st_y.cosine > 0.9998 && st_s.cosine > 0.99999 && conv_mutated == 0);
         if (!pass) ok = false;
-        std::printf("  [PARITY] GDN Decode ReplaySSM (M=%d, commit=%d): y_cos=%.6f ssm_cos=%.6f %s\n",
-                    M, commit_len, st_y.cosine, st_s.cosine, pass ? "PASS" : "FAIL");
+        std::printf("  [PARITY] GDN Decode ReplaySSM (M=%d, commit=%d): y_cos=%.6f ssm_cos=%.6f conv_mut=%d %s\n",
+                    M, commit_len, st_y.cosine, st_s.cosine, conv_mutated, pass ? "PASS" : "FAIL");
 
         Q4_CHECK(q4_cuda_free(d_qkv)); Q4_CHECK(q4_cuda_free(d_z)); Q4_CHECK(q4_cuda_free(d_a));
         Q4_CHECK(q4_cuda_free(d_b)); Q4_CHECK(q4_cuda_free(d_cw)); Q4_CHECK(q4_cuda_free(d_al));
@@ -1367,6 +1446,171 @@ bool test_parity_gdn(Q4Stream stream) {
         Q4_CHECK(q4_cuda_free(d_b)); Q4_CHECK(q4_cuda_free(d_cw)); Q4_CHECK(q4_cuda_free(d_al));
         Q4_CHECK(q4_cuda_free(d_dt)); Q4_CHECK(q4_cuda_free(d_nw)); Q4_CHECK(q4_cuda_free(d_cst));
         Q4_CHECK(q4_cuda_free(d_ssm)); Q4_CHECK(q4_cuda_free(d_y));
+    }
+
+    // 4. Phase 10: Compact 16-bit SSM state (Q4_FLAG_GDN_SSM_FP16 bit18 & Q4_FLAG_GDN_SSM_BF16 bit19)
+    //    across Decode M=1, Decode ReplaySSM M=6 commit=3, and WY Prefill T=130!
+    for (int fmt = 0; fmt < 2; ++fmt) {
+        const uint32_t ssm_flag = (fmt == 0) ? Q4_FLAG_GDN_SSM_FP16 : Q4_FLAG_GDN_SSM_BF16;
+        const char* fmt_name    = (fmt == 0) ? "SSM_FP16(bit18)" : "SSM_BF16(bit19)";
+        std::vector<uint16_t> h_ssm16(h_ssm.size());
+        std::vector<float> h_ssm_q(h_ssm.size());
+        for (size_t i = 0; i < h_ssm.size(); ++i) {
+            if (fmt == 0) {
+                half hv = __float2half_rn(h_ssm[i]);
+                std::memcpy(&h_ssm16[i], &hv, 2);
+                h_ssm_q[i] = __half2float(hv);
+            } else {
+                __nv_bfloat16 bv = __float2bfloat16_rn(h_ssm[i]);
+                std::memcpy(&h_ssm16[i], &bv, 2);
+                h_ssm_q[i] = __bfloat162float(bv);
+            }
+        }
+
+        // 4a. Decode M=1 + ReplaySSM M=6 commit=3
+        {
+            const int M = 6, commit_len = 3;
+            std::vector<__nv_bfloat16> h_qkv(M * CH), h_z(M * NV * DV);
+            std::vector<half> h_a(M * NV), h_b(M * NV);
+            for (auto& v : h_qkv) v = __float2bfloat16(rng.uniform(-0.8f, 0.8f));
+            for (auto& v : h_z) v = __float2bfloat16(rng.uniform(-1.0f, 1.0f));
+            for (auto& v : h_a) v = __float2half(rng.uniform(-1.0f, 1.0f));
+            for (auto& v : h_b) v = __float2half(rng.uniform(-1.0f, 1.0f));
+
+            std::vector<float> ref_y1, ref_s1, ref_y6, ref_s6, ref_y3, ref_s3;
+            run_cpu_gdn(h_qkv, h_z, h_a, h_b, h_cw, h_alog, h_dtb, h_nw, h_cst, h_ssm_q, 1, ref_y1, ref_s1);
+            run_cpu_gdn(h_qkv, h_z, h_a, h_b, h_cw, h_alog, h_dtb, h_nw, h_cst, h_ssm_q, M, ref_y6, ref_s6);
+            run_cpu_gdn(h_qkv, h_z, h_a, h_b, h_cw, h_alog, h_dtb, h_nw, h_cst, h_ssm_q, commit_len, ref_y3, ref_s3);
+
+            void *d_qkv, *d_z, *d_a, *d_b, *d_cw, *d_al, *d_dt, *d_nw, *d_cst, *d_ssm, *d_cmit, *d_y;
+            Q4_CHECK(q4_cuda_malloc(&d_qkv, h_qkv.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_qkv, h_qkv.data(), h_qkv.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_z, h_z.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_z, h_z.data(), h_z.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_a, h_a.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_a, h_a.data(), h_a.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_b, h_b.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_b, h_b.data(), h_b.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_cw, h_cw.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_cw, h_cw.data(), h_cw.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_al, h_alog.size() * 4)); Q4_CHECK(q4_cuda_memcpy_h2d(d_al, h_alog.data(), h_alog.size() * 4));
+            Q4_CHECK(q4_cuda_malloc(&d_dt, h_dtb.size() * 4)); Q4_CHECK(q4_cuda_memcpy_h2d(d_dt, h_dtb.data(), h_dtb.size() * 4));
+            Q4_CHECK(q4_cuda_malloc(&d_nw, h_nw.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_nw, h_nw.data(), h_nw.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_cst, h_cst.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_ssm, h_ssm16.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_cmit, h_ssm16.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_y, M * NV * DV * 2));
+
+            // M=1 interleaved
+            Q4_CHECK(q4_cuda_memcpy_h2d(d_cst, h_cst.data(), h_cst.size() * 2));
+            Q4_CHECK(q4_cuda_memcpy_h2d(d_ssm, h_ssm16.data(), h_ssm16.size() * 2));
+            Q4GdnDecodeDesc d1{};
+            d1.qkv = d_qkv; d1.z = d_z; d1.a_proj = d_a; d1.b_proj = d_b;
+            d1.conv_w = d_cw; d1.a_log = d_al; d1.dt_bias = d_dt; d1.norm_w = d_nw;
+            d1.conv_state = d_cst; d1.ssm_state = d_ssm; d1.y = d_y;
+            d1.m = 1; d1.commit_len = 1; d1.ab_dtype = Q4_DTYPE_F16; d1.eps = eps;
+            d1.flags = Q4_FLAG_PDL | Q4_FLAG_EVICT_FIRST | ssm_flag;
+            Q4_CHECK(q4_gdn_decode_step(&d1, stream));
+            Q4_CHECK(q4_cuda_stream_sync(stream));
+
+            std::vector<__nv_bfloat16> gy1_b(NV * DV);
+            std::vector<uint16_t> gs1_16(h_ssm16.size());
+            std::vector<float> gy1(NV * DV), gs1(h_ssm.size());
+            Q4_CHECK(q4_cuda_memcpy_d2h(gy1_b.data(), d_y, gy1_b.size() * 2));
+            Q4_CHECK(q4_cuda_memcpy_d2h(gs1_16.data(), d_ssm, gs1_16.size() * 2));
+            for (size_t i = 0; i < gy1.size(); ++i) gy1[i] = __bfloat162float(gy1_b[i]);
+            for (size_t i = 0; i < gs1.size(); ++i) {
+                if (fmt == 0) { half h; std::memcpy(&h, &gs1_16[i], 2); gs1[i] = __half2float(h); }
+                else { __nv_bfloat16 b; std::memcpy(&b, &gs1_16[i], 2); gs1[i] = __bfloat162float(b); }
+            }
+            ErrStats sy1 = compare_vecs(gy1, ref_y1), ss1 = compare_vecs(gs1, ref_s1);
+
+            // ReplaySSM M=6 commit=3
+            Q4_CHECK(q4_cuda_memcpy_h2d(d_cst, h_cst.data(), h_cst.size() * 2));
+            Q4_CHECK(q4_cuda_memcpy_h2d(d_ssm, h_ssm16.data(), h_ssm16.size() * 2));
+            Q4GdnDecodeDesc d6 = d1;
+            d6.m = M; d6.commit_len = commit_len; d6.ssm_commit = d_cmit;
+            d6.flags = Q4_FLAG_PDL | Q4_FLAG_EVICT_FIRST | Q4_FLAG_REPLAY_SSM | ssm_flag;
+            Q4_CHECK(q4_gdn_decode_step(&d6, stream));
+            Q4_CHECK(q4_cuda_stream_sync(stream));
+
+            std::vector<__nv_bfloat16> gy6_b(M * NV * DV);
+            std::vector<uint16_t> gs3_16(h_ssm16.size());
+            std::vector<float> gy6(M * NV * DV), gs3(h_ssm.size());
+            Q4_CHECK(q4_cuda_memcpy_d2h(gy6_b.data(), d_y, gy6_b.size() * 2));
+            Q4_CHECK(q4_cuda_memcpy_d2h(gs3_16.data(), d_cmit, gs3_16.size() * 2));
+            for (size_t i = 0; i < gy6.size(); ++i) gy6[i] = __bfloat162float(gy6_b[i]);
+            for (size_t i = 0; i < gs3.size(); ++i) {
+                if (fmt == 0) { half h; std::memcpy(&h, &gs3_16[i], 2); gs3[i] = __half2float(h); }
+                else { __nv_bfloat16 b; std::memcpy(&b, &gs3_16[i], 2); gs3[i] = __bfloat162float(b); }
+            }
+            ErrStats sy6 = compare_vecs(gy6, ref_y6), ss3 = compare_vecs(gs3, ref_s3);
+
+            bool pass = (sy1.cosine > 0.9998 && ss1.cosine > 0.999 && sy6.cosine > 0.9998 && ss3.cosine > 0.999);
+            if (!pass) ok = false;
+            std::printf("  [PARITY] GDN Decode %s (M=1 & Replay M=6): m1_y=%.6f m1_s=%.6f r6_y=%.6f r6_s=%.6f %s\n",
+                        fmt_name, sy1.cosine, ss1.cosine, sy6.cosine, ss3.cosine, pass ? "PASS" : "FAIL");
+
+            Q4_CHECK(q4_cuda_free(d_qkv)); Q4_CHECK(q4_cuda_free(d_z)); Q4_CHECK(q4_cuda_free(d_a));
+            Q4_CHECK(q4_cuda_free(d_b)); Q4_CHECK(q4_cuda_free(d_cw)); Q4_CHECK(q4_cuda_free(d_al));
+            Q4_CHECK(q4_cuda_free(d_dt)); Q4_CHECK(q4_cuda_free(d_nw)); Q4_CHECK(q4_cuda_free(d_cst));
+            Q4_CHECK(q4_cuda_free(d_ssm)); Q4_CHECK(q4_cuda_free(d_cmit)); Q4_CHECK(q4_cuda_free(d_y));
+        }
+
+        // 4b. GDN WY Prefill T=130 with compact 16-bit SSM
+        {
+            const int T = 130;
+            std::vector<__nv_bfloat16> h_qkv(T * CH), h_z(T * NV * DV);
+            std::vector<half> h_a(T * NV), h_b(T * NV);
+            for (auto& v : h_qkv) v = __float2bfloat16(rng.uniform(-0.8f, 0.8f));
+            for (auto& v : h_z) v = __float2bfloat16(rng.uniform(-1.0f, 1.0f));
+            for (auto& v : h_a) v = __float2half(rng.uniform(-1.0f, 1.0f));
+            for (auto& v : h_b) v = __float2half(rng.uniform(-1.0f, 1.0f));
+
+            std::vector<float> ref_y, ref_ssm;
+            run_cpu_gdn(h_qkv, h_z, h_a, h_b, h_cw, h_alog, h_dtb, h_nw, h_cst, h_ssm_q, T, ref_y, ref_ssm);
+
+            Q4WorkspaceReq wreq{};
+            Q4_CHECK(q4_workspace_query(16, T, &wreq));
+            void *d_qkv, *d_z, *d_a, *d_b, *d_cw, *d_al, *d_dt, *d_nw, *d_cst, *d_ssm, *d_y, *d_ws;
+            Q4_CHECK(q4_cuda_malloc(&d_qkv, h_qkv.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_qkv, h_qkv.data(), h_qkv.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_z, h_z.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_z, h_z.data(), h_z.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_a, h_a.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_a, h_a.data(), h_a.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_b, h_b.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_b, h_b.data(), h_b.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_cw, h_cw.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_cw, h_cw.data(), h_cw.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_al, h_alog.size() * 4)); Q4_CHECK(q4_cuda_memcpy_h2d(d_al, h_alog.data(), h_alog.size() * 4));
+            Q4_CHECK(q4_cuda_malloc(&d_dt, h_dtb.size() * 4)); Q4_CHECK(q4_cuda_memcpy_h2d(d_dt, h_dtb.data(), h_dtb.size() * 4));
+            Q4_CHECK(q4_cuda_malloc(&d_nw, h_nw.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_nw, h_nw.data(), h_nw.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_cst, h_cst.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_cst, h_cst.data(), h_cst.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_ssm, h_ssm16.size() * 2)); Q4_CHECK(q4_cuda_memcpy_h2d(d_ssm, h_ssm16.data(), h_ssm16.size() * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_y, T * NV * DV * 2));
+            Q4_CHECK(q4_cuda_malloc(&d_ws, wreq.gdn_wy_bytes));
+
+            Q4GdnWyPrefillDesc dw{};
+            dw.qkv = d_qkv; dw.z = d_z; dw.a_proj = d_a; dw.b_proj = d_b;
+            dw.conv_w = d_cw; dw.a_log = d_al; dw.dt_bias = d_dt; dw.norm_w = d_nw;
+            dw.conv_state = d_cst; dw.ssm_state = d_ssm; dw.y = d_y; dw.workspace = d_ws;
+            dw.t = T; dw.ab_dtype = Q4_DTYPE_F16; dw.eps = eps;
+            dw.flags = Q4_FLAG_PDL | ssm_flag;
+            Q4_CHECK(q4_gdn_wy_prefill(&dw, stream));
+            Q4_CHECK(q4_cuda_stream_sync(stream));
+
+            std::vector<__nv_bfloat16> gy_b(T * NV * DV);
+            std::vector<uint16_t> gs_16(h_ssm16.size());
+            std::vector<float> gy(T * NV * DV), gs(h_ssm.size());
+            Q4_CHECK(q4_cuda_memcpy_d2h(gy_b.data(), d_y, gy_b.size() * 2));
+            Q4_CHECK(q4_cuda_memcpy_d2h(gs_16.data(), d_ssm, gs_16.size() * 2));
+            for (size_t i = 0; i < gy.size(); ++i) gy[i] = __bfloat162float(gy_b[i]);
+            for (size_t i = 0; i < gs.size(); ++i) {
+                if (fmt == 0) { half h; std::memcpy(&h, &gs_16[i], 2); gs[i] = __half2float(h); }
+                else { __nv_bfloat16 b; std::memcpy(&b, &gs_16[i], 2); gs[i] = __bfloat162float(b); }
+            }
+            ErrStats sy = compare_vecs(gy, ref_y), ss = compare_vecs(gs, ref_ssm);
+            bool pass = (sy.cosine > 0.998 && ss.cosine > 0.998);
+            if (!pass) ok = false;
+            std::printf("  [PARITY] GDN WY Prefill %s (T=%d): y_cos=%.6f ssm_cos=%.6f %s\n",
+                        fmt_name, T, sy.cosine, ss.cosine, pass ? "PASS" : "FAIL");
+
+            Q4_CHECK(q4_cuda_free(d_qkv)); Q4_CHECK(q4_cuda_free(d_z)); Q4_CHECK(q4_cuda_free(d_a));
+            Q4_CHECK(q4_cuda_free(d_b)); Q4_CHECK(q4_cuda_free(d_cw)); Q4_CHECK(q4_cuda_free(d_al));
+            Q4_CHECK(q4_cuda_free(d_dt)); Q4_CHECK(q4_cuda_free(d_nw)); Q4_CHECK(q4_cuda_free(d_cst));
+            Q4_CHECK(q4_cuda_free(d_ssm)); Q4_CHECK(q4_cuda_free(d_y)); Q4_CHECK(q4_cuda_free(d_ws));
+        }
     }
     return ok;
 }
@@ -2693,6 +2937,44 @@ void run_cold_microbenches(Q4Stream stream) {
         Q4_CHECK(q4_cuda_free(d_x)); Q4_CHECK(q4_cuda_free(d_tr_pool)); Q4_CHECK(q4_cuda_free(d_suh));
         Q4_CHECK(q4_cuda_free(d_svh)); Q4_CHECK(q4_cuda_free(d_y)); Q4_CHECK(q4_cuda_free(d_z));
         Q4_CHECK(q4_cuda_free(d_cnt));
+
+        // Phase 10: FP16-TC Exact EXL3 Dense Prefill (M > 256: 4096->2048 & 2048->8192 at M=512, 2048, 4096)
+        {
+            const int pf_max_m = 4096, pf_max_k = 4096, pf_max_n = 8192;
+            void *p_x, *p_tr, *p_suh, *p_svh, *p_y;
+            const size_t pf_tr_bytes = static_cast<size_t>(pf_max_k / 16) * (pf_max_n / 16) * (4 * k2) * 4;
+            Q4_CHECK(q4_cuda_malloc(&p_x, static_cast<size_t>(pf_max_m) * pf_max_k * 2));
+            Q4_CHECK(q4_cuda_malloc(&p_tr, pf_tr_bytes));
+            Q4_CHECK(q4_cuda_malloc(&p_suh, pf_max_k * 2));
+            Q4_CHECK(q4_cuda_malloc(&p_svh, pf_max_n * 2));
+            Q4_CHECK(q4_cuda_malloc(&p_y, static_cast<size_t>(pf_max_m) * pf_max_n * 2));
+            Q4_CHECK(q4_cuda_memset_async(p_x, 0x3c, static_cast<size_t>(pf_max_m) * pf_max_k * 2, stream));
+            Q4_CHECK(q4_cuda_memset_async(p_tr, 0x55, pf_tr_bytes, stream));
+            Q4_CHECK(q4_cuda_memset_async(p_suh, 0x3c, pf_max_k * 2, stream));
+            Q4_CHECK(q4_cuda_memset_async(p_svh, 0x3c, pf_max_n * 2, stream));
+
+            struct PfShape { const char* name; int k; int n; };
+            const PfShape pf_sh[] = {
+                {"DensePF 4096->2048", 4096, 2048},
+                {"DensePF 2048->8192", 2048, 8192},
+            };
+            for (const auto& ps : pf_sh) {
+                for (int pm : {512, 2048, 4096}) {
+                    Q4Exl3DenseDesc d{};
+                    d.x = p_x; d.trellis = p_tr; d.suh = p_suh; d.svh = p_svh; d.y = p_y;
+                    d.m = pm; d.n = ps.n; d.k = ps.k; d.k2 = k2; d.codebook = Q4_CB_MUL1;
+                    d.x_dtype = Q4_DTYPE_BF16; d.y_dtype = Q4_DTYPE_BF16;
+                    d.flags = Q4_FLAG_FUSED_ROT_IN | Q4_FLAG_PDL | Q4_FLAG_EVICT_FIRST;
+                    double us = bench_cold_graph_us(flusher, stream, [&]() {
+                        Q4_CHECK(q4_exl3_dense_decode(&d, stream));
+                    }, 2, 9);
+                    double tf = (2.0 * static_cast<double>(pm) * ps.n * ps.k / 1e12) / (us / 1e6);
+                    std::printf("  %-20s M=%4d FP16-TC : %7.2f us | %6.1f TFLOPS\n", ps.name, pm, us, tf);
+                }
+            }
+            Q4_CHECK(q4_cuda_free(p_x)); Q4_CHECK(q4_cuda_free(p_tr));
+            Q4_CHECK(q4_cuda_free(p_suh)); Q4_CHECK(q4_cuda_free(p_svh)); Q4_CHECK(q4_cuda_free(p_y));
+        }
     }
 
     // ---- 2. MoE Router + EXL3 Routed MoE Decode (E=256, topk=8, K=2048, inter=512, K2=8) ----
@@ -3175,22 +3457,45 @@ void run_cold_microbenches(Q4Stream stream) {
             }, 2, 9);
             const double us_per = tot_us / GDN_LAYERS;
             const double gbs = (ssm_rw_bytes / 1e9) / (us_per / 1e6);
-            std::printf("  GDN 30-layer M=1     (in-graph)     : %7.2f us/call (%6.3f ms/step) | %6.1f GB/s | %5.1f%% DRAM roof\n",
-                        us_per, tot_us / 1000.0, gbs, 100.0 * gbs / GB10_DRAM_ROOF_GBS);
+            std::printf("  GDN 30-layer M=1 F32 (in-graph)     : %7.2f us/call (%6.3f ms/step, x32=%.2f ms) | %6.1f GB/s | %5.1f%% DRAM roof\n",
+                        us_per, tot_us / 1000.0, 32.0 * tot_us / 1000.0, gbs, 100.0 * gbs / GB10_DRAM_ROOF_GBS);
+
+            // Phase 10: Compact 16-bit SSM (FP16 bit18 & BF16 bit19) 30-layer M=1 in-graph chain (half DRAM traffic!)
+            const double ssm16_rw_bytes = 2.0 * NV * DV * DK * 2.0;  // 2.097 MB/layer
+            for (int fmt = 0; fmt < 2; ++fmt) {
+                const uint32_t sf = (fmt == 0) ? Q4_FLAG_GDN_SSM_FP16 : Q4_FLAG_GDN_SSM_BF16;
+                const char* fl    = (fmt == 0) ? "FP16" : "BF16";
+                const size_t ssm16_sz = static_cast<size_t>(NV) * DV * DK * 2;
+                d.flags = Q4_FLAG_PDL | Q4_FLAG_EVICT_FIRST | sf;
+                double tot16_us = bench_cold_graph_us(flusher, stream, [&]() {
+                    for (int l = 0; l < GDN_LAYERS; ++l) {
+                        d.ssm_state = static_cast<uint8_t*>(p_ssm) + static_cast<size_t>(l) * ssm16_sz;
+                        Q4_CHECK(q4_gdn_decode_step(&d, stream));
+                    }
+                }, 2, 9);
+                const double us16_per = tot16_us / GDN_LAYERS;
+                const double gbs16 = (ssm16_rw_bytes / 1e9) / (us16_per / 1e6);
+                std::printf("  GDN 30-layer M=1 %s (in-graph)    : %7.2f us/call (%6.3f ms/step, x32=%.2f ms) | %6.1f GB/s | %5.1f%% DRAM roof\n",
+                            fl, us16_per, tot16_us / 1000.0, 32.0 * tot16_us / 1000.0, gbs16, 100.0 * gbs16 / GB10_DRAM_ROOF_GBS);
+            }
             Q4_CHECK(q4_cuda_free(p_ssm));
         }
 
-        // GDN WY Prefill T=2048 and T=8192
+        // GDN WY Prefill T=2048 and T=8192 (F32 & FP16 SSM)
         for (int T : {2048, 8192}) {
-            Q4GdnWyPrefillDesc d{};
-            d.qkv = d_qkv; d.z = d_z; d.a_proj = d_a; d.b_proj = d_b;
-            d.conv_w = d_cw; d.a_log = d_al; d.dt_bias = d_dt; d.norm_w = d_nw;
-            d.conv_state = d_cst; d.ssm_state = d_ssm; d.y = d_y; d.workspace = d_ws;
-            d.t = T; d.ab_dtype = Q4_DTYPE_F16; d.eps = 1e-6f;
-            double us = bench_cold_graph_us(flusher, stream, [&]() {
-                Q4_CHECK(q4_gdn_wy_prefill(&d, stream));
-            }, 2, 9);
-            std::printf("  GDN WY Prefill       T=%4d         : %7.2f us | %.2f us/tok\n", T, us, us / static_cast<double>(T));
+            for (int fmt = 0; fmt < 2; ++fmt) {
+                Q4GdnWyPrefillDesc d{};
+                d.qkv = d_qkv; d.z = d_z; d.a_proj = d_a; d.b_proj = d_b;
+                d.conv_w = d_cw; d.a_log = d_al; d.dt_bias = d_dt; d.norm_w = d_nw;
+                d.conv_state = d_cst; d.ssm_state = d_ssm; d.y = d_y; d.workspace = d_ws;
+                d.t = T; d.ab_dtype = Q4_DTYPE_F16; d.eps = 1e-6f;
+                d.flags = Q4_FLAG_PDL | ((fmt == 1) ? Q4_FLAG_GDN_SSM_FP16 : 0u);
+                double us = bench_cold_graph_us(flusher, stream, [&]() {
+                    Q4_CHECK(q4_gdn_wy_prefill(&d, stream));
+                }, 2, 9);
+                std::printf("  GDN WY Prefill %-4s  T=%4d         : %7.2f us | %.2f us/tok (30L = %6.1f ms)\n",
+                            fmt == 0 ? "F32" : "FP16", T, us, us / static_cast<double>(T), us * 30.0 / 1000.0);
+            }
         }
 
         Q4_CHECK(q4_cuda_free(d_qkv)); Q4_CHECK(q4_cuda_free(d_z)); Q4_CHECK(q4_cuda_free(d_a));
