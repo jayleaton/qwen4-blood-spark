@@ -1,0 +1,281 @@
+/// `qwen4-blood` CLI entrypoint:
+/// - `inspect-checkpoint <model_dir> [drafter_dir]`: pure-CPU real safetensors + PLE n-gram verification (0 GPU use)
+/// - `probe [kernels_so]`: live CUDA device + `libq4_kernels.so` ABI v1 workspace probe
+/// - `bench-decode <model_dir> <kernels_so> [steps]`: live GPU load + CUDA Graph decode & verify timing
+/// - `help`: prints usage
+namespace app
+
+priv fn print_line(line: str) -> () needs { std.sys.Stdio } {
+    let out = "${line}\n"
+    let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(out))).ok()
+}
+
+priv fn parse_u32_or(s: str, fallback: u32) -> u32 {
+    let acc: u32 = 0u32
+    if s.is_empty() { return fallback }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return fallback }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+    }
+    acc
+}
+
+/// Pure-CPU real checkpoint verification: parses `config.json` (+ optional DFlash2 config),
+/// mmaps all 3 EXL3 shards and the 40.96 GB PLE n-gram safetensors file, counts tensors/bytes,
+/// and exercises a live 3-gram gather without touching the GPU.
+pub fn run_inspect_checkpoint(model_dir: str, drafter_dir_opt: Option<str>) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs, std.sys.Stdio } {
+    let config = try {
+        weights.Qwen4Config.load(model_dir)?
+    } catch {
+        e => {
+            print_line("ERROR: failed loading Qwen4 config: ${e}")
+            return 1u8
+        }
+    }
+    print_line("qwen4_config: layers=${config.num_hidden_layers} (gdn=${config.gdn_layer_count()}, full=${config.full_attn_layer_count()}), hidden=${config.hidden_size}, vocab=${config.vocab_size}, experts=${config.num_experts} top_k=${config.num_experts_per_tok}, hc=${config.hc_count}x${config.hc_lowrank}, ple_shards=${config.split_ngram_parts}")
+
+    let total_tensors: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    for s in 1u32..=3u32 {
+        let p = std.path.join(model_dir, "model-0000${s}-of-00003.safetensors")
+        let sf = try {
+            weights.SafetensorsFile.open(p)?
+        } catch {
+            e => {
+                print_line("ERROR: failed opening shard ${s}: ${e}")
+                return 1u8
+            }
+        }
+        let cnt = sf.tensors.len()
+        let sz = sf.mapping.len
+        total_tensors += cnt
+        total_bytes += sz
+        print_line("shard_${s}: tensors=${cnt} file_bytes=${sz} header_bytes=${sf.data_base}")
+        let _ = (try weights.SafetensorsFile.close(move sf)).ok()
+    }
+    print_line("exl3_shards_total: tensors=${total_tensors} bytes=${total_bytes}")
+
+    let ple = try {
+        weights.PleNgramTable.open(model_dir, config)?
+    } catch {
+        e => {
+            print_line("ERROR: failed opening PLE ngram_embedding.safetensors: ${e}")
+            return 1u8
+        }
+    }
+    let gather_bytes = ple.heads_per_ngram.to_u64() * 256u64
+    let gathered: Vec<u8> = Vec.filled(gather_bytes, 0u8)
+    let read_n = try {
+        ple.gather_token_into(100u32, 200u32, 300u32, mut gathered.items.slice_mut(0u64, gather_bytes))?
+    } catch {
+        e => {
+            print_line("ERROR: PLE gather failed: ${e}")
+            let _ = (try weights.PleNgramTable.close(move ple)).ok()
+            return 1u8
+        }
+    }
+    print_line("ple_ngram: file_bytes=${ple.file.mapping.len} shards=${ple.shards.len()} multipliers=[${ple.multipliers[0]},${ple.multipliers[1]},${ple.multipliers[2]}] gather_bytes=${read_n}")
+    let _ = (try weights.PleNgramTable.close(move ple)).ok()
+
+    if drafter_dir_opt is .Some(d_dir) {
+        let df = try {
+            weights.Dflash2Config.load(d_dir)?
+        } catch {
+            e => {
+                print_line("ERROR: failed loading DFlash2 config: ${e}")
+                return 1u8
+            }
+        }
+        print_line("dflash2_config: layers=${df.num_hidden_layers} hidden=${df.hidden_size} block_size=${df.block_size} mask_id=${df.mask_token_id} taps=[${df.tap_layers[0]},${df.tap_layers[1]},${df.tap_layers[2]},${df.tap_layers[3]},${df.tap_layers[4]}]")
+    }
+
+    print_line("INSPECT_OK")
+    0u8
+}
+
+/// Pure-CPU ABI v1 handshake: `dlopen`s `libq4_kernels.so`, validates all 21 ABI v1 symbols,
+/// verifies `q4_abi_version() == 1`, and queries workspace sizing without initializing CUDA.
+pub fn run_check_abi(so_path: str) -> u8 needs { cuda_ffi.Cuda, std.sys.Stdio } {
+    let abi = try {
+        cuda_ffi.Cuda.load_kernels(so_path)?
+    } catch {
+        e => {
+            print_line("ERROR: load_kernels failed: ${e}")
+            return 1u8
+        }
+    }
+    let ws = try {
+        cuda_ffi.Cuda.k_workspace_query(16i32, 4096i32)?
+    } catch {
+        e => {
+            print_line("ERROR: k_workspace_query failed: ${e}")
+            return 1u8
+        }
+    }
+    print_line("abi_handshake: abi_version=${abi} ws_total_bytes=${ws.total_bytes} scratch=${ws.scratch_bytes} mxfp8_act=${ws.mxfp8_act_bytes} head_screen=${ws.head_screen_bytes} gdn_wy=${ws.gdn_wy_bytes}")
+    print_line("ABI_OK")
+    0u8
+}
+
+/// Probes real CUDA GPU and optional `libq4_kernels.so` ABI v1 workspace requirements.
+pub fn run_probe(kernels_so_opt: Option<str>) -> u8 needs { cuda_ffi.Cuda, std.sys.Stdio } {
+    try {
+        cuda_ffi.Cuda.init(0i32)?
+    } catch {
+        e => {
+            print_line("ERROR: cuda init failed: ${e}")
+            return 1u8
+        }
+    }
+    let info = try {
+        cuda_ffi.Cuda.device_info()?
+    } catch {
+        e => {
+            print_line("ERROR: device_info failed: ${e}")
+            return 1u8
+        }
+    }
+    print_line("gpu: name=${info.name} sm=${info.sm_major}.${info.sm_minor} sms=${info.sm_count} free_bytes=${info.free_mem} total_bytes=${info.total_mem}")
+
+    if kernels_so_opt is .Some(so_path) {
+        let abi = try {
+            cuda_ffi.Cuda.load_kernels(so_path)?
+        } catch {
+            e => {
+                print_line("ERROR: load_kernels failed: ${e}")
+                return 1u8
+            }
+        }
+        let ws = try {
+            cuda_ffi.Cuda.k_workspace_query(16i32, 4096i32)?
+        } catch {
+            e => {
+                print_line("ERROR: k_workspace_query failed: ${e}")
+                return 1u8
+            }
+        }
+        print_line("kernels: abi_version=${abi} ws_total_bytes=${ws.total_bytes} scratch=${ws.scratch_bytes} head_screen=${ws.head_screen_bytes} gdn_wy=${ws.gdn_wy_bytes}")
+    }
+    print_line("PROBE_OK")
+    0u8
+}
+
+/// Loads real Qwen4-35B-A3B EXL3 weights to GB10 GPU and times CUDA Graph M=1 decode + M=8 verify.
+pub fn run_bench_decode(model_dir: str, kernels_so: str, steps: u32) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs, std.sys.Stdio } {
+    let eng_cfg = model.EngineConfig.default()
+    let load_opts = weights.LoadOptions.default()
+    let engine = try {
+        model.Qwen4Engine.load_from_dir(model_dir, .Some(kernels_so.clone()), eng_cfg, load_opts, false)?
+    } catch {
+        e => {
+            print_line("ERROR: engine load failed: ${e}")
+            return 1u8
+        }
+    }
+    print_line("loaded_vram_bytes: weights=${engine.model_weights.total_vram_bytes} kv=${engine.kv_pool.total_vram_bytes} gdn=${engine.gdn_pool.total_vram_bytes} scratch=${engine.arena.total_bytes}")
+
+    // Warmup prefill (16 tokens) + capture M=1 CUDA Graph
+    let prompt: [u32; 16] = [100u32, 101u32, 102u32, 103u32, 104u32, 105u32, 106u32, 107u32, 108u32, 109u32, 110u32, 111u32, 112u32, 113u32, 114u32, 115u32]
+    let tok = try {
+        engine.prefill_chunk(0u32, prompt)?
+    } catch {
+        e => {
+            print_line("ERROR: prefill failed: ${e}")
+            let _ = (try model.Qwen4Engine.free_all(move engine)).ok()
+            return 1u8
+        }
+    }
+    let _ = (try engine.decode_step(0u32, tok)).ok()
+
+    let ev_start = try { cuda_ffi.Cuda.event_create(true)? } catch {
+        e => {
+            print_line("ERROR: event_create(start) failed: ${e}")
+            let _ = (try model.Qwen4Engine.free_all(move engine)).ok()
+            return 1u8
+        }
+    }
+    let ev_end = try { cuda_ffi.Cuda.event_create(true)? } catch {
+        e => {
+            print_line("ERROR: event_create(end) failed: ${e}")
+            let _ = (try cuda_ffi.Cuda.event_destroy(ev_start)).ok()
+            let _ = (try model.Qwen4Engine.free_all(move engine)).ok()
+            return 1u8
+        }
+    }
+
+    let _ = (try engine.kv_pool.ensure_capacity(0u32, 64u32 + steps, engine.stream)).ok()
+    let _ = (try cuda_ffi.Cuda.event_record(ev_start, engine.stream)).ok()
+    for _ in 0u32..steps {
+        tok = try {
+            engine.decode_step_graphed(0u32, tok)?
+        } catch {
+            e => {
+                print_line("ERROR: decode_step_graphed failed: ${e}")
+                let _ = (try model.Qwen4Engine.free_all(move engine)).ok()
+                return 1u8
+            }
+        }
+    }
+    let _ = (try cuda_ffi.Cuda.event_record(ev_end, engine.stream)).ok()
+    let elapsed_ms = try { cuda_ffi.Cuda.event_elapsed_ms(ev_start, ev_end)? } catch {
+        e => {
+            print_line("ERROR: event_elapsed_ms failed: ${e}")
+            0.0f32
+        }
+    }
+    let ms_per_tok = if steps > 0u32 { elapsed_ms / steps.to_f32() } else { 0.0f32 }
+    let tok_s = if elapsed_ms > 0.0f32 { (steps.to_f32() * 1000.0f32) / elapsed_ms } else { 0.0f32 }
+    print_line("bench_decode_m1: steps=${steps} total_ms=${elapsed_ms} ms_per_tok=${ms_per_tok} tok_s=${tok_s} graphs_replayed=${engine.graphs.replay_count} last_tok=${tok}")
+
+    let _ = (try cuda_ffi.Cuda.event_destroy(ev_start)).ok()
+    let _ = (try cuda_ffi.Cuda.event_destroy(ev_end)).ok()
+    let _ = (try model.Qwen4Engine.free_all(move engine)).ok()
+    print_line("BENCH_OK")
+    0u8
+}
+
+pub fn dispatch_cli() -> u8 needs { cuda_ffi.Cuda, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cmd = std.sys.Env.arg(0u64) ?? "help"
+    if cmd == "inspect-checkpoint" {
+        let .Some(mdir) = std.sys.Env.arg(1u64) else {
+            print_line("usage: qwen4-blood inspect-checkpoint <model_dir> [drafter_dir]")
+            return 2u8
+        }
+        return run_inspect_checkpoint(mdir, std.sys.Env.arg(2u64))
+    }
+    if cmd == "check-abi" {
+        let .Some(so_p) = std.sys.Env.arg(1u64) else {
+            print_line("usage: qwen4-blood check-abi <kernels_so>")
+            return 2u8
+        }
+        return run_check_abi(so_p)
+    }
+    if cmd == "probe" {
+        return run_probe(std.sys.Env.arg(1u64))
+    }
+    if cmd == "bench-decode" {
+        let .Some(mdir) = std.sys.Env.arg(1u64) else {
+            print_line("usage: qwen4-blood bench-decode <model_dir> <kernels_so> [steps]")
+            return 2u8
+        }
+        let .Some(so_p) = std.sys.Env.arg(2u64) else {
+            print_line("usage: qwen4-blood bench-decode <model_dir> <kernels_so> [steps]")
+            return 2u8
+        }
+        let steps = parse_u32_or(std.sys.Env.arg(3u64) ?? "32", 32u32)
+        return run_bench_decode(mdir, so_p, steps)
+    }
+    print_line("qwen4-blood (Blood v0.0.19 Qwen4-35B-A3B EXL3 Engine)")
+    print_line("  inspect-checkpoint <model_dir> [drafter_dir]")
+    print_line("  check-abi <kernels_so>")
+    print_line("  probe [kernels_so]")
+    print_line("  bench-decode <model_dir> <kernels_so> [steps]")
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { cuda_ffi.Sys, cuda_ffi.Live } {
+        dispatch_cli()
+    }
+}

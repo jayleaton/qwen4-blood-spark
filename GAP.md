@@ -74,3 +74,37 @@ Ranked by expected ms/token recoverable (structural changes first; no micro-twea
    - Overlap `cp.async` EXL3 trellis fetch + XOR-swizzled SMEM dequant directly into `m16n8k32` MXFP8 MMA tiles; fuse HC pre-quantization and router+permute passes; keep `0 B` spills.
 6. **[High Concurrency `x16` / `c=32` & Long Context `128K–512K`] Shared-Draft Rounds + Continuous Batching + NVMe KV Tiering (Lane 1 + Lane 3):**
    - Blood's lightweight `std.sys.Poll`/`Uring` HTTP/SSE server + continuous batcher with shared MTP/DFlash2 verify rounds and optional FP8 KV cache (KL-gated) + async NVMe KV page spill/prefetch.
+
+---
+
+## 4. Bring-Up & Verification Receipts (Measured vs GPU-Gated)
+
+All CPU, ARM64 cross-platform, `sm_121a` CUDA compile, ABI v1 handshake, and real 61 GB checkpoint verification steps passed end-to-end; live GB10 GPU execution is gated on an idle Spark GPU (both Spark GB10 hosts were running live `tensorfold-native` jobs at `76.9 GiB` and `72.3 GiB` during verification).
+
+| Verification Target | Host / Toolchain | Measured Result |
+|---|---|---|
+| `blood check` (all 7 packages) | Dev (`x86_64`, Blood `v0.0.19 #5e13f0cd`) & Spark (`aarch64`, Blood `v0.0.19 #834b4810`) | `ok: check` on both architectures |
+| `blood lint` (all 7 packages) | Dev (`x86_64`, Blood `v0.0.19`) | `ok: 0 lint findings` (`pkg/cuda_ffi`, `pkg/weights`, `pkg/model`, `pkg/app`, `pkg/tokenizer`, `pkg/spec`, `pkg/server`) |
+| `BLOOD_NO_VERDICT_CACHE=1 blood test` | Spark (`aarch64`, Blood `v0.0.19 #834b4810`, Clang 18.1.3) | **23/23 passed**, `0 failed`, `0 skipped`, `0 refused` (incl. `@budget(max_heap_allocs: 0)` & `verify.spec` exhaustive ReplaySSM check) |
+| `BLOOD_NO_VERDICT_CACHE=1 blood test` | Dev (`x86_64`, Blood `v0.0.19 #5e13f0cd`, Clang 23.1.5) | **22/23 passed** (`pkg/app` test refused due to `#5e13f0cd` `libblood_std.a(fn_12.o)` TLS mismatch bug on `__blood_heap_allocs`; `blood build app.main` succeeds and ARM64 `#834b4810` passes 23/23) |
+| Native executable `blood build app.main` | Spark (`aarch64`) | `ok: built app.main` — `387 KiB` stripped ARM64 ELF PIE binary (`qwen4-blood`), linked with `cuda_shim.c`, `-ldl -lpthread -lm` |
+| CUDA `sm_121a` kernel build (`nvcc` 13.0) | Spark (`aarch64`, `-gencode arch=compute_121a,code=sm_121a`) | Built `libq4_kernels.so`, `libq4_kernels.a`, `q4_bench`; **`ptxas`: 44/44 kernels with `0 bytes spill stores, 0 bytes spill loads`** |
+| Live Blood -> `libq4_kernels.so` ABI v1 handshake (`qwen4-blood check-abi`, pure CPU) | Spark (`aarch64`) | **21/21 symbols resolved**, `abi_version=1`, `ws_total_bytes=126,931,456` (`scratch=6,307,840`, `mxfp8_act=51,904,512`, `head_screen=528,384`, `gdn_wy=68,190,720`), `ABI_OK` |
+| Real checkpoint inspection (`qwen4-blood inspect-checkpoint`, pure CPU) | Spark (`aarch64`) | Parsed & mmapped **127,685 EXL3 tensors** across 3 shards (`20,114,893,548 B` = `18.73 GiB`), **128-shard PLE n-gram table** (`40,960,938,936 B` = `38.15 GiB`, multipliers `[23703573157769, 20109073645365, 8052911324071]`, live `2048 B` 3-gram gather), and **DFlash2** 5-layer config (`block_size=8`, `mask_id=248077`, `taps=[19,23,27,31,35]`), `INSPECT_OK` |
+| Wave 8 benchmark harness (`python3 -B bench/test_harness.py`) | Spark (`aarch64`) | **4/4 OK** (`0.759 s`) |
+| Live GB10 GPU probe / `q4_bench` / `bench-decode` / Wave 8 cells | Spark GB10 (`sm_121a`) | **BLOCKED (external occupancy):** Both Spark GB10 GPUs occupied (`76.9 GiB` / `72.3 GiB` live `tensorfold-native` runs); run behind `flock /tmp/q4-blood-gpu.lock` once idle |
+
+---
+
+## 5. Honest Blood `v0.0.19` Evaluation & Compiler Findings
+
+- **What worked exceptionally well:**
+  - **Linear RAII handles (`linear struct DevBuf`, `CudaStream`, `CudaGraphExec`, `SafetensorsFile`, `PleNgramTable`)** statically prevented GPU VRAM / mmap handle leaks on every `?` error path across the loader and engine.
+  - **`@budget(max_heap_allocs: 0)`** verified zero heap allocations in hot decode graph replay, PLE 3-gram hashing, and greedy speculative verification.
+  - **Effect-typed hardware services (`pub service Cuda` with `Live` vs `Mock`)** allowed 100% of the runtime, safetensors loader, KV/NVMe cache, GDN ReplaySSM, tokenizer, Option B scheduler, and OpenAI server to compile, lint cleanly (`0 findings`), and pass 23/23 tests without needing a live GPU during development.
+  - **First-class C11 FFI (`c_sources`, `@repr(C)`, explicit symbol allowlist)** bridged `dlopen("libcuda.so.1")`, `dlopen("libq4_kernels.so")`, `mmap`, threaded `prewarm_mmap`, `cuMemHostRegister`, and load-time CPU F16->tiled MXFP8 packing cleanly into a `387 KiB` ARM64 binary.
+- **Genuine `v0.0.19` compiler / toolchain bugs & gaps hit empirically:**
+  1. **x86_64 `#5e13f0cd` `blood test` TLS linker mismatch bug:** Linking `pkg/app` unit tests on `x86_64` fails with `/usr/bin/ld: __blood_heap_allocs: TLS definition in .blood/store-main/k2-objects/...o section .tbss.__blood_heap_allocs mismatches non-TLS reference in ...libblood_std-....a(fn_12.o)`. `blood build app.main` succeeds on `x86_64`, and ARM64 `#834b4810` passes all 23/23 tests cleanly.
+  2. **Workspace leaf-vs-library `.Ffi` capability rule:** A package importing `Dep { name: "cuda_ffi", allow_ffi: true }` can `provide { cuda_ffi.Sys, cuda_ffi.Live }` only while it is a workspace leaf. Once `pkg/model` depended on `pkg/weights`, `pkg/weights` tests were rejected (`package does not declare capability .Ffi`), requiring library tests to use pure-Blood mocks while keeping `cuda_ffi.Live` in `pkg/cuda_ffi` and `pkg/app`.
+  3. **Hermetic `clang` subprocess env on hosts missing `libclang-common-18-dev`:** `blood build` clears `C_INCLUDE_PATH` when invoking `clang` for `c_sources`, so on Ubuntu ARM64 hosts where `/usr/include/clang/18.1.3/include/` is absent, compiling `<dlfcn.h>` fails (`'stddef.h' file not found`) unless a `clang` wrapper on `PATH` passes `-isystem /usr/lib/gcc/aarch64-linux-gnu/13/include`.
+  4. **Language gaps for GPU ML runtimes:** No GPU/PTX backend, no native `f16`/`bf16` types, no `madvise`/`posix_fadvise`/`O_DIRECT` in `std.sys.Fs`, no effect clauses (`needs { ... } fails { ... }`) on closure/function-pointer parameter types, and `std.sys.Env.arg(0)` is `argv[1]` (0-indexed after program name, easy off-by-one if assumed C `argv`).

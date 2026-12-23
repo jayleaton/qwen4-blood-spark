@@ -1,0 +1,19 @@
+/// Unit tests for `app` CLI dispatch and probe flow under `cuda_ffi.Mock`.
+namespace app
+
+priv layer SilentStdio: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(_b: [u8]) -> () fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) -> () fails { std.sys.IoError } {}
+    fn eprintln(_s: str) -> () {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "app run_probe and run_check_abi succeed cleanly under cuda_ffi.Mock" {
+    provide { SilentStdio, cuda_ffi.Mock } {
+        let rc_abi = run_check_abi("libq4_kernels.so")
+        assert rc_abi == 0u8
+        let rc = run_probe(.Some("libq4_kernels.so"))
+        assert rc == 0u8
+    }
+}

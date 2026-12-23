@@ -1,0 +1,19 @@
+/// `app`: Unified CLI executable (`qwen4-blood`) wiring `cuda_ffi`, `weights`, `model`, `tokenizer`, `spec`, and `server`.
+Package {
+    name: "app"
+    src: "."
+    caps: [.Fs, .Env, .Stdio, .Net, .Clock]
+    test_caps: [.Fs, .Env, .Stdio, .Net, .Clock]
+    deps: [
+        Dep { name: "cuda_ffi", allow_ffi: true }
+        Dep { name: "weights", caps: [.Fs], allow_ffi: true }
+        Dep { name: "model", caps: [.Fs], allow_ffi: true }
+        Dep { name: "tokenizer" }
+        Dep { name: "spec" }
+        Dep { name: "server", caps: [.Net, .Clock] }
+    ]
+    batches: [
+        Batch { name: "app", include: ["pkg/app/*.blood"], exclude: ["pkg/app/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/app/*_tests.blood"] }
+    ]
+}
