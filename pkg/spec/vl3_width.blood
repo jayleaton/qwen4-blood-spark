@@ -5,8 +5,8 @@ namespace spec
 
 pub const VL3_NUM_BINS: u64 = 16u64
 pub const VL3_MAX_DRAFTS: u64 = 7u64
-pub const VL3_LONE_WARMUP_ROUNDS: u64 = 4u64
-pub const VL3_NARROW_MARGIN_TOK: f64 = 0.02
+pub const VL3_LONE_WARMUP_ROUNDS: u64 = 6u64
+pub const VL3_NARROW_MARGIN_TOK: f64 = 0.03
 
 /// Online 16-bin confidence -> acceptance probability calibrator (EMA per bin).
 pub struct Vl3Calibrator {
@@ -17,12 +17,18 @@ pub struct Vl3Calibrator {
 }
 
 pub fn Vl3Calibrator.new() -> Vl3Calibrator {
+    // Wave 8 greedy prior sharpening: ((b + 0.5) / 16) ^ 0.60 undoes the /1.5 temperature in chainChances
+    // so early rounds do not prematurely narrow high-confidence code runs.
+    let prior: [f64; 16] = [
+        0.1250, 0.2417, 0.3285, 0.4021,
+        0.4677, 0.5276, 0.5832, 0.6355,
+        0.6850, 0.7322, 0.7774, 0.8210,
+        0.8631, 0.9039, 0.9436, 0.9822,
+    ]
     let accept: Vec<f64> = Vec.with_capacity<f64>(VL3_NUM_BINS)
     let count: Vec<f64> = Vec.with_capacity<f64>(VL3_NUM_BINS)
-    // Weakly informative linear prior: bin b (center (b + 0.5) / 16) starts with pseudo-count 2.0
     for b in 0u64..VL3_NUM_BINS {
-        let p0: f64 = (b.to_f64() + 0.5) / VL3_NUM_BINS.to_f64()
-        accept.push(p0 * 2.0)
+        accept.push(prior[b] * 2.0)
         count.push(2.0)
     }
     Vl3Calibrator {
@@ -66,9 +72,10 @@ pub fn Vl3Calibrator.observe(mut cal: Vl3Calibrator, confs: [f32], proposed: u64
     cal.lone_rounds += 1u64
 }
 
-/// Chooses optimal DFlash2 verify draft count `k in 1..=proposed` maximizing expected tokens/ms.
-/// `verify_ms_by_rows` must provide verify latency for `rows = 1..(proposed + 2)` (indexed by `rows - 1`).
-/// Zero-alloc hot path!
+/// Chooses optimal discrete DFlash2 verify draft count `k in {1, 3, 5, 7} (<= proposed)` maximizing
+/// Wave 8 Lagrangian token gain `(1 + E[k]) - full_rate * T[k]` with `VL3_NARROW_MARGIN_TOK = 0.03`
+/// hysteresis so lone-stream verify only narrows when genuinely profitable (and avoids cold graph captures
+/// on intermediate widths 2, 4, 6). Zero-alloc hot path!
 pub fn choose_drafts(
     cal: Vl3Calibrator,
     confs: [f32],
@@ -86,29 +93,33 @@ pub fn choose_drafts(
         return proposed
     }
 
-    // Compute full-width throughput first for narrow_margin_tok hysteresis
+    // Compute cumulative expected accepted drafts at each position 1..=cap
+    let exp_by_k: [f64; 16] = [0.0; 16]
     let surv: f64 = 1.0
-    let full_exp: f64 = 0.0
-    for j in 0u64..cap {
+    let acc: f64 = 0.0
+    let max_pos: u64 = if cap < 16u64 { cap } else { 15u64 }
+    for j in 0u64..max_pos {
         surv = surv * cal.prob_for(confs[j])
-        full_exp = full_exp + surv
+        acc = acc + surv
+        exp_by_k[j + 1u64] = acc
     }
+    let full_exp: f64 = exp_by_k[max_pos]
     let full_ms: f64 = draft_ms + verify_ms_by_rows[full_rows - 1u64]
     let full_rate: f64 = (1.0 + full_exp) / full_ms
 
+    // Wave 8 discrete width ladder {1, 3, 5, 7}: only narrow when net gain exceeds VL3_NARROW_MARGIN_TOK
+    let choices: [u64; 4] = [1u64, 3u64, 5u64, 7u64]
     let best_k: u64 = cap
-    let best_rate: f64 = full_rate
-    let cur_surv: f64 = 1.0
-    let cur_exp: f64 = 0.0
-    for k in 1u64..cap {
-        cur_surv = cur_surv * cal.prob_for(confs[k - 1u64])
-        cur_exp = cur_exp + cur_surv
-        let ms_k: f64 = draft_ms + verify_ms_by_rows[k]
-        let rate_k: f64 = (1.0 + cur_exp) / ms_k
-        // Only narrow if throughput improves AND we don't sacrifice more than narrow_margin_tok at flat cost
-        if rate_k > best_rate && (full_exp - cur_exp <= VL3_NARROW_MARGIN_TOK || rate_k > full_rate * 1.015) {
-            best_rate = rate_k
-            best_k = k
+    let best_gain: f64 = VL3_NARROW_MARGIN_TOK
+    for ci in 0u64..4u64 {
+        let k: u64 = choices[ci]
+        if k < max_pos {
+            let ms_k: f64 = draft_ms + verify_ms_by_rows[k]
+            let gain: f64 = (1.0 + exp_by_k[k]) - full_rate * ms_k
+            if gain > best_gain {
+                best_gain = gain
+                best_k = k
+            }
         }
     }
     best_k.to_u32()

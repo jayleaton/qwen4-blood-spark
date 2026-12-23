@@ -1042,9 +1042,18 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
     }
 
     if !options.mock_mode {
-        // Warm up M=1 CUDA Graph on slot 0 before announcing ready so first request pays zero capture overhead.
+        // Warm up M=1 and the full Wave-8 VL3 verify ladder (M=2,4,6,8) CUDA Graphs on slot 0
+        // before announcing ready so lone-stream plain/spec requests pay zero mid-request capture stalls.
         let _ = (try engine.decode_step(0u32, 1u32)).ok()
         let _ = (try engine.reset_slot(0u32)).ok()
+        let warm_drafts: [u32; 7] = [1u32; 7]
+        let warm_out: [u32; 8] = [0u32; 8]
+        let warm_k: [u64; 4] = [1u64, 3u64, 5u64, 7u64]
+        for wi in 0u64..4u64 {
+            let dk = warm_k[wi]
+            let _ = (try engine.verify_drafts(0u32, 1u32, warm_drafts[0u64..dk], mut warm_out[0u64..(dk + 1u64)])).ok()
+            let _ = (try engine.reset_slot(0u32)).ok()
+        }
     }
 
     let mode_str = if options.mock_mode { "mock" } else { "live" }

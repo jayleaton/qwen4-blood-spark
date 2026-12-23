@@ -506,6 +506,8 @@ typedef struct {
     int32_t (*dflash2_block_attn_batched)(const void *, const void *, const void *, const void *, const void *, const void *, const void *, const void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float, void *);
     int32_t (*dflash2_gather_masks)(const void *, void *, int32_t, int32_t, int32_t, int32_t, void *);
     int32_t (*dflash2_selector_walk_batched)(const void *, const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, void *);
+    int32_t (*hc_gated_up_prefill_tc)(const void *, const void *, const void *, const void *, const void *, void *, void *, int32_t, int32_t, int32_t, float, void *);
+    int32_t (*gdn_wy_prefill_sigmoid)(const void *, const void *, const void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, void *, int32_t, float, uint32_t, void *);
 } q4_glue_t;
 
 static q4_glue_t g_glue;
@@ -528,15 +530,18 @@ enum {
     PROF_PLE,
     PROF_DTOD,
     PROF_DFLASH,
+    PROF_EXL3_PREFILL,
+    PROF_ATTN_PREFILL,
     PROF_COUNT
 };
 static const char *g_prof_names[PROF_COUNT] = {
     "hc_down", "hc_up", "hc_inj", "exl3_dense", "f16_mv", "gdn",
     "attn_prep", "attn_gqa", "moe_route", "moe_gu", "moe_down", "moe_sh",
-    "head", "ple", "dtod", "dflash"
+    "head", "ple", "dtod", "dflash", "exl3_prefill", "attn_prefill"
 };
 static int g_prof_mode = -1;
 static int g_in_graph_capture = 0;
+static int g_prof_depth = 0;
 static double g_prof_us[PROF_COUNT];
 static uint32_t g_prof_calls[PROF_COUNT];
 static uint32_t g_prof_last_m = 0;
@@ -557,7 +562,8 @@ static inline uint64_t prof_now_ns(void) {
 }
 
 static inline uint64_t prof_begin(uint64_t stream) {
-    if (!prof_active()) return 0;
+    if (!prof_active() || g_prof_depth > 0) return 0;
+    g_prof_depth = 1;
     g_drv.cuStreamSynchronize((CUstream)(uintptr_t)stream);
     return prof_now_ns();
 }
@@ -569,6 +575,89 @@ static inline void prof_end(int bucket, uint64_t t0, uint64_t stream, uint32_t m
     g_prof_us[bucket] += (double)dt * 1e-3;
     g_prof_calls[bucket] += 1u;
     if (m_hint > 0) g_prof_last_m = m_hint;
+    g_prof_depth = 0;
+}
+
+static uint32_t hc_glue_max_m(void) {
+    static int32_t cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_HC_GLUE_MAX_M");
+        if (e && e[0]) {
+            long long v = atoll(e);
+            cached = (v >= 0 && v <= 256) ? (int32_t)v : 0;
+        } else {
+            cached = 0;
+        }
+    }
+    return (uint32_t)cached;
+}
+
+static inline uint32_t ssm_bf16_flag(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_SSM_BF16");
+        cached = (e && e[0] == '1') ? 1 : 0;
+    }
+    return cached ? 256u : 0u;
+}
+
+static inline int hc_native_enabled(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_HC_NATIVE");
+        cached = (e && e[0] == '0') ? 0 : 1;
+    }
+    return cached;
+}
+
+static inline int gdn_native_enabled(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_GDN_NATIVE");
+        cached = (e && e[0] == '0') ? 0 : 1;
+    }
+    return cached;
+}
+
+static uint32_t head_glue_max_m(void) {
+    static int32_t cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_HEAD_GLUE_MAX_M");
+        if (e && e[0]) {
+            long long v = atoll(e);
+            cached = (v >= 0 && v <= 32) ? (int32_t)v : 0;
+        } else {
+            cached = 0;
+        }
+    }
+    return (uint32_t)cached;
+}
+
+static inline int gdn_wy_enabled(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_GDN_WY");
+        cached = (e && e[0] == '0') ? 0 : 1;
+    }
+    return cached;
+}
+
+static inline int hc_up_tc_enabled(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_HC_UP_TC");
+        cached = (e && e[0] == '0') ? 0 : 1;
+    }
+    return cached;
+}
+
+static inline int dflash_tc_enabled(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_DFLASH_TC");
+        cached = (e && e[0] == '1') ? 1 : 0;
+    }
+    return cached;
 }
 
 static uint64_t dflash_draft_vocab(uint64_t full_v) {
@@ -1404,6 +1493,8 @@ static void try_load_glue_near(const char *kernels_cpath) {
     g_glue.dflash2_block_attn_batched = dlsym(glib, "q4g_dflash2_block_attn_batched");
     g_glue.dflash2_gather_masks = dlsym(glib, "q4g_dflash2_gather_masks");
     g_glue.dflash2_selector_walk_batched = dlsym(glib, "q4g_dflash2_selector_walk_batched");
+    g_glue.hc_gated_up_prefill_tc = dlsym(glib, "q4g_hc_gated_up_prefill_tc");
+    g_glue.gdn_wy_prefill_sigmoid = dlsym(glib, "q4g_gdn_wy_prefill_sigmoid");
 }
 
 int32_t q4_cuda_load_kernels(const uint8_t *so_path, size_t so_path_len, int32_t *out_abi_ver) {
@@ -1501,14 +1592,36 @@ int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weight
     g_last_hc_rinv_ptr = 0;
     g_last_hc_normed_h_ptr = 0;
 
-    // Lane 2 Phase 8 unified sm_121a HC Down+Act:
-    // - M = 1..128: native 0-ULP batch-invariant FP16 TC (Q4_HC_TC_MAX_M = 128) in ONE launch
-    // - M = 129..256 (batched speculative decode): 2x128 0-ULP FP16 TC slabs (PDL stripped) to stay bit-exact with M=1
-    // - M > 256 (prefill): native zero-scratch MXFP8 TC prefill HC Down
+    // 1. Small-M (default M <= 16) rinv-cached HC Down+Act so subsequent HC Up-Mix skips 81 k_hc_stream_rinv launches (~1.66 ms/tok win!).
+    if (m <= hc_glue_max_m() && g_glue.hc_down_act && split_part != 0) {
+        uint64_t t0 = prof_begin(stream);
+        g_last_hc_h_ptr = h_in;
+        g_last_hc_rinv_ptr = split_part;
+        g_last_hc_m = m;
+        int32_t rc = g_glue.hc_down_act(
+            (const void *)(uintptr_t)h_in,
+            (const void *)(uintptr_t)w->hc_norm,
+            (const void *)(uintptr_t)w->down.codes,
+            (const void *)(uintptr_t)w->down.scales,
+            (void *)(uintptr_t)act_out,
+            w->has_inject ? (void *)(uintptr_t)inj_out : NULL,
+            (void *)(uintptr_t)split_part,
+            (int32_t)m, (int32_t)w->down.k, (int32_t)w->hc_lowrank, (int32_t)w->down.n,
+            w->eps, flags, (void *)(uintptr_t)stream
+        );
+        prof_end(PROF_HC_DOWN, t0, stream, m);
+        return rc;
+    }
+
+    // 2. Lane 2 Phase 9 unified sm_121a HC Down+Act with native Qwen4 GatedResidual (1u << 16):
+    // - M = 1..256: native 0-ULP batch-invariant FP16 TC (Q4_HC_TC_MAX_M = 256) in ONE launch
+    // - M > 256 (prefill, up to 8192): exact FP16-TC prefill HC Down (cos=0.999990, zero E4M3 act quant)
+    // - Exports rinv[M, 4] to static .bss g_hc_rinv for zero-recompute consumption by q4_hc_mxfp8_up_mix!
     if (g_kern.hc_mxfp8_down_act && w->down.k == 8192u) {
         uint64_t t0 = prof_begin(stream);
-        const uint32_t slab = (m > 256u) ? m : 128u;
-        const uint32_t hflags = (m > 128u) ? (flags & ~1u) : flags;
+        const uint32_t gated_flag = hc_native_enabled() ? (1u << 16) : 0u;
+        const uint32_t slab = (m <= 8192u) ? m : 8192u;
+        const uint32_t hflags = ((m > 256u) ? (flags & ~1u) : flags) | gated_flag;
         for (uint32_t r0 = 0; r0 < m; r0 += slab) {
             uint32_t rm = (m - r0 < slab) ? (m - r0) : slab;
             k_hc_mxfp8_desc_t d;
@@ -1521,6 +1634,7 @@ int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weight
             d.w_up_sc = (const void *)(uintptr_t)w->up.scales;
             d.act = (void *)(uintptr_t)(act_out + (uint64_t)r0 * w->hc_lowrank * 2u);
             d.inj = w->has_inject ? (void *)(uintptr_t)(inj_out + (uint64_t)r0 * (w->down.n - w->hc_lowrank) * 2u) : NULL;
+            d.h_out = NULL; // Use static .bss g_hc_rinv[8192 * 4]
             d.split_part = (void *)(uintptr_t)split_part;
             d.counters = (void *)(uintptr_t)counters;
             d.m = (int32_t)rm;
@@ -1585,7 +1699,66 @@ int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weight
 }
 
 int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_t *w, uint64_t act_in, uint64_t inj_in, uint64_t x_out, uint64_t h_out, uint32_t m, uint32_t flags) {
-    // 1. Fast Tensor Core MXFP8 prefill HC Up for M > 256 (keeps M=1..256 decode 0-ULP bit-identical!)
+    // 0. Lane 2 Phase 9 Native Qwen4 GatedResidual HC Up+Mix (Q4_FLAG_HC_GATED_RESIDUAL = 1u << 16):
+    //    Consumes static .bss g_hc_rinv written by q4_hc_mxfp8_down_act (zero extra H RMSNorm pass!).
+    //    - M = 1..256: 0-ULP [ROW0-INV] FP16 Tensor Core (PDL chained from hc_down_act!)
+    //    - M = 257..8192: wide 64x64 exact FP16 Tensor Core prefill (cos=0.999990, zero E4M3 act quant!)
+    if (hc_native_enabled() && g_kern.hc_mxfp8_up_mix && m <= 8192u &&
+        w->down.k == 8192u && w->hc_lowrank == 256u && g_last_hc_rinv_ptr == 0) {
+        uint64_t t0 = prof_begin(stream);
+        g_last_hc_normed_h_ptr = 0;
+        k_hc_mxfp8_desc_t d;
+        memset(&d, 0, sizeof(d));
+        d.h_in = (const void *)(uintptr_t)h_in;
+        d.hc_norm_w = (const void *)(uintptr_t)w->hc_norm;
+        d.w_down_fp8 = (const void *)(uintptr_t)w->down.codes;
+        d.w_down_sc = (const void *)(uintptr_t)w->down.scales;
+        d.w_up_fp8 = (const void *)(uintptr_t)w->up.codes;
+        d.w_up_sc = (const void *)(uintptr_t)w->up.scales;
+        d.act = (void *)(uintptr_t)act_in;
+        d.inj = w->has_inject ? (void *)(uintptr_t)inj_in : NULL;
+        d.x_out = (void *)(uintptr_t)x_out;
+        d.h_out = NULL; // Read static .bss g_hc_rinv[8192 * 4] written by q4_hc_mxfp8_down_act
+        d.m = (int32_t)m;
+        d.k = (int32_t)w->down.k;
+        d.low = (int32_t)w->hc_lowrank;
+        d.n_down = (int32_t)w->down.n;
+        d.n_up = (int32_t)w->up.n;
+        d.norm_dtype = 2; // Q4_DTYPE_F32
+        d.eps = w->eps;
+        d.flags = ((m > 256u) ? (flags & ~1u) : flags) | (1u << 16);
+        int32_t rc = g_kern.hc_mxfp8_up_mix(&d, (void *)(uintptr_t)stream);
+        prof_end(PROF_HC_UP, t0, stream, m);
+        return rc;
+    }
+
+    // 0b. Fallback Zero-materialization Fused Tensor Core HC Up for M > 256 (when Q4_HC_NATIVE=0)
+    if (m > 256u && hc_up_tc_enabled() && g_glue.hc_gated_up_prefill_tc &&
+        w->hc_lowrank == 256u && ((w->down.k / w->hc_count) & 63u) == 0u) {
+        const uint64_t rinv_sz = ((uint64_t)m * 4u * 4u + 255u) & ~255ull;
+        uint64_t ws = ensure_prefill_ws(rinv_sz);
+        if (ws != 0) {
+            uint64_t t0 = prof_begin(stream);
+            uint32_t d_stream = w->down.k / w->hc_count;
+            g_last_hc_normed_h_ptr = 0;
+            g_last_hc_rinv_ptr = 0;
+            int32_t rc = g_glue.hc_gated_up_prefill_tc(
+                (const void *)(uintptr_t)h_in,
+                (const void *)(uintptr_t)w->hc_norm,
+                (const void *)(uintptr_t)w->up.codes,
+                (const void *)(uintptr_t)w->up.scales,
+                (const void *)(uintptr_t)act_in,
+                (void *)(uintptr_t)ws,
+                (void *)(uintptr_t)x_out,
+                (int32_t)m, (int32_t)d_stream, (int32_t)w->hc_lowrank,
+                w->eps, (void *)(uintptr_t)stream
+            );
+            prof_end(PROF_HC_UP, t0, stream, m);
+            return rc;
+        }
+    }
+
+    // 1. Fast Tensor Core MXFP8 prefill HC Up for M > 256 (fallback if fused TC disabled)
     if (m > 256u && g_glue.hc_norm_4stream && g_glue.hc_gated_up_reduce &&
         g_kern.mxfp8_quantize && g_kern.mxfp8_gemm_prefill && (w->up.n & 63u) == 0u && (w->hc_lowrank & 127u) == 0u) {
         const uint32_t slab = 2816u;
@@ -1596,6 +1769,7 @@ int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_
         const uint64_t gate_sz  = ((uint64_t)slab * w->up.n * 2u + 255u) & ~255ull;
         uint64_t ws = ensure_prefill_ws(rinv_sz + hnorm_sz + afp8_sz + asc_sz + gate_sz);
         if (ws != 0) {
+            uint64_t t0 = prof_begin(stream);
             uint64_t d_rinv  = ws;
             uint64_t d_hnorm = d_rinv + rinv_sz;
             uint64_t d_afp8  = d_hnorm + hnorm_sz;
@@ -1654,6 +1828,7 @@ int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_
                 );
                 if (rc != 0) return rc;
             }
+            prof_end(PROF_HC_UP, t0, stream, m);
             return 0;
         }
     }
@@ -1711,8 +1886,8 @@ int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_
 
 int32_t q4_cuda_k_exl3_dense_decode_typed(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_out, uint64_t split_z, uint64_t counters, uint32_t m, int32_t y_dtype, uint32_t flags) {
     if (!g_kern.exl3_dense_decode) return -6;
-    // Lane 2 Phase 8 natively supports 0-ULP batch-invariant choose_gb10_sk through M = 128.
-    const uint32_t slab = 128u;
+    // Lane 2 Phase 9 natively supports 0-ULP batch-invariant choose_gb10_sk & g_dense_xh through M = 256.
+    const uint32_t slab = 256u;
     const uint32_t dflags = (m > slab) ? (flags & ~1u) : flags;
     const int32_t inv_sk = (split_z && counters) ? 0 : 1;
     uint64_t y_elem = (y_dtype == 2) ? 4u : 2u;
@@ -1887,7 +2062,10 @@ int32_t q4_cuda_k_attn_prefill_union4(uint64_t stream, uint64_t q, uint64_t q_ga
     d.hd = (int32_t)hd;
     d.scale = scale;
     d.flags = flags;
-    return g_kern.attn_prefill_union4(&d, (void *)(uintptr_t)stream);
+    uint64_t t0 = prof_begin(stream);
+    int32_t rc = g_kern.attn_prefill_union4(&d, (void *)(uintptr_t)stream);
+    prof_end(PROF_ATTN_PREFILL, t0, stream, t);
+    return rc;
 }
 
 int32_t q4_cuda_k_exl3_prefill_linear(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_bf16, uint64_t mxfp8_ws, uint64_t mxfp8_ws_bytes, uint64_t split_z, uint64_t counters, uint32_t m, uint32_t flags);
@@ -2021,9 +2199,9 @@ int32_t q4_cuda_k_moe_decode(uint64_t stream, const q4_moe_weights_t *w, uint64_
         }
     }
 
-    // 2. Single-pass grouped EXL3 MoE for all M = 1..128:
-    //    Lane 2 Phase 8 natively runs CUDA-Graph-safe deterministic FP32 reduction through M = 128 (Q4_MOE_DET_MAX_M=128).
-    const uint32_t slab = 128u;
+    // 2. Single-pass grouped EXL3 MoE for all M = 1..256:
+    //    Lane 2 Phase 9 natively runs CUDA-Graph-safe deterministic FP32 reduction & PDL-safe router through M = 256 (Q4_MOE_DET_MAX_M=256).
+    const uint32_t slab = 256u;
     for (uint32_t r0 = 0; r0 < m; r0 += slab) {
         uint32_t rm = (m - r0 < slab) ? (m - r0) : slab;
         uint64_t x_sl = x_bf16 + (uint64_t)r0 * w->hidden_size * 2u;
@@ -2054,8 +2232,7 @@ int32_t q4_cuda_k_moe_decode(uint64_t stream, const q4_moe_weights_t *w, uint64_
         uint64_t rem_scratch  = off;
         uint64_t moe_counters = scratch + scratch_bytes - cnt_sz;
 
-        // Avoid PDL hazard on M>=2 grouped router/MoE kernels that emit pdl_launch() before final global stores
-        const uint32_t moe_flags = (m > slab || rm >= 2u) ? (flags & ~1u) : flags;
+        const uint32_t moe_flags = (m > slab) ? (flags & ~1u) : flags;
 
         k_moe_route_desc_t r;
         memset(&r, 0, sizeof(r));
@@ -2176,21 +2353,108 @@ int32_t q4_cuda_g_f16_matvec_bf16(uint64_t stream, uint64_t x_bf16, uint64_t w_f
 }
 
 int32_t q4_cuda_g_gdn_decode_sigmoid(uint64_t stream, uint64_t qkv, uint64_t z, uint64_t a_proj, uint64_t b_proj, uint64_t conv_w, uint64_t a_log, uint64_t dt_bias, uint64_t norm_w, uint64_t conv_state, uint64_t ssm_state, uint64_t ssm_commit, uint64_t y_out, uint32_t m, uint32_t commit_len, float eps, uint32_t flags) {
+    const uint32_t bf16_flag = ssm_bf16_flag();
+    const uint32_t gflags = flags | bf16_flag;
+
+    // 1. Lane 2 Phase 9 native Qwen4 sigmoid WY prefill (Q4_FLAG_GDN_SIGMOID_GATE = 1u << 17, FP32 ssm_state):
+    //    C=64 FP16 MMA + race-free k_gdn_wy_conv_shift for any T >= 1 (2.63 ms @ T=2048 / 10.57 ms @ T=8192).
+    if (m >= 64u && !(gflags & 16u) && gdn_wy_enabled() && bf16_flag == 0u && gdn_native_enabled() && g_kern.gdn_wy_prefill) {
+        const uint32_t slab = 4096u;
+        const uint32_t ws_t = (m < slab) ? m : slab;
+        const uint64_t nchunks = ((uint64_t)ws_t + 63u) / 64u;
+        const uint64_t need = ((uint64_t)ws_t * 16u * 128u * 2u + 255u) * 2u
+                            + (nchunks * 32u * 64u * 64u * 2u + 255u) * 2u
+                            + ((uint64_t)ws_t * 32u * 4u + 255u) * 2u;
+        uint64_t ws = ensure_prefill_ws(need);
+        if (ws != 0) {
+            uint64_t t0 = prof_begin(stream);
+            const uint32_t wy_flags = (flags & ~1u) | (1u << 17);
+            for (uint32_t r0 = 0; r0 < m; r0 += slab) {
+                uint32_t rm = (m - r0 < slab) ? (m - r0) : slab;
+                int32_t rc = q4_cuda_k_gdn_wy_prefill(
+                    stream,
+                    qkv + (uint64_t)r0 * 8192u * 2u,
+                    z + (uint64_t)r0 * 4096u * 2u,
+                    a_proj + (uint64_t)r0 * 32u * 2u,
+                    b_proj + (uint64_t)r0 * 32u * 2u,
+                    conv_w, a_log, dt_bias, norm_w, 0,
+                    conv_state, ssm_state,
+                    y_out + (uint64_t)r0 * 4096u * 2u,
+                    0, 0, ws, rm, eps, wy_flags
+                );
+                if (rc != 0) { prof_end(PROF_GDN, t0, stream, m); return rc; }
+            }
+            prof_end(PROF_GDN, t0, stream, m);
+            return 0;
+        }
+    }
+
+    // 2. Fallback glue WY prefill (used only if Q4_GDN_NATIVE=0 or Q4_SSM_BF16=1)
+    if (m >= 64u && !(gflags & 16u) && gdn_wy_enabled() && g_glue.gdn_wy_prefill_sigmoid) {
+        const uint32_t slab = 4096u;
+        const uint32_t ws_t = (m < slab) ? m : slab;
+        const uint64_t nchunks = ((uint64_t)ws_t + 63u) / 64u;
+        const uint64_t need = ((uint64_t)ws_t * 16u * 128u * 2u + 255u) * 2u
+                            + (nchunks * 32u * 64u * 64u * 2u + 255u) * 2u
+                            + ((uint64_t)ws_t * 32u * 4u + 255u) * 2u;
+        uint64_t ws = ensure_prefill_ws(need);
+        if (ws != 0) {
+            uint64_t t0 = prof_begin(stream);
+            for (uint32_t r0 = 0; r0 < m; r0 += slab) {
+                uint32_t rm = (m - r0 < slab) ? (m - r0) : slab;
+                int32_t rc = g_glue.gdn_wy_prefill_sigmoid(
+                    (const void *)(uintptr_t)(qkv + (uint64_t)r0 * 8192u * 2u),
+                    (const void *)(uintptr_t)(z + (uint64_t)r0 * 4096u * 2u),
+                    (const void *)(uintptr_t)(a_proj + (uint64_t)r0 * 32u * 2u),
+                    (const void *)(uintptr_t)(b_proj + (uint64_t)r0 * 32u * 2u),
+                    (const void *)(uintptr_t)conv_w,
+                    (const void *)(uintptr_t)a_log,
+                    (const void *)(uintptr_t)dt_bias,
+                    (const void *)(uintptr_t)norm_w,
+                    (void *)(uintptr_t)conv_state,
+                    (void *)(uintptr_t)ssm_state,
+                    (void *)(uintptr_t)(y_out + (uint64_t)r0 * 4096u * 2u),
+                    (void *)(uintptr_t)ws,
+                    (int32_t)rm, eps, gflags, (void *)(uintptr_t)stream
+                );
+                if (rc != 0) { prof_end(PROF_GDN, t0, stream, m); return rc; }
+            }
+            prof_end(PROF_GDN, t0, stream, m);
+            return 0;
+        }
+    }
+
+    // 3. Lane 2 Phase 9 native M=1..16 non-replay GDN decode (interleaved 96-CTA M=1 = 0.703 ms/30L, PDL-safe conv shift!)
+    //    NOTE: Q4_FLAG_REPLAY_SSM (16u) with commit_len=0 stays on g_glue so conv_state is preserved untouched for deferred replay.
+    if (m <= 16u && !(gflags & 16u) && bf16_flag == 0u && gdn_native_enabled() && g_kern.gdn_decode_step) {
+        uint64_t t0 = prof_begin(stream);
+        int32_t rc = q4_cuda_k_gdn_decode_step(
+            stream, qkv, z, a_proj, b_proj, conv_w, a_log, dt_bias, norm_w,
+            conv_state, ssm_state, ssm_commit, y_out, m, commit_len, eps, flags | (1u << 17)
+        );
+        prof_end(PROF_GDN, t0, stream, m);
+        return rc;
+    }
+
     if (!g_glue.gdn_decode_sigmoid) return -6;
-    return g_glue.gdn_decode_sigmoid(
+    uint64_t t0 = prof_begin(stream);
+    int32_t rc = g_glue.gdn_decode_sigmoid(
         (const void *)(uintptr_t)qkv, (const void *)(uintptr_t)z,
         (const void *)(uintptr_t)a_proj, (const void *)(uintptr_t)b_proj,
         (const void *)(uintptr_t)conv_w, (const void *)(uintptr_t)a_log,
         (const void *)(uintptr_t)dt_bias, (const void *)(uintptr_t)norm_w,
         (void *)(uintptr_t)conv_state, (void *)(uintptr_t)ssm_state,
         (void *)(uintptr_t)ssm_commit, (void *)(uintptr_t)y_out,
-        (int32_t)m, (int32_t)commit_len, eps, flags, (void *)(uintptr_t)stream
+        (int32_t)m, (int32_t)commit_len, eps, gflags, (void *)(uintptr_t)stream
     );
+    prof_end(PROF_GDN, t0, stream, m);
+    return rc;
 }
 
 int32_t q4_cuda_g_full_attn_qkv_prep(uint64_t stream, uint64_t q_raw, uint64_t k_in, uint64_t v_in, uint64_t q_nw, uint64_t k_nw, uint64_t positions, uint64_t page_table, uint64_t k_cache, uint64_t v_cache, uint64_t q_out, uint64_t q_gate_out, uint32_t m, uint32_t page_size, uint32_t nq, uint32_t nkv, uint32_t hd, uint32_t rope_dim, float rope_theta, float eps) {
     if (!g_glue.full_attn_qkv_prep) return -6;
-    return g_glue.full_attn_qkv_prep(
+    uint64_t t0 = prof_begin(stream);
+    int32_t rc = g_glue.full_attn_qkv_prep(
         (const void *)(uintptr_t)q_raw, (const void *)(uintptr_t)k_in, (const void *)(uintptr_t)v_in,
         (const void *)(uintptr_t)q_nw, (const void *)(uintptr_t)k_nw,
         (const void *)(uintptr_t)positions, (const void *)(uintptr_t)page_table,
@@ -2199,11 +2463,14 @@ int32_t q4_cuda_g_full_attn_qkv_prep(uint64_t stream, uint64_t q_raw, uint64_t k
         (int32_t)m, (int32_t)page_size, (int32_t)nq, (int32_t)nkv, (int32_t)hd,
         (int32_t)rope_dim, rope_theta, eps, (void *)(uintptr_t)stream
     );
+    prof_end(PROF_ATTN_PREP, t0, stream, m);
+    return rc;
 }
 
 int32_t q4_cuda_g_attn_decode_gqa_dyn(uint64_t stream, uint64_t q, uint64_t q_gate, uint64_t k_cache, uint64_t v_cache, uint64_t page_table, uint64_t positions, uint64_t y_out, uint32_t m, uint32_t page_size, uint32_t nq, uint32_t nkv, uint32_t hd, float scale, uint32_t flags) {
     if (!g_glue.attn_decode_gqa_dyn) return -6;
-    return g_glue.attn_decode_gqa_dyn(
+    uint64_t t0 = prof_begin(stream);
+    int32_t rc = g_glue.attn_decode_gqa_dyn(
         (const void *)(uintptr_t)q, (const void *)(uintptr_t)q_gate,
         (const void *)(uintptr_t)k_cache, (const void *)(uintptr_t)v_cache,
         (const void *)(uintptr_t)page_table, (const void *)(uintptr_t)positions,
@@ -2211,6 +2478,8 @@ int32_t q4_cuda_g_attn_decode_gqa_dyn(uint64_t stream, uint64_t q, uint64_t q_ga
         (int32_t)m, (int32_t)page_size, (int32_t)nq, (int32_t)nkv, (int32_t)hd,
         scale, flags, (void *)(uintptr_t)stream
     );
+    prof_end(PROF_ATTN_GQA, t0, stream, m);
+    return rc;
 }
 
 int32_t q4_cuda_g_kv_gather_paged(uint64_t stream, uint64_t k_cache, uint64_t v_cache, uint64_t page_table, uint64_t k_cont, uint64_t v_cont, uint32_t s_len, uint32_t page_size, uint32_t nkv, uint32_t hd) {
@@ -2226,13 +2495,16 @@ int32_t q4_cuda_g_kv_gather_paged(uint64_t stream, uint64_t k_cache, uint64_t v_
 
 int32_t q4_cuda_g_ple_apply(uint64_t stream, uint64_t h_inout, uint64_t key_raw, uint64_t val_in, uint64_t norm_key, uint64_t norm_query, uint64_t norm_conv, uint64_t conv_w_f16, uint64_t conv_state, uint64_t tmp_gated, uint64_t tmp_normed, uint32_t m, uint32_t d, float eps) {
     if (!g_glue.ple_apply) return -6;
-    return g_glue.ple_apply(
+    uint64_t t0 = prof_begin(stream);
+    int32_t rc = g_glue.ple_apply(
         (void *)(uintptr_t)h_inout, (const void *)(uintptr_t)key_raw, (const void *)(uintptr_t)val_in,
         (const void *)(uintptr_t)norm_key, (const void *)(uintptr_t)norm_query, (const void *)(uintptr_t)norm_conv,
         (const void *)(uintptr_t)conv_w_f16, (void *)(uintptr_t)conv_state,
         (void *)(uintptr_t)tmp_gated, (void *)(uintptr_t)tmp_normed,
         (int32_t)m, (int32_t)d, eps, (void *)(uintptr_t)stream
     );
+    prof_end(PROF_PLE, t0, stream, m);
+    return rc;
 }
 
 int32_t q4_cuda_g_swiglu_mul(uint64_t stream, uint64_t gate, uint64_t up, uint64_t out, uint32_t n_elems) {
@@ -2245,7 +2517,7 @@ int32_t q4_cuda_g_gdn_state_replay(uint64_t stream, uint64_t qkv, uint64_t a_pro
     return g_glue.gdn_state_replay(
         (const void *)(uintptr_t)qkv, (const void *)(uintptr_t)a_proj, (const void *)(uintptr_t)b_proj,
         (const void *)(uintptr_t)conv_w, (const void *)(uintptr_t)a_log, (const void *)(uintptr_t)dt_bias,
-        (void *)(uintptr_t)conv_state, (void *)(uintptr_t)ssm_state, (int32_t)rows, flags, (void *)(uintptr_t)stream
+        (void *)(uintptr_t)conv_state, (void *)(uintptr_t)ssm_state, (int32_t)rows, flags | ssm_bf16_flag(), (void *)(uintptr_t)stream
     );
 }
 
@@ -2465,7 +2737,7 @@ int32_t q4_cuda_g_gdn_state_replay_batched(uint64_t stream, uint64_t qkv, uint64
         (const void *)(uintptr_t)conv_w, (const void *)(uintptr_t)a_log, (const void *)(uintptr_t)dt_bias,
         (void *)(uintptr_t)conv_base, (void *)(uintptr_t)ssm_base,
         (const void *)(uintptr_t)slot_ids, (const void *)(uintptr_t)slot_row_off, (const void *)(uintptr_t)slot_acc_len,
-        (int32_t)n_slots, (int32_t)num_gdn_layers, (int32_t)gdn_layer, flags, (void *)(uintptr_t)stream
+        (int32_t)n_slots, (int32_t)num_gdn_layers, (int32_t)gdn_layer, flags | ssm_bf16_flag(), (void *)(uintptr_t)stream
     );
 }
 
@@ -2571,7 +2843,7 @@ int32_t q4_cuda_g_gdn_decode_sigmoid_batched(uint64_t stream, uint64_t qkv, uint
         (void *)(uintptr_t)conv_base, (void *)(uintptr_t)ssm_base, (void *)(uintptr_t)y_out,
         (const void *)(uintptr_t)slot_ids, (const void *)(uintptr_t)slot_row_off, (const void *)(uintptr_t)slot_row_cnt,
         (int32_t)n_slots, (int32_t)m, (int32_t)num_gdn_layers, (int32_t)gdn_layer,
-        eps, flags, (void *)(uintptr_t)stream
+        eps, flags | ssm_bf16_flag(), (void *)(uintptr_t)stream
     );
     prof_end(PROF_GDN, t0, stream, m);
     return rc;
@@ -2609,8 +2881,46 @@ int32_t q4_cuda_g_attn_decode_gqa_batched(uint64_t stream, uint64_t q, uint64_t 
 }
 
 int32_t q4_cuda_g_mxfp8_gemm(uint64_t stream, uint64_t x_bf16, const q4_mxfp8_mat_t *w, uint64_t y_bf16, uint32_t m, uint32_t flags) {
-    // DFlash2 drafter weights are stored in row-major MXFP8 layout `[N, K]` (not tiled `[N/64, K/64]`),
-    // so ALWAYS dispatch to companion row-major `g_glue.mxfp8_gemm_small_m`!
+    // DFlash2 drafter weights are uploaded in sm_121a tiled MXFP8 layout `[ceil(N/64), K/64, 64, 64]`.
+    // For batched multi-slot drafting (M >= 32, e.g. copies.x4/x16, distinct.n32, sparkdash.c32.code),
+    // dispatch to Lane 2's MXFP8 Tensor Core GEMM so drafter weights are read ONCE instead of M/8 times!
+    if (dflash_tc_enabled() && !g_in_graph_capture && m >= 32u &&
+        (w->n & 63u) == 0u && (w->k & 63u) == 0u &&
+        g_kern.mxfp8_quantize && g_kern.mxfp8_gemm_prefill) {
+        const uint64_t afp8_sz = ((uint64_t)m * (uint64_t)w->k + 255u) & ~255ull;
+        const uint64_t asc_sz  = ((uint64_t)m * (uint64_t)(w->k / 32u) + 255u) & ~255ull;
+        uint64_t ws = ensure_prefill_ws(afp8_sz + asc_sz);
+        if (ws != 0) {
+            const uint32_t qflags = flags & ~1u;
+            k_mxfp8_quant_desc_t qd;
+            memset(&qd, 0, sizeof(qd));
+            qd.x = (const void *)(uintptr_t)x_bf16;
+            qd.suh = NULL;
+            qd.x_fp8 = (void *)(uintptr_t)ws;
+            qd.x_sc = (void *)(uintptr_t)(ws + afp8_sz);
+            qd.m = (int32_t)m;
+            qd.k = (int32_t)w->k;
+            qd.x_dtype = 1; // BF16
+            qd.apply_fwht = 0;
+            qd.flags = qflags;
+            int32_t rc = g_kern.mxfp8_quantize(&qd, (void *)(uintptr_t)stream);
+            if (rc != 0) return rc;
+            k_mxfp8_gemm_desc_t gd;
+            memset(&gd, 0, sizeof(gd));
+            gd.a_fp8 = (const void *)(uintptr_t)ws;
+            gd.a_sc = (const void *)(uintptr_t)(ws + afp8_sz);
+            gd.w_fp8 = (const void *)(uintptr_t)w->codes;
+            gd.w_sc = (const void *)(uintptr_t)w->scales;
+            gd.y = (void *)(uintptr_t)y_bf16;
+            gd.m = (int32_t)m;
+            gd.n = (int32_t)w->n;
+            gd.k = (int32_t)w->k;
+            gd.y_dtype = 1; // BF16
+            gd.alpha = 1.0f;
+            gd.flags = qflags;
+            return g_kern.mxfp8_gemm_prefill(&gd, (void *)(uintptr_t)stream);
+        }
+    }
     if (!g_glue.mxfp8_gemm_small_m) return -6;
     return g_glue.mxfp8_gemm_small_m(
         (const void *)(uintptr_t)x_bf16,
@@ -2634,9 +2944,29 @@ int32_t q4_cuda_g_kl_row_stats(uint64_t stream, uint64_t logits_f32, uint64_t re
     );
 }
 
+static inline int prefill_dense_exact_mode(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_PREFILL_DENSE_EXACT");
+        cached = (e && e[0]) ? atoi(e) : 6;
+    }
+    return cached;
+}
+
+static inline int use_exact_prefill_linear(const q4_exl3_mat_t *w) {
+    int mode = prefill_dense_exact_mode();
+    if (mode <= 0) return 0;
+    if (mode == 1) return 1;
+    // Default mode 6: keep GDN out_proj & FA2 o_proj (4096->2048) exact EXL3 to avoid E4M3 outlier clipping
+    // on gated attention/GDN outputs (clears 16,384-row prefill KL <= 0.021930 at minimal prefill cost).
+    if (mode == 6) return (w->k == 4096u && w->n == 2048u);
+    if (mode == 5) return (w->n <= 2048u || w->k <= 512u);
+    return 0;
+}
+
 // Fast MXFP8 prefill linear projection for M >= 64 (falls back to exact EXL3 decode slabs for M < 64)
 int32_t q4_cuda_k_exl3_prefill_linear(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_bf16, uint64_t mxfp8_ws, uint64_t mxfp8_ws_bytes, uint64_t split_z, uint64_t counters, uint32_t m, uint32_t flags) {
-    if (m < 64u || !g_kern.exl3_dequant_to_mxfp8 || !g_kern.mxfp8_quantize || !g_kern.mxfp8_gemm_prefill) {
+    if (m < 64u || use_exact_prefill_linear(w) || !g_kern.exl3_dequant_to_mxfp8 || !g_kern.mxfp8_quantize || !g_kern.mxfp8_gemm_prefill) {
         return q4_cuda_k_exl3_dense_decode_typed(stream, w, x_bf16, y_bf16, split_z, counters, m, 1, flags);
     }
     uint64_t n_tiles = ((uint64_t)w->n + 63u) / 64u;
@@ -2656,20 +2986,52 @@ int32_t q4_cuda_k_exl3_prefill_linear(uint64_t stream, const q4_exl3_mat_t *w, u
 
     q4_mxfp8_mat_t mw;
     mw.codes = w_fp8; mw.scales = w_sc; mw.k = w->k; mw.n = w->n; mw.flags = 1u;
+    uint64_t t0 = prof_begin(stream);
     int32_t rc = q4_cuda_k_exl3_dequant_to_mxfp8(stream, w, &mw, flags);
-    if (rc != 0) return rc;
+    if (rc != 0) { prof_end(PROF_EXL3_PREFILL, t0, stream, m); return rc; }
     rc = q4_cuda_k_mxfp8_quantize(stream, x_bf16, w->suh, x_fp8, x_sc, m, w->k, 1u, flags);
-    if (rc != 0) return rc;
-    return q4_cuda_k_mxfp8_gemm_prefill(stream, x_fp8, x_sc, &mw, y_bf16, m, flags);
+    if (rc != 0) { prof_end(PROF_EXL3_PREFILL, t0, stream, m); return rc; }
+    rc = q4_cuda_k_mxfp8_gemm_prefill(stream, x_fp8, x_sc, &mw, y_bf16, m, flags);
+    prof_end(PROF_EXL3_PREFILL, t0, stream, m);
+    return rc;
 }
 
 int32_t q4_cuda_k_head_screen_and_rescore(uint64_t stream, const q4_head_screen_t *head, uint64_t x_bf16, uint64_t out_tokens_i32, uint64_t out_scores_f32, uint64_t logits_opt, uint64_t head_scratch, uint32_t m, uint32_t flags) {
-    // 1. Lane 2 Phase 7 certified 4-bit shadow screen + Tensor Core M=1..32 fused exact EXL3-8b rescore
-    //    (M=1..32: 1.53-1.75 ms; M=64: ~3.5 ms; M=128: ~7.0 ms). Strip PDL when slabbing M > 32 so
-    //    consecutive slabs never race on device-global g_head_best / g_rescore_done!
+    // 0. Optional small-M companion certified 4-bit shadow screen (A/B via Q4_HEAD_GLUE_MAX_M)
+    if (m > 0u && m <= head_glue_max_m() && g_glue.head_screen_and_rescore && head->shadow_q4 != 0 && logits_opt == 0) {
+        uint64_t t0 = prof_begin(stream);
+        const uint32_t slab = 16u;
+        for (uint32_t r0 = 0; r0 < m; r0 += slab) {
+            uint32_t rm = (m - r0 < slab) ? (m - r0) : slab;
+            uint64_t x_sl = x_bf16 + (uint64_t)r0 * head->exact_head.k * 2u;
+            uint64_t tok_sl = out_tokens_i32 + (uint64_t)r0 * 4u;
+            uint64_t sc_sl = out_scores_f32 ? (out_scores_f32 + (uint64_t)r0 * 4u) : 0;
+            int32_t rc = g_glue.head_screen_and_rescore(
+                (const void *)(uintptr_t)x_sl,
+                (const void *)(uintptr_t)head->shadow_q4,
+                (const void *)(uintptr_t)head->shadow_sc,
+                (const void *)(uintptr_t)head->shadow_zr,
+                (const void *)(uintptr_t)head->block_err,
+                (const void *)(uintptr_t)head->exact_head.trellis,
+                (const void *)(uintptr_t)head->exact_head.suh,
+                (const void *)(uintptr_t)head->exact_head.svh,
+                (void *)(uintptr_t)head_scratch,
+                (void *)(uintptr_t)tok_sl,
+                (void *)(uintptr_t)sc_sl,
+                (int32_t)rm, (int32_t)head->exact_head.n, (int32_t)head->exact_head.k,
+                flags, (void *)(uintptr_t)stream
+            );
+            if (rc != 0) return rc;
+        }
+        prof_end(PROF_HEAD, t0, stream, m);
+        return 0;
+    }
+
+    // 1. Lane 2 Phase 9 certified 4-bit shadow screen + Wide Tensor Core M=1..256 fused exact EXL3-8b rescore
+    //    (single pass over 255 MiB shadow head up to M=256: M=1/32/64/128/256 = 1.50/1.76/3.03/4.81/8.49 ms!).
     if (g_kern.head_screen_and_rescore && head->shadow_q4 != 0 && logits_opt == 0 && m > 0u) {
         uint64_t t0 = prof_begin(stream);
-        const uint32_t slab = 32u;
+        const uint32_t slab = 256u;
         const uint64_t nb = (uint64_t)head->exact_head.n >> 6;
         const uint32_t hflags = (m > slab) ? (flags & ~1u) : flags;
         for (uint32_t r0 = 0; r0 < m; r0 += slab) {

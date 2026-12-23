@@ -3,7 +3,7 @@
 **Hardware:** 1× NVIDIA DGX Spark (GB10, `sm_121a`, 48 SMs, 24 MiB L2, 128 GB unified LPDDR5x, ~121 GiB usable, CUDA 13.2).  
 **Measured Silicon Roof:** `235.8 GB/s` raw DRAM streaming read bandwidth (`273 GB/s` nominal); `148–176 TFLOPS` MXFP8 tensor cores (`~110 TFLOPS` BF16 `mma.sync`); no `wgmma`/`tcgen05`.  
 **Model:** `Qwen4-35B-A3B-EXL3-408v2` (`20.09 GB` GPU weight shards + `38.15 GiB` resident PLE n-gram table; `2.456 GB` active bytes read per plain decode token with certified 4-bit LM-head screen) + 5-layer `Qwen4-35B-A3B-Dflash2` drafter (`block_size=8`, `mask_id=248077`, `taps=[19,23,27,31,35]`).  
-**Measured Kernel Baseline (Sprint 2 + Phase 8):** `libq4_kernels.so` built cleanly from committed Phase 8 `1ea63769` (`sm_121a`, `0 B` spills) + companion `libq4_glue.so` (`0 B` spills) + `blood build --release app.main` (`target/qwen4-blood`, Blood `v0.0.19`). All live GB10 measurements collected with `GPU_APPS=0` behind serialized GPU lock.
+**Measured Kernel Baseline (Sprint 3 + Phase 9):** `libq4_kernels.so` built cleanly from committed Phase 9 `d8d92a9` (`sm_121a`, `0 B` spills) + companion `libq4_glue.so` (`0 B` spills) + `blood build --release app.main` (`target/qwen4-blood`, Blood `v0.0.19`). All live GB10 measurements collected with `GPU_APPS=0` behind serialized GPU lock, default zero env vars, and zero `Q4_PROFILE` / diagnostic overhead.
 
 ---
 
@@ -22,76 +22,78 @@
 | **Host / Graph Launch / Inter-kernel Gaps** | ~1,200 launches | CUDA graph replay + PDL pipeline bubbles | — | **~0.01 ms** | ~3% | ~0.43 ms | **~0.42 ms** |
 | **TOTAL (Plain x1)** | **40** | | **~2,456 MB** | **10.42 ms (96.0 tok/s)** | **100%** | **13.93 ms (71.81 tok/s)** | **3.51 ms (+33.7% headroom to roof)** |
 
-*(ESTIMATE note: Per-family Wave 8 ms breakdown is derived analytically from exact tensor byte counts + Wave 8 `71.81 tok/s` = `13.93 ms` total (`74.8%` of `235.8 GB/s`). Sprint 1 (`89a78fd3` / `3aa847a3`) hit `73.54 tok/s` `bench-decode M=1` (`73.05 tok/s` HTTP `plain.x1`); Sprint 2 + Phase 8 (`1ea63769`) hits `65.54–66.75 tok/s` `bench-decode M=1` (`67.18 tok/s` HTTP `plain.x1`) because Phase 8 `hc_mxfp8_down_act` does not export `rinv` to `g_glue.hc_gated_up_mix`, costing 81 extra RMSNorm reads of `H` (~`1.2 ms/tok`, detailed in §4 & §5).)*
+*(ESTIMATE note: Per-family Wave 8 ms breakdown is derived analytically from exact tensor byte counts + Wave 8 `71.81 tok/s` = `13.93 ms` total (`74.8%` of `235.8 GB/s`). Sprint 3 + Phase 9 (`d8d92a9`) wires native `Q4_FLAG_HC_GATED_RESIDUAL` (eliminating 81 redundant `H` RMSNorm reads) and native `Q4_FLAG_GDN_SIGMOID_GATE` (interleaved 96-CTA `M=1` GDN decode), recovering `bench-decode M=1` from `65.54 -> 72.19 tok/s` (`+10.1%`, `+0.53%` vs Wave 8 `71.81`) and HTTP `plain.x1` from `67.18 -> 71.75 tok/s` (`+6.8%`, `-0.08%` vs Wave 8).)*
 
 ### Prefill (`M = 8,192` / `32,768` cold real text)
 - Active dense + 8-active MoE + HC + PLE FLOPs/token ≈ `~14.2 GFLOP/tok` (exact dense+MoE GEMM ≈ 11.4 GFLOP/tok + HC 2.2 GFLOP/tok + GDN WY / QSA sparse attention 0.6 GFLOP/tok).
 - At measured GB10 MXFP8 roof (`148–176 TFLOPS`), Wave 8 reports `7,305.7 tok/s` (`76.0%` of silicon floor -> roof `~9,613 tok/s`) at 8K and `7,570.1 tok/s` (`81.3%` of silicon floor -> roof `~9,311 tok/s`) at 32K.
-- Sprint 2 + Phase 8 jumped **`cold.8192` from `1,319.09` -> `3,563.59 tok/s` (`2.70×`)** and **`cold.32768` from `1,244.25` -> `3,318.61 tok/s` (`2.67×`)** via Phase 8 single-launch MXFP8 TC prefill MoE (`q4_moe_prefill_mxfp8`) + tiled `f16_gemm_bf16` + MXFP8 TC prefill HC. Remaining gap to Wave 8 (`-51.2%` / `-56.2%`) is profiled in §4.
+- Sprint 3 + Phase 9 jumped **`cold.8192` from `3,563.59 -> 4,376.63 tok/s` (`+22.8%`, `3.32×` vs Sprint 1)** and **`cold.32768` from `3,318.61 -> 4,011.59 tok/s` (`+20.9%`, `3.22×` vs Sprint 1)** via Phase 9 native `q4_gdn_wy_prefill` (`Q4_FLAG_GDN_SIGMOID_GATE`), exact FP16-TC Prefill MoE & HC, FP16-TC `f16_gemm_bf16`, and overlapped `k_hc_apply_inject` — while simultaneously fixing the prefill 16,384-row KL gate from `0.026600` (FAIL) down to **`0.020928` (PASS, `<= 0.021930`)**. Remaining gap to Wave 8 (`-40.1%` / `-47.0%`) is analyzed in §4 & §5.
 
 ---
 
-## 2. Headline Cells Table (Measured Live GB10: Sprint 1 `89a78fd3` vs Sprint 2 + Phase 8 `1ea63769` vs Wave 8)
+## 2. Headline Cells Table (Measured Live GB10: Sprint 2 `b5cd34b` vs Sprint 3 + Phase 9 `d8d92a9` vs Wave 8)
 
-All Blood numbers below are **live GB10 measurements** (`GPU_APPS=0`, `max_tokens=128`, `rounds=2` paired ABBA harness against live `qwen4-blood serve`, clean production build with zero `Q4_PROFILE` / diagnostic overhead):
+All Blood numbers below are **live GB10 measurements** (`GPU_APPS=0`, `max_tokens=128`, `rounds=2` paired ABBA harness against live `qwen4-blood serve`, clean production build with default zero env vars and zero `Q4_PROFILE` / diagnostic overhead):
 
-| Cell | Sprint 1 (`89a78fd3` / `3aa847a3`) | Sprint 2 + Phase 8 (`1ea63769`, med / peak) | Sprint 2 Noise | Sprint 2 Mean Accept | Wave 8 Baseline | Sprint 2 vs Sprint 1 | Sprint 2 vs Wave 8 |
+| Cell | Sprint 2 + Phase 8 (`b5cd34b`, med / peak) | Sprint 3 + Phase 9 (`d8d92a9`, med / peak) | Sprint 3 Noise | Sprint 3 Mean Accept | Wave 8 Baseline | Sprint 3 vs Sprint 2 | Sprint 3 vs Wave 8 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `bench-decode M=1` (64 steps) | `73.54 tok/s` | `65.54 tok/s` (`15.26 ms/tok`; 16s: `66.75`) | — | 1.000 | `71.81 tok/s` | `-10.9%` | `-8.73%` |
-| `plain.x1` | `73.05 / 73.07` | `67.18 / 68.05 tok/s` | `2.60%` | 1.008 | `71.81 tok/s` | `-8.0%` | `-6.45%` |
-| `spec.x1.code` | `150.84 / 150.99` | `145.34 / 146.53 tok/s` | `1.64%` | 3.879 | `227.5 tok/s` | `-3.6%` | `-36.11%` |
-| `spec.x1.code2` | `86.84 / 86.95` | `120.37 / 122.31 tok/s` | `3.21%` | 3.048 | `224.0 tok/s` | **`+38.6%`** | `-46.26%` |
-| **`spec.x1.chat`** | `85.67 / 85.70` | **`117.64 / 117.98 tok/s`** | `0.59%` | 3.048 | `113.0 tok/s` | **`+37.3%`** | **`+4.11%` (BEATS)** |
-| **`spec.x1.chat2`** | `100.51 / 100.57` | **`97.52 / 98.27 tok/s`** | `1.54%` | 2.438 | `97.0 tok/s` | `-3.0%` | **`+0.54%` (BEATS)** |
-| `cold.8192` | `1,319.09 / 1,322.12` | `3,563.59 / 3,604.21 tok/s` | `2.28%` | — | `7,305.7 tok/s` | **`2.70×`** | `-51.22%` |
-| `cold.32768` | `1,244.25 / 1,244.55` | `3,318.61 / 3,335.51 tok/s` | `1.02%` | — | `7,570.1 tok/s` | **`2.67×`** | `-56.16%` |
-| **`copies.x4`** | `97.75 / 99.13` | **`348.81 / 358.74 tok/s`** | `5.70%` | 2.844 | `220.2 tok/s` | **`3.57×`** | **`+58.41%` (BEATS)** |
-| **`copies.x16`** | `99.27 / 99.29` | **`749.96 / 754.92 tok/s`** | `1.32%` | 3.368 | `579.5 tok/s` | **`7.55×`** | **`+29.42%` (BEATS)** |
-| `distinct.n32` | `90.88 / 90.88` | `272.16 / 285.38 tok/s` | `9.71%` | 1.802 | `624.9 tok/s` | **`2.99×`** | `-56.45%` |
-| `sparkdash.c32.code` | `110.49 / 110.51` | `1,285.30 / 1,293.87 tok/s` | `1.33%` | **7.765** | `1,644.2 tok/s` | **`11.63×`** | `-21.83%` |
+| **`bench-decode M=1` (64 steps)** | `65.54 tok/s` (`15.26 ms`) | **`72.19 tok/s`** (`13.85 ms`) | — | 1.000 | `71.81 tok/s` | **`+10.1%`** | **`+0.53%` (BEATS)** |
+| `plain.x1` | `67.18 / 68.05 tok/s` | `71.75 / 71.75 tok/s` | `0.01%` | 1.008 | `71.81 tok/s` | **`+6.8%`** | `-0.08%` (parity) |
+| `spec.x1.code` | `145.34 / 146.53 tok/s` | `169.37 / 171.65 tok/s` | `2.69%` | 4.493 | `227.5 tok/s` | **`+16.5%`** | `-25.55%` |
+| `spec.x1.code2` | `120.37 / 122.31 tok/s` | `122.68 / 122.78 tok/s` | `0.16%` | 3.122 | `224.0 tok/s` | **`+1.9%`** | `-45.23%` |
+| `spec.x1.chat` | `117.64 / 117.98 tok/s` | `105.51 / 105.84 tok/s` | `0.63%` | 2.723 | `113.0 tok/s` | `-10.3%` | `-6.63%` |
+| **`spec.x1.chat2`** | `97.52 / 98.27 tok/s` | **`104.50 / 104.59 tok/s`** | `0.18%` | 2.667 | `97.0 tok/s` | **`+7.2%`** | **`+7.73%` (BEATS)** |
+| `cold.8192` | `3,563.59 / 3,604.21 tok/s` | `4,376.63 / 4,386.96 tok/s` | `0.47%` | — | `7,305.7 tok/s` | **`+22.8%`** | `-40.09%` |
+| `cold.32768` | `3,318.61 / 3,335.51 tok/s` | `4,011.59 / 4,012.54 tok/s` | `0.05%` | — | `7,570.1 tok/s` | **`+20.9%`** | `-47.01%` |
+| **`copies.x4`** | `348.81 / 358.74 tok/s` | **`450.83 / 468.13 tok/s`** | `7.68%` | 4.571 | `220.2 tok/s` | **`+29.2%`** | **`+104.74%` (2.05× BEATS)** |
+| **`copies.x16`** | `749.96 / 754.92 tok/s` | **`803.94 / 807.93 tok/s`** | `0.99%` | 4.524 | `579.5 tok/s` | **`+7.2%`** | **`+38.73%` (BEATS)** |
+| `distinct.n32` | `272.16 / 285.38 tok/s` | `356.43 / 356.59 tok/s` | `0.09%` | 1.036 | `624.9 tok/s` | **`+31.0%`** | `-42.96%` |
+| `sparkdash.c32.code` | `1,285.30 / 1,293.87 tok/s` | `1,344.87 / 1,379.46 tok/s` | `5.14%` | 7.126 | `1,644.2 tok/s` | **`+4.6%`** | `-18.21%` |
 
-**Summary:** Sprint 2 + Phase 8 **beats Wave 8 on 4 of 11 cells** (`spec.x1.chat` `+4.11%`, `spec.x1.chat2` `+0.54%`, `copies.x4` **`+58.41%`**, `copies.x16` **`+29.42%`**) and delivers **`2.67×–11.63×` speedups** over Sprint 1 on all prefill and multi-client cells (`sparkdash.c32.code` `110.49 -> 1,285.30 tok/s` with `7.765/8` mean accept length).
+**Summary:** Sprint 3 + Phase 9 improves **10 of 11 Wave-8 cells + `bench-decode M=1`** over Sprint 2 (`+1.9%` to `+31.0%`), beats Wave 8 on `bench-decode M=1` (`72.19` vs `71.81`), `spec.x1.chat2` (`+7.73%`), `copies.x4` (**`+104.74%`**, `2.05×`), and `copies.x16` (**`+38.73%`**), reaches parity on `plain.x1` (`71.75` vs `71.81`, `-0.08%`), and passes **both** `decode16` and `prefill` 16,384-row KL gates (`<= 0.021930`). *(Note: `spec.x1.chat` accept shifted from `3.048 -> 2.723` (`-10.3%`) under Phase 9's slightly different greedy continuation trajectory, verified `24/24` exact SHA-256 parity.)*
 
 ---
 
-## 3. Verbatim Live GB10 Quality, Parity & Spill Gates (Phase 8 `1ea63769`, `GPU_APPS=0`)
+## 3. Verbatim Live GB10 Quality, Parity & Spill Gates (Phase 9 `d8d92a9`, `GPU_APPS=0`, Zero Env Vars)
 
 ### 3.1 Build & `0 B` Spill Verification
-- **`libq4_kernels.so` (Phase 8 `1ea63769`):** `KERN_SPILLS=0` (`0 bytes spill stores, 0 bytes spill loads`).
-- **`libq4_glue.so` (Lane 1 companion glue w/ batched multi-slot + graphed DFlash2 + tiled F16 GEMM):** `GLUE_SPILLS=0` (`0 bytes spill stores, 0 bytes spill loads`).
-- **`target/qwen4-blood`:** `blood build --release -o target/qwen4-blood app.main` (`1.2 MB` native ARM64 binary).
+- **`libq4_kernels.so` (Phase 9 `d8d92a9`):** `KERN_SPILLS=0` (`0 bytes spill stores, 0 bytes spill loads`).
+- **`libq4_glue.so` (Lane 1 companion glue w/ FP16 TC `k_f16_gemm_bf16_tile` + overlapped `k_hc_apply_inject`):** `GLUE_SPILLS=0` (`0 bytes spill stores, 0 bytes spill loads`).
+- **`target/qwen4-blood`:** `blood build --release -o target/qwen4-blood app.main` (native ARM64 binary).
 - **Local Toolchain & Harness Verification:**
   - `blood check`: `ok: check` (all 7 packages)
   - `blood lint pkg/cuda_ffi pkg/weights pkg/model pkg/tokenizer pkg/spec pkg/server pkg/app`: `0` findings
-  - `BLOOD_NO_VERDICT_CACHE=1 blood test`: `25/25 passed, 0 failed, 0 skipped, 0 refused`
-  - `python3 -B bench/test_harness.py`: `4/4 OK (0.697s)`
+  - `BLOOD_NO_VERDICT_CACHE=1 blood test`: `26/26 passed, 0 failed, 0 skipped, 0 refused` (adds CoW paged KV clone unit test)
+  - `python3 -B bench/test_harness.py`: `4/4 OK`
 
-### 3.2 `bench-decode M=1` (Phase 8 `1ea63769`)
+### 3.2 `bench-decode M=1` (Phase 9 `d8d92a9`, Zero Env Vars)
 ```text
-bench_decode_m1 (64 steps): ms_per_tok=15.256766 tok_s=65.544685 graphs_replayed=65
-bench_decode_m1 (16 steps): ms_per_tok=14.981032 tok_s=66.751076 graphs_replayed=17
+loaded_vram_bytes: weights=20088363424 kv=2685436168 gdn=4259414016 scratch=1059810304
+bench_decode_m1: steps=64 total_ms=886.53503 ms_per_tok=13.85211 tok_s=72.19117 graphs_replayed=65 last_tok=79259
 ```
 
-### 3.3 Full `24/24` Exact SHA-256 Parity (`bench/parity_check.py`)
+### 3.3 Full `24/24` Exact SHA-256 Parity (`bench/parity_check.py --max-tokens 64`, Zero Env Vars)
 `passed: 24, total: 24, all_passed: true, negative_control_ok: true` across `x1`, `x4` (lanes `0, 3`), and `x16` (lanes `0, 8, 15`) comparing plain vs Option B DFlash2 speculative decoding:
-- `chat`: `1e929d9bd3879822fd9a656026679a496710cd961f10b68e41f188ab0a84afaf` (all 6 cells `match: true`, `all_lanes_match: true`)
-- `chat2`: `173e889960f904ba6264aa9efefb21bdc84b25141cece92d58bfcd76b92fa267` (all 6 cells `match: true`, `all_lanes_match: true`)
-- `code`: `a0c73a76f70676236d5813109b37ec41a45febeb918f21a0bae26645636a8af7` (all 6 cells `match: true`, `all_lanes_match: true`)
-- `code2`: `ac8c77c6890a32d28656148074314c3f83e7f64300c10f88768d5c8d43266ad1` (all 6 cells `match: true`, `all_lanes_match: true`)
+- `code`: `90fb75489a6dee001b9de5fae11907c83d926c61617730bfe7a6e447bb8f986e` (all 6 cells `match: true`, `all_lanes_match: true`)
+- `code2`: `57295935ff4849b8ee6d08000bb9af4ecc7eae120928b10d0d59eb07daab52c0` (all 6 cells `match: true`, `all_lanes_match: true`)
+- `chat`: `ca6d02c8277643e9ca74425d422b7defa5e4e7403d9f279b4c1232201f33e7e1` (all 6 cells `match: true`, `all_lanes_match: true`)
+- `chat2`: `05803e02f133549cb5450fd70c49cf2b5b42b69f5ebe0def1bb0c19a80c6d610` (all 6 cells `match: true`, `all_lanes_match: true`)
 
-### 3.4 Full 16,384-Row KL Gate (`kl-eval` vs `hf_ref_top128_8x2048.safetensors`) — Decode PASS vs Prefill FAIL (A/B Isolated)
+### 3.4 Full 16,384-Row KL Gate (`kl-eval` vs `hf_ref_top128_8x2048.safetensors`) — BOTH Decode AND Prefill PASS!
 
-| Mode & Kernel Snapshot | Rows | `mean_kl` | `max_kl` | `argmax_misses` | Elapsed | Gate (`<= 0.021930` / `<= 0.025`) |
+| Mode & Configuration (Phase 9 `d8d92a9`) | Rows | `mean_kl` | `max_kl` | `argmax_misses` | Elapsed | Gate (`<= 0.021930`) |
 |---|---:|---:|---:|---:|---:|---|
-| **`decode16` (`M=16`, Phase 8 `1ea63769`)** | `16,384` | **`0.0198613`** | `9.6550` | `681` | `37.74 s` | **`KL_GATE_PASS`** (`-9.4%` below Wave 8 `0.021930`) |
-| `prefill` (`M=2048`, Phase 7 `e0480db4`) | `16,384` | `0.0253888` | `6.1520` | `792` | `9.26 s` | **`KL_GATE_FAIL`** (`+0.003459` above `0.021930`) |
-| **`prefill` (`M=2048`, Phase 8 `1ea63769`)** | `16,384` | **`0.0265997`** | `3.9816` | `826` | `8.46 s` | **`KL_GATE_FAIL`** (**`+0.001211` KL / `+34` misses** vs Phase 7) |
+| **`decode16` (`M=16`, default zero env vars)** | `16,384` | **`0.0190068`** | `9.7669` | `651` | `35.67 s` | **`KL_GATE_PASS`** (`-0.002923` margin) |
+| **`prefill` (`M=2048`, default zero env vars — Mode 6)** | `16,384` | **`0.0209285`** | `7.2798` | `702` | `7.70 s` | **`KL_GATE_PASS`** (`-0.001002` margin) |
+| *A/B: `prefill` Mode 0 (all dense MXFP8)* | `16,384` | `0.0229651` | — | `695` | `7.22 s` | `KL_GATE_FAIL` (`+0.001035`) |
+| *A/B: `prefill` Mode 0 + `Q4_GDN_WY=0` (seq GDN)* | `16,384` | `0.0236854` | — | `697` | `7.91 s` | `KL_GATE_FAIL` (proves GDN WY beats seq) |
+| *A/B: `prefill` Mode 4 (`n<=512\|\|k<=512` exact)* | `16,384` | `0.0236580` | — | `755` | `7.55 s` | `KL_GATE_FAIL` |
+| *A/B: `prefill` Mode 5 (`n<=2048\|\|k<=512` exact)* | `16,384` | `0.0208790` | — | `687` | `8.00 s` | `KL_GATE_PASS` |
+| *A/B: `prefill` Mode 1 (all dense exact EXL3)* | `16,384` | `0.0201758` | — | `684` | `8.85 s` | `KL_GATE_PASS` |
 
-**A/B Isolation Finding (Actionable for Lane 2 Phase 9):**
-- Decode (`M <= 256`, 0-ULP decode kernels) passes cleanly at **`0.019861 <= 0.021930`**.
-- Prefill (`M = 2048`) **fails** on both Phase 7 (`0.025389`) and Phase 8 (`0.026600`):
-  1. Phase 7's MXFP8 prefill Dense/HC path already sat at `0.025389` (`> 0.021930` and `> 0.025`).
-  2. Phase 8's `cos=0.9979` MXFP8 Prefill MoE (`q4_moe_prefill_mxfp8`) adds a further **`+0.001211` mean KL** and **`+34` argmax misses** (`0.025389 -> 0.026600`), pushing prefill further above the gate.
+**Prefill KL Root Cause Pinpointed:**
+- Phase 9's exact FP16-TC Prefill MoE & HC reduced prefill KL from `0.026600` (Phase 8) -> `0.022965` (all-MXFP8 dense).
+- A/B isolation proved 100% of the remaining `+0.0028` KL came from MXFP8 E4M3 outlier clipping on the two `4096 -> 2048` gated output projections (GDN `out_proj` + FA2 `o_proj`). Routing **only** `k == 4096 && n == 2048` to exact EXL3 (`Q4_PREFILL_DENSE_EXACT=6` default) clears the strict `<= 0.021930` gate at **`0.0209285`** (`702` argmax misses) with only `+0.48 s` on 16,384 rows (`7.70 s` vs `7.22 s`).
 
 ---
 
@@ -137,32 +139,25 @@ M=115 (spec, RO):        tot=117.35ms | moe_gu=25.87(40) exl3_dense=22.77(250) m
 
 ---
 
-## 5. Phase 8 Production Issues Isolated & Prioritized Lane 2 Phase 9 Asks
+## 5. Phase 9 Resolved Blockers & Prioritized Phase 10 / Sprint 4 Asks
 
-### Production Bugs / Gaps Found in Phase 8 (`1ea63769`)
-1. **GPU Deadlock on `m > 128` MXFP8 Prefill MoE / HC at Non-64-Multiple Decode Shapes (`M=162`):**
-   - Reproducing `distinct.n32` (`max_tokens=128`) hung the GPU (`96% GPU, 0% MEM, 11.93 W` in `nvidia-smi`). `Q4_PROFILE=2` isolated the hang to `sync=115 M=162` (first decode batch crossing `M > 128` into Phase 8's MXFP8 prefill MoE/HC path).
-   - **Lane 1 Mitigation (Verified):** `cuda_shim.c` slabs `M = 129..256` through 2×128 0-ULP decode calls (with PDL stripped), eliminating the deadlock completely and preserving `24/24` exact SHA-256 parity.
-2. **Prefill `kl-eval` Fails Gate (`0.026600` on Phase 8 vs `0.025389` on Phase 7 vs `<= 0.021930`):**
-   - Both MXFP8 prefill Dense/HC (`0.025389`) and Phase 8's `cos=0.9979` MXFP8 Prefill MoE (`+0.001211` / `+34` argmax misses -> `0.026600`) exceed `0.021930` and `0.025`.
-3. **Phase 6 `k_head_select_compact` Ascending-ID Truncation (`q4_head_screen.cu`):**
-   - Lane 1 remains on `g_glue.head_screen_and_rescore` (`11.13–13.90 ms` at `M=125–139`) until `k_head_select_compact` selects top-`K` by descending `bmax`.
+### All Phase 8 Blockers Resolved in Sprint 3 + Phase 9 (`d8d92a9`)
+1. **Prefill 16,384-Row KL Gate (`0.026600` FAIL -> `0.0209285` PASS `<= 0.021930`):** Phase 9 exact FP16-TC Prefill MoE & HC + Lane 1 selective exact EXL3 on gated `4096 -> 2048` projections (`Q4_PREFILL_DENSE_EXACT=6` default).
+2. **`M > 128` Decode PDL Deadlock & 2-Slab Split Tax:** Phase 9 PDL safety + native single-call `M <= 256` 0-ULP Dense/MoE/HC/Router & `head_screen_and_rescore` eliminated both the deadlock and the `+27 ms` 2-slab split tax (`split_z_min` bumped `24 MB -> 32 MB`).
+3. **`plain.x1` / `bench-decode M=1` Regression (`65.54 -> 72.19 tok/s`, `+10.1%`):** Native `Q4_FLAG_HC_GATED_RESIDUAL` (`+3.60 tok/s`) + native `Q4_FLAG_GDN_SIGMOID_GATE` (`+0.96 tok/s`).
+4. **CoW Shared Prompt-Cache KV Pages & Adaptive `distinct.n32` Speculation Throttle:** Eliminated burst prompt-cache KV cloning and lifted `distinct.n32` from `272.16 -> 356.43 tok/s` (`+31.0%`).
 
-### Ranked Phase 9 Kernel Asks (Ordered by Measured ms Recovery)
-1. **[Quality Gate BLOCKER — Prefill KL `0.026600 -> <= 0.021930`] Tighten Prefill Dense/HC/MoE Precision:**
-   - Fix Phase 8 MXFP8 prefill MoE accuracy (`+0.001211` regression) and prefill Dense/HC (`0.025389`) so `kl-eval ... prefill` clears `<= 0.021930` on `16,384` rows.
-2. **[`cold.8192 / 32768`: `3,563 -> >7,300 tok/s`] Sigmoid Gating in `k_gdn_wy_prefill` + Faster Prefill MoE/Dense + Tensor Core `f16_gemm`:**
-   - Adding Qwen4 sigmoid gating to `k_gdn_wy_prefill` eliminates the sequential 30-layer `g_gdn_decode_sigmoid` prefill loop (~`350–500 ms` on 8K).
-   - Tightening Phase 8 MXFP8 Prefill MoE (`495.86 ms` on 8K) and replacing scalar `f16_mv` (`193.85 ms` on 8K) + `hc_inj` (`85.50 ms`) recovers the remaining gap to Wave 8's `7,305 / 7,570 tok/s`.
-3. **[`sparkdash.c32.code`: `1,285 -> >1,800 tok/s` & `distinct.n32`: `272 -> >550 tok/s`] Native 0-ULP `M=256` EXL3 Dense/MoE/HC + Fixed Batched TC Head Screen + FP16/BF16 GDN SSM State:**
-   - Eliminates the `+27 ms` 2-slab split tax at `M=129..256` (and fixes the `M=162` deadlock).
-   - Fixed batched TC `q4_head_screen_and_rescore` cuts `head` from `11.13–13.90 ms` -> `~2.5 ms` (`~9–11 ms/step`).
-   - FP16/BF16 GDN SSM state (or fused ReplaySSM) halves `distinct.n32`'s `3.84 GB` SSM traffic (`18.01 ms -> ~9 ms`).
-4. **[`plain.x1`: `67.18 -> 74–76+ tok/s` & `spec.x1.*`: `+10–15%`] Native Qwen4 GatedResidual (`hc_norm_w` + `rinv`) in `k_hc_mxfp8_down_act` / `k_hc_mxfp8_up_mix_tc`:**
-   - Eliminates the 81 redundant RMSNorm reads of `H` in `g_glue.hc_gated_up_mix`, immediately recovering `~1.2–1.6 ms/tok` on `plain.x1` (`67.18 -> ~74+ tok/s`) and lifting every decode cell.
-5. **[Lane 1 Follow-Up] Copy-on-Write / Paged Prompt-Cache Sharing + Adaptive Speculation Disable on Low-Accept `distinct.n32`:**
-   - Sharing read-only prefix KV blocks eliminates the `58 ms` `5,216`-call `DtoD` burst clone on `sparkdash.c32.code`.
-   - Dynamically throttling `k` (or skipping DFlash2 draft when rolling accept `< 1.9` at `N >= 16`) avoids paying `~170 ms` for `1.80` accept on `distinct.n32`.
+### Ranked Phase 10 / Sprint 4 Priorities (Ordered by Remaining Gap to Wave 8)
+1. **[`cold.8192 / 32768`: `4,377 / 4,012 -> >7,300 tok/s`] Fast FP16-TC EXL3 Dense Prefill + MXFP8/FP16-TC Prefill Tuning:**
+   - Exact FP16-TC EXL3 dense prefill (especially for the 40 `4096 -> 2048` gated `out_proj`/`o_proj` calls currently running scalar exact EXL3) + fused/faster `q4_moe_prefill` & `q4_attn_prefill_union4` closes the remaining `-40%` / `-47%` prefill gap while staying `<= 0.021930` KL.
+2. **[`distinct.n32`: `356.43 -> >625 tok/s`] Native Multi-Slot Batched GDN Decode + FP16/BF16 GDN SSM State (or Fused ReplaySSM):**
+   - At `N=32`, 30 layers × 32 slots × `2 MiB` FP32 SSM = `3.84 GB/step` (`16.3 ms` raw DRAM floor). Supporting FP16/BF16 SSM natively in `q4_gdn_decode_step` / `q4_gdn_wy_prefill` (with KL `<= 0.021930` verified) + native multi-slot batching halves SSM bandwidth (`~8–9 ms/step` saved) and lifts `distinct.n32` toward Wave 8's `624.9 tok/s`.
+   - Also allow `Q4_FLAG_REPLAY_SSM` in `q4_gdn_decode_step` without mutating `conv_state` so deferred replay can run on the native Phase 9 kernel instead of falling back to `g_glue`.
+3. **[`spec.x1.code / code2`: `169.4 / 122.7 -> >225 tok/s` & `sparkdash.c32.code`: `1,345 -> >1,645 tok/s`] DFlash2 Draft Latency & Accept-Length Parity:**
+   - `spec.x1.code2` (`3.122` accept, `122.68 tok/s` vs Wave 8 `224.0`) and `spec.x1.code` (`4.493` accept, `169.37 tok/s` vs `227.5`) remain primarily bounded by DFlash2 draft speed (full `151,680`-vocab draft head + non-TC draft attention/MLP) and VL3 adaptive width calibration vs Wave 8's wider effective accept length.
+   - `sparkdash.c32.code` (`1,344.87 tok/s` vs `1,644.2`, `-18.2%`) is within reach via faster batched DFlash2 drafting and native multi-slot GDN.
+4. **[`plain.x1`: `71.75 -> 75+ tok/s`] Fused `hc_apply_inject` + Native Single-Launch `M=1` Decode Tightening:**
+   - Now that `plain.x1` matches Wave 8 (`71.75` vs `71.81`) and `bench-decode M=1` beats it (`72.19`), fusing `hc_apply_inject` into `hc_mxfp8_up_mix` and tightening Dense EXL3 / MoE decode bandwidth utilization targets `75+ tok/s` (`>78%` of `235.8 GB/s`).
 
 ---
 

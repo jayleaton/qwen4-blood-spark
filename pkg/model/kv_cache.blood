@@ -74,6 +74,7 @@ pub struct PagedKvPool {
     pub dev_page_table_ptrs: cuda_ffi.DevPtr
     pub max_pages_per_slot: u32
     pub free_pages: Vec<i32>
+    pub page_refcnt: Vec<u32>
     pub slot_pages: Vec<Vec<PageEntry>>
     pub slot_seq_lens: Vec<u32>
     pub total_vram_bytes: u64
@@ -126,6 +127,7 @@ pub fn PagedKvPool.alloc(model_config: weights.Qwen4Config, tier: KvTierConfig) 
         let rev = (tier.max_gpu_pages - 1u32 - p).to_i32()
         free_pages.push(rev)
     }
+    let page_refcnt: Vec<u32> = Vec.filled(tier.max_gpu_pages.to_u64(), 0u32)
 
     PagedKvPool {
         num_attn_layers: num_attn,
@@ -140,6 +142,7 @@ pub fn PagedKvPool.alloc(model_config: weights.Qwen4Config, tier: KvTierConfig) 
         dev_page_table_ptrs,
         max_pages_per_slot,
         free_pages,
+        page_refcnt,
         slot_pages,
         slot_seq_lens,
         total_vram_bytes: total_vram,
@@ -173,6 +176,7 @@ pub fn PagedKvPool.ensure_capacity(mut pool: PagedKvPool, slot: u32, target_seq_
     if needed <= cur { return }
     for _ in cur..needed {
         let phys = try { pool.free_pages.pop()? } catch { std.NotFound { .. } => fail Error.OutOfPages }
+        pool.page_refcnt[phys.to_u64()] = 1u32
         pool.slot_pages[slot.to_u64()].push(PageEntry { phys_page: phys, spilled: false })
     }
     pool.sync_slot_page_table(slot, stream)?
@@ -210,7 +214,13 @@ pub fn PagedKvPool.spill_page_to_nvme(mut pool: PagedKvPool, slot: u32, logical_
     let path = std.path.join(dir, "slot_${slot}_page_${logical_page}.kv")
     try { std.sys.Fs.write(path, host_buf)? } catch { e => fail Error.Io { msg: "${e}" } }
 
-    pool.free_pages.push(ent.phys_page)
+    let pidx = ent.phys_page.to_u64()
+    if pool.page_refcnt[pidx] <= 1u32 {
+        pool.page_refcnt[pidx] = 0u32
+        pool.free_pages.push(ent.phys_page)
+    } else {
+        pool.page_refcnt[pidx] -= 1u32
+    }
     pool.slot_pages[slot.to_u64()][lp] = PageEntry { phys_page: -1i32, spilled: true }
     pool.spilled_page_count += 1u64
     pool.sync_slot_page_table(slot, stream)?
@@ -252,6 +262,7 @@ pub fn PagedKvPool.restore_page_from_nvme(mut pool: PagedKvPool, slot: u32, logi
         }
     }
 
+    pool.page_refcnt[phys.to_u64()] = 1u32
     pool.slot_pages[slot.to_u64()][lp] = PageEntry { phys_page: phys, spilled: false }
     if pool.spilled_page_count > 0u64 { pool.spilled_page_count -= 1u64 }
     pool.sync_slot_page_table(slot, stream)?
@@ -262,14 +273,23 @@ pub fn PagedKvPool.free_slot(mut pool: PagedKvPool, slot: u32) -> () fails { Err
     if slot >= pool.total_slots { fail Error.InvalidSlot { slot } }
     for ent in pool.slot_pages[slot.to_u64()].view_of() {
         if !ent.spilled && ent.phys_page >= 0i32 {
-            pool.free_pages.push(ent.phys_page)
+            let pidx = ent.phys_page.to_u64()
+            if pool.page_refcnt[pidx] <= 1u32 {
+                pool.page_refcnt[pidx] = 0u32
+                pool.free_pages.push(ent.phys_page)
+            } else {
+                pool.page_refcnt[pidx] -= 1u32
+            }
         }
     }
     pool.slot_pages[slot.to_u64()].clear()
     pool.slot_seq_lens[slot.to_u64()] = 0u32
 }
 
-/// Bit-exact GPU-to-GPU clone of all allocated full-attention KV pages from `src_slot` into `dst_slot`.
+/// Bit-exact Copy-on-Write clone of full-attention KV pages from `src_slot` into `dst_slot`.
+/// All completely filled prompt pages (`p < seq_len / page_size`) are immutable during decode
+/// (`pos >= seq_len`), so they are shared with zero GPU DtoD copies via `page_refcnt`.
+/// Only the single partial tail page (`seq_len % page_size != 0`), if any, is copied privately.
 pub fn PagedKvPool.clone_slot(mut pool: PagedKvPool, src_slot: u32, dst_slot: u32, stream: cuda_ffi.StreamHandle) -> () needs { cuda_ffi.Cuda } fails { Error } {
     if src_slot >= pool.total_slots { fail Error.InvalidSlot { slot: src_slot } }
     if dst_slot >= pool.total_slots { fail Error.InvalidSlot { slot: dst_slot } }
@@ -277,23 +297,32 @@ pub fn PagedKvPool.clone_slot(mut pool: PagedKvPool, src_slot: u32, dst_slot: u3
     let seq_len = pool.slot_seq_lens[src_slot.to_u64()]
     pool.free_slot(dst_slot)?
     if seq_len == 0u32 { return }
-    pool.ensure_capacity(dst_slot, seq_len, stream)?
     let n_pages = pool.slot_pages[src_slot.to_u64()].len()
+    let full_pages: u64 = (seq_len / pool.config.page_size).to_u64()
     for p in 0u64..n_pages {
-        let sp = pool.slot_pages[src_slot.to_u64()][p].phys_page
-        let dp = pool.slot_pages[dst_slot.to_u64()][p].phys_page
-        if sp < 0i32 || dp < 0i32 { continue }
-        let src_off = sp.to_u64() * pool.page_bytes_per_layer
-        let dst_off = dp.to_u64() * pool.page_bytes_per_layer
-        for l in 0u64..pool.num_attn_layers.to_u64() {
-            try {
-                cuda_ffi.Cuda.memcpy_dtod_async(pool.k_layers[l].offset(dst_off), pool.k_layers[l].offset(src_off), pool.page_bytes_per_layer, stream)?
-                cuda_ffi.Cuda.memcpy_dtod_async(pool.v_layers[l].offset(dst_off), pool.v_layers[l].offset(src_off), pool.page_bytes_per_layer, stream)?
-            } catch {
-                e => fail from_cuda(move e)
+        let src_ent = pool.slot_pages[src_slot.to_u64()][p]
+        if p < full_pages && !src_ent.spilled && src_ent.phys_page >= 0i32 {
+            pool.page_refcnt[src_ent.phys_page.to_u64()] += 1u32
+            pool.slot_pages[dst_slot.to_u64()].push(src_ent)
+        } else {
+            let dp = try { pool.free_pages.pop()? } catch { std.NotFound { .. } => fail Error.OutOfPages }
+            pool.page_refcnt[dp.to_u64()] = 1u32
+            pool.slot_pages[dst_slot.to_u64()].push(PageEntry { phys_page: dp, spilled: false })
+            if !src_ent.spilled && src_ent.phys_page >= 0i32 {
+                let src_off = src_ent.phys_page.to_u64() * pool.page_bytes_per_layer
+                let dst_off = dp.to_u64() * pool.page_bytes_per_layer
+                for l in 0u64..pool.num_attn_layers.to_u64() {
+                    try {
+                        cuda_ffi.Cuda.memcpy_dtod_async(pool.k_layers[l].offset(dst_off), pool.k_layers[l].offset(src_off), pool.page_bytes_per_layer, stream)?
+                        cuda_ffi.Cuda.memcpy_dtod_async(pool.v_layers[l].offset(dst_off), pool.v_layers[l].offset(src_off), pool.page_bytes_per_layer, stream)?
+                    } catch {
+                        e => fail from_cuda(move e)
+                    }
+                }
             }
         }
     }
+    pool.sync_slot_page_table(dst_slot, stream)?
     pool.slot_seq_lens[dst_slot.to_u64()] = seq_len
 }
 

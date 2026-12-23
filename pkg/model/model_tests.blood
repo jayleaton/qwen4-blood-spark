@@ -153,3 +153,48 @@ test "model prefill_range multi-chunk, verify_batch_slots, Dflash2Drafter, and t
         Qwen4Engine.free_all(move engine)?
     }
 }
+
+test "model PagedKvPool CoW clone shares full prompt pages and isolates partial tail page" {
+    provide { cuda_ffi.Mock } {
+        let model_cfg = weights.Qwen4Config.qwen4_35b_a3b()
+        let tier = KvTierConfig {
+            max_slots: 4u32,
+            max_gpu_pages: 16u32,
+            page_size: 16u32,
+            max_seq_len: 256u32,
+            kv_fp8: false,
+            spill_dir: .None,
+        }
+        let pool = PagedKvPool.alloc(model_cfg, tier)?
+        let stream = cuda_ffi.Cuda.stream_create()?
+
+        // 37 tokens -> 2 full read-only pages (0..31) + 1 partial tail page (32..36)
+        pool.ensure_capacity(0u32, 37u32, stream)?
+        pool.slot_seq_lens[0] = 37u32
+        assert pool.slot_pages[0].len() == 3u64
+        assert pool.free_pages.len() == 13u64
+
+        // Clone slot 0 -> slot 1: pages 0 & 1 are shared (0 new allocs), page 2 is privately copied (1 alloc)
+        pool.clone_slot(0u32, 1u32, stream)?
+        assert pool.slot_pages[1].len() == 3u64
+        assert pool.free_pages.len() == 12u64
+        assert pool.slot_pages[1][0].phys_page == pool.slot_pages[0][0].phys_page
+        assert pool.slot_pages[1][1].phys_page == pool.slot_pages[0][1].phys_page
+        assert pool.slot_pages[1][2].phys_page != pool.slot_pages[0][2].phys_page
+        assert pool.page_refcnt[pool.slot_pages[0][0].phys_page.to_u64()] == 2u32
+        assert pool.page_refcnt[pool.slot_pages[0][2].phys_page.to_u64()] == 1u32
+        assert pool.page_refcnt[pool.slot_pages[1][2].phys_page.to_u64()] == 1u32
+
+        // Freeing slot 0 releases ONLY its private tail page; shared pages remain pinned by slot 1
+        pool.free_slot(0u32)?
+        assert pool.free_pages.len() == 13u64
+        assert pool.page_refcnt[pool.slot_pages[1][0].phys_page.to_u64()] == 1u32
+
+        // Freeing slot 1 releases all remaining pages cleanly back to 16
+        pool.free_slot(1u32)?
+        assert pool.free_pages.len() == 16u64
+
+        PagedKvPool.free_all(move pool)?
+        cuda_ffi.Cuda.stream_destroy(stream)?
+    }
+}

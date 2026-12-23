@@ -143,7 +143,7 @@ pub fn ScratchArena.alloc(model_config: weights.Qwen4Config, engine_config: Engi
     let ple_emb_sz = align256(max_m * ple_dim * 2u64)
     let ple_val_sz = align256(ple_slab * d * 2u64)
     let ple_tmp_sz = align256(ple_slab * hc_w * 2u64)
-    let split_z_min: u64 = if dec_m > 16u64 { 24_000_000u64 } else { ws_req.scratch_bytes }
+    let split_z_min: u64 = if dec_m > 16u64 { 32_000_000u64 } else { ws_req.scratch_bytes }
     let split_z_sz = align256(if ws_req.scratch_bytes > split_z_min { ws_req.scratch_bytes } else { split_z_min })
     let cnt_sz = align256(65536u64)
     let moe_sc_sz = align256(24_000_000u64)
