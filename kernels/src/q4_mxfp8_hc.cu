@@ -308,7 +308,6 @@ k_hc_mxfp8_down_act_m1(const __nv_bfloat16* __restrict__ h_in,
                        int n_down, int k, int low, int sk,
                        int norm_dtype, float eps, uint32_t flags) {
     __shared__ float w_ss[4];
-    __shared__ int is_last;
     __shared__ __align__(16) float h_norm_s[1024];  // 4,096 B (exact fit for k/sk == 1024!)
 
     const int n_tiles = (n_down + 15) / 16;
@@ -440,25 +439,30 @@ k_hc_mxfp8_down_act_m1(const __nv_bfloat16* __restrict__ h_in,
     s += __shfl_xor_sync(0xffffffffu, s, 4);
     s += __shfl_xor_sync(0xffffffffu, s, 2);
     s += __shfl_xor_sync(0xffffffffu, s, 1);
-    if (t == 0 && col < n_down) {
-        split_part[static_cast<size_t>(split) * n_down + col] = s;
-    }
+    __shared__ float sp_s[16];
+    if (t == 0) sp_s[warp * 4 + g] = s;
+    __syncthreads();  // ONLY epilogue CTA barrier!
 
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) {
-        const int arr = atomicAdd(&counters[nt], 1) + 1;
-        is_last = (arr == sk) ? 1 : 0;
-        if (is_last) counters[nt] = 0;
+    if (warp != 0) return;
+    const int c_w0 = nt * 16 + lane;
+    if (lane < 16 && c_w0 < n_down) {
+        split_part[static_cast<size_t>(split) * n_down + c_w0] = sp_s[lane];
     }
-    __syncthreads();
-    if (is_last) {
-        if (t == 0 && col < n_down) {
+    __threadfence();
+    __syncwarp();
+    int last_f = 0;
+    if (lane == 0) {
+        const int arr = atomicAdd(&counters[nt], 1) + 1;
+        last_f = (arr == sk) ? 1 : 0;
+        if (last_f) counters[nt] = 0;
+    }
+    if (__shfl_sync(0xffffffffu, last_f, 0)) {
+        if (lane < 16 && c_w0 < n_down) {
             float tot = 0.0f;
 #pragma unroll
-            for (int sp = 0; sp < 8; ++sp) tot += split_part[static_cast<size_t>(sp) * n_down + col];
-            if (col < low) act_out[col] = __float2bfloat16_rn(silu_f32(tot));
-            else if (inj_out) inj_out[col - low] = __float2bfloat16_rn(tot);
+            for (int sp = 0; sp < 8; ++sp) tot += split_part[static_cast<size_t>(sp) * n_down + c_w0];
+            if (c_w0 < low) act_out[c_w0] = __float2bfloat16_rn(silu_f32(tot));
+            else if (inj_out) inj_out[c_w0 - low] = __float2bfloat16_rn(tot);
         }
     }
 }

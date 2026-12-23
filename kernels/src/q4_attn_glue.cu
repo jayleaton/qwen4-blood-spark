@@ -547,67 +547,74 @@ k_attn_decode_gqa(const __nv_bfloat16* __restrict__ q,
 }
 
 // ============================================================================
-// 6B-fast. Dense Prefill GQA-8 Tensor Core Attention (UQ=8 [64 Q-vecs], TK=32, HD=256)
+// 6B-dense. High-TFLOPS FlashAttention-2 BF16 Tensor Core GQA-8 Prefill (HD=256)
 //
-// 8 warps (256t), 0 duplicate Q@K^T FLOPs, full cp.async overlap (V loads during Q@K^T,
-// K_next loads during P@V), 2x Q/KV arithmetic intensity vs UQ=4!
+// Template <UQ, TK> supports:
+//   - <16, 32>: BM=128 Q-vecs (16 rows x 8 Q-heads), BN=32 KV, 8 warps (256t), 96 KiB SMEM
+//   - <8,  64>: BM=64  Q-vecs (8  rows x 8 Q-heads), BN=64 KV, 4 warps (128t), 96 KiB SMEM
+// Structural upgrades over legacy k_attn_prefill_gqa8:
+//   1. XOR-swizzled Q_s/K_s/V_s (c8 ^ (row & 7)): ZERO SMEM bank conflicts, 0 padding waste!
+//   2. Warp-owned full-TK + full-HD=256: ZERO cross-warp sm_m/sm_l sync, ZERO P_s SMEM roundtrip!
+//      Register-direct p_bf16[TK/16][4] feeds straight into P@V mma_bf16_m16n8k16!
+//   3. Full cp.async K/V software pipelining: V_kb overlaps Q@K^T+softmax, K_{kb+1} overlaps P@V!
+//   4. Reversed causal tile scheduling (longest causal rows first) + branchless interior fast path!
 // ============================================================================
 
-__global__ void __launch_bounds__(256, 1)
-k_attn_prefill_gqa8(const __nv_bfloat16* __restrict__ q,
-                    const __nv_bfloat16* __restrict__ q_gate,
-                    const __nv_bfloat16* __restrict__ k,
-                    const __nv_bfloat16* __restrict__ v,
-                    __nv_bfloat16* __restrict__ y_out,
-                    int T, int S, int q_offset, int nq, int nkv, int hd,
-                    float scale, uint32_t flags) {
-    constexpr int UQ = 8, TK = 32, HD = 256, KV_STRIDE = 264;
+__device__ __forceinline__ int fa2_swiz_d8(int row, int c8) {
+    return (c8 ^ (row & 7)) * 8;
+}
+
+template <int UQ, int TK>
+__global__ void __launch_bounds__((UQ * 8 / 16) * 32, 1)
+k_attn_prefill_fa2(const __nv_bfloat16* __restrict__ q,
+                   const __nv_bfloat16* __restrict__ q_gate,
+                   const __nv_bfloat16* __restrict__ k,
+                   const __nv_bfloat16* __restrict__ v,
+                   __nv_bfloat16* __restrict__ y_out,
+                   int T, int S, int q_offset, int nq, int nkv, int hd,
+                   float scale, uint32_t flags) {
+    constexpr int HD = 256;
+    constexpr int BM = UQ * 8;            // 128 or 64 query vectors
+    constexpr int WARPS = BM / 16;        // 8 or 4 warps
+    constexpr int THREADS = WARPS * 32;   // 256 or 128 threads
+    constexpr int K16_N = TK / 16;        // 2 or 4
+    constexpr int NT_K = TK / 8;          // 4 or 8
     constexpr float LOG2E = 1.4426950408889634f;
-
-    // Causal load balancing: schedule longest causal Q-blocks FIRST so final wave has zero long tail!
-    const int q_grp = (flags & Q4_FLAG_CAUSAL) ? (static_cast<int>(gridDim.x) - 1 - static_cast<int>(blockIdx.x))
-                                               : static_cast<int>(blockIdx.x);
-    const int hkv   = static_cast<int>(blockIdx.y);   // 0..1
-    const int q0 = q_grp * UQ;
-    if (q0 >= T) return;
-
-    const int group = nq / nkv;  // 8 Q-heads per KV-head
-    const int tid  = static_cast<int>(threadIdx.x);   // 0..255
-    const int warp = tid >> 5;                        // 0..7
-    const int lane = tid & 31;
-    const int wm   = warp >> 1;                       // 0..3 -> 16 Q-vectors each (2 query rows x 8 Q-heads)
-    const int wn   = warp & 1;                        // 0..1 -> K-half (16) in Q@K^T, HD-half (128) in P@V
-    const int g    = lane >> 2;                       // 0..7
-    const int t    = lane & 3;                        // 0..3
-
-    // Dynamic SMEM: 70,656 B (fits cleanly in 99 KiB opt-in SMEM on sm_121a):
-    //   Q_s[64][256]  bf16 = 32,768 B
-    //   K_s[32][264]  bf16 = 16,896 B
-    //   V_s[32][264]  bf16 = 16,896 B
-    //   P_s[64][32]   bf16 =  4,096 B
-    extern __shared__ __align__(128) uint8_t smem[];
-    __nv_bfloat16 (*Q_s)[HD]        = reinterpret_cast<__nv_bfloat16 (*)[HD]>(smem);
-    __nv_bfloat16 (*K_s)[KV_STRIDE] = reinterpret_cast<__nv_bfloat16 (*)[KV_STRIDE]>(smem + 32768);
-    __nv_bfloat16 (*V_s)[KV_STRIDE] = reinterpret_cast<__nv_bfloat16 (*)[KV_STRIDE]>(smem + 32768 + 16896);
-    __nv_bfloat16 (*P_s)[TK]        = reinterpret_cast<__nv_bfloat16 (*)[TK]>(smem + 32768 + 33792);
-    __shared__ float sm_m[2][64];
-    __shared__ float sm_l[2][64];
-
-    // Load 64 Q-vectors (8 rows x 8 Q-heads x 256 bf16 = 2048 uint4s -> 8 uint4s/thread)
-    for (int i = tid; i < 64 * 32; i += 256) {
-        const int vec = i >> 5;
-        const int d8  = (i & 31) * 8;
-        const int qr  = q0 + (vec >> 3);
-        const int hq  = hkv * group + (vec & 7);
-        if (qr < T) {
-            *reinterpret_cast<uint4*>(&Q_s[vec][d8]) =
-                *reinterpret_cast<const uint4*>(q + (static_cast<size_t>(qr) * nq + hq) * HD + d8);
-        } else {
-            *reinterpret_cast<uint4*>(&Q_s[vec][d8]) = make_uint4(0, 0, 0, 0);
-        }
-    }
+    (void)hd;
 
     const bool causal = (flags & Q4_FLAG_CAUSAL) != 0;
+    const int q_grp = causal ? (static_cast<int>(gridDim.x) - 1 - static_cast<int>(blockIdx.x))
+                             : static_cast<int>(blockIdx.x);
+    const int hkv   = static_cast<int>(blockIdx.y);
+    const int q0    = q_grp * UQ;
+    if (q0 >= T) return;
+
+    const int group = nq / nkv;  // 8
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int warp  = tid >> 5;  // 0..WARPS-1 -> owns 16 Q-vectors x ALL 256 HD!
+    const int lane  = tid & 31;
+    const int g     = lane >> 2; // 0..7
+    const int t     = lane & 3;  // 0..3
+
+    // SMEM: Q_s[BM][256] + K_s[TK][256] + V_s[TK][256] = 98,304 B (exact 96 KiB!)
+    extern __shared__ __align__(128) uint8_t smem[];
+    __nv_bfloat16 (*Q_s)[HD] = reinterpret_cast<__nv_bfloat16 (*)[HD]>(smem);
+    __nv_bfloat16 (*K_s)[HD] = reinterpret_cast<__nv_bfloat16 (*)[HD]>(smem + BM * HD * sizeof(__nv_bfloat16));
+    __nv_bfloat16 (*V_s)[HD] = reinterpret_cast<__nv_bfloat16 (*)[HD]>(smem + (BM + TK) * HD * sizeof(__nv_bfloat16));
+
+    // Async-load Q_s[BM][256] with XOR swizzle (zero bank conflicts!)
+    const float scale_log2 = scale * LOG2E;
+#pragma unroll
+    for (int i = tid; i < BM * 32; i += THREADS) {
+        const int vec = i >> 5;
+        const int c8  = i & 31;
+        const int qr  = q0 + (vec >> 3);
+        const int hq  = hkv * group + (vec & 7);
+        cp16z(&Q_s[vec][fa2_swiz_d8(vec, c8)],
+              q + (static_cast<size_t>(imin(qr, T - 1)) * nq + hq) * HD + c8 * 8,
+              qr < T);
+    }
+
     const int n_kv_blks = (S + TK - 1) / TK;
     int kb_end = n_kv_blks;
     if (causal) {
@@ -615,156 +622,168 @@ k_attn_prefill_gqa8(const __nv_bfloat16* __restrict__ q,
         kb_end = (max_k >= 0) ? imin(n_kv_blks, (max_k / TK) + 1) : 0;
     }
 
-    auto issue_kv = [&](__nv_bfloat16 (*dst)[KV_STRIDE], const __nv_bfloat16* src, int k0) {
+    auto issue_kv = [&](__nv_bfloat16 (*dst)[HD], const __nv_bfloat16* src, int k0) {
 #pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int idx = tid + it * 256;
-            const int kr  = idx >> 5;
-            const int d8  = (idx & 31) * 8;
-            const int kk  = k0 + kr;
-            cp16z(&dst[kr][d8],
-                  src + (static_cast<size_t>(imin(kk, S - 1)) * nkv + hkv) * HD + d8,
+        for (int i = tid; i < TK * 32; i += THREADS) {
+            const int kr = i >> 5;
+            const int c8 = i & 31;
+            const int kk = k0 + kr;
+            cp16z(&dst[kr][fa2_swiz_d8(kr, c8)],
+                  src + (static_cast<size_t>(imin(kk, S - 1)) * nkv + hkv) * HD + c8 * 8,
                   kk < S);
         }
         cp_commit();
     };
 
-    if (kb_end > 0) issue_kv(K_s, k, 0);
+    if (kb_end > 0) {
+        issue_kv(K_s, k, 0);
+    } else {
+        cp_commit();
+    }
 
-    float o_acc[16][4];
+    float o_acc[32][4];  // 16 rows x 256 HD = 128 regs
 #pragma unroll
-    for (int j = 0; j < 16; ++j)
+    for (int j = 0; j < 32; ++j)
 #pragma unroll
         for (int e = 0; e < 4; ++e) o_acc[j][e] = 0.0f;
 
     float m_row[2] = {-INFINITY, -INFINITY};
     float l_row[2] = {0.0f, 0.0f};
 
-    const int v_base = wm * 16;
-    const int k_half = wn * 16;
-    const int d_half = wn * 128;
+    const int v_base = warp * 16;
     const int r0_v   = v_base + g;
     const int r1_v   = r0_v + 8;
     const int qr0    = q0 + (r0_v >> 3);
     const int qr1    = q0 + (r1_v >> 3);
     const int qpos0  = q_offset + qr0;
     const int qpos1  = q_offset + qr1;
-    const float scale_log2 = scale * LOG2E;
-    const int r_ld = v_base + (lane & 15);
-    const int c_ld = (lane >> 4) * 8;
+    const int qpos_min = q_offset + q0;
+    const int r_q    = v_base + (lane & 15);
+    const int c8_l   = lane >> 4;
 
-    if (kb_end > 0) {
-        cp_wait<0>();
-        __syncthreads();
-    }
+    if (kb_end > 0) cp_wait<0>();
+    __syncthreads();
 
     for (int kb = 0; kb < kb_end; ++kb) {
         const int k0 = kb * TK;
 
-        // Overlap V_kb DRAM fetch with Q@K^T Tensor Core math!
+        // Overlap V_kb DRAM fetch with Q@K^T Tensor Core math + online softmax!
         issue_kv(V_s, v, k0);
 
-        // 1. Q@K^T: 8 warps compute 100% DISTINCT 16x16 tiles (ZERO duplicate FLOPs!)
-        float s_acc[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
-        for (int dd = 0; dd < HD; dd += 16) {
-            uint32_t af[4], bk[4];
-            ldmatrix4(af, &Q_s[r_ld][dd + c_ld]);
-            ldmatrix4(bk, &K_s[k_half + (lane & 15)][dd + c_ld]);
-            const uint32_t b0[2] = {bk[0], bk[2]};
-            const uint32_t b1[2] = {bk[1], bk[3]};
-            mma_bf16_m16n8k16(s_acc[0], af, b0);
-            mma_bf16_m16n8k16(s_acc[1], af, b1);
-        }
-
-        float tm0 = -INFINITY, tm1 = -INFINITY;
+        float s_acc[NT_K][4];
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int kc0 = k0 + k_half + j * 8 + 2 * t;
-            const int kc1 = kc0 + 1;
-            const bool ok00 = (kc0 < S) && (!causal || kc0 <= qpos0);
-            const bool ok01 = (kc1 < S) && (!causal || kc1 <= qpos0);
-            const bool ok10 = (kc0 < S) && (!causal || kc0 <= qpos1);
-            const bool ok11 = (kc1 < S) && (!causal || kc1 <= qpos1);
-            s_acc[j][0] = ok00 ? (s_acc[j][0] * scale_log2) : -INFINITY;
-            s_acc[j][1] = ok01 ? (s_acc[j][1] * scale_log2) : -INFINITY;
-            s_acc[j][2] = ok10 ? (s_acc[j][2] * scale_log2) : -INFINITY;
-            s_acc[j][3] = ok11 ? (s_acc[j][3] * scale_log2) : -INFINITY;
-            tm0 = fmaxf(tm0, fmaxf(s_acc[j][0], s_acc[j][1]));
-            tm1 = fmaxf(tm1, fmaxf(s_acc[j][2], s_acc[j][3]));
-        }
-        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 2));
-        tm0 = fmaxf(tm0, __shfl_xor_sync(0xffffffffu, tm0, 1));
-        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 2));
-        tm1 = fmaxf(tm1, __shfl_xor_sync(0xffffffffu, tm1, 1));
-        if (t == 0) {
-            sm_m[wn][r0_v] = tm0;
-            sm_m[wn][r1_v] = tm1;
-        }
-
-        // Single barrier completes BOTH V_kb cp.async AND cross-half row-max exchange!
-        cp_wait<0>();
-        __syncthreads();
-
-        const float gm0 = fmaxf(m_row[0], fmaxf(sm_m[0][r0_v], sm_m[1][r0_v]));
-        const float gm1 = fmaxf(m_row[1], fmaxf(sm_m[0][r1_v], sm_m[1][r1_v]));
-
-        float p00 = (gm0 > -1e30f) ? ex2_approx_f32(s_acc[0][0] - gm0) : 0.0f;
-        float p01 = (gm0 > -1e30f) ? ex2_approx_f32(s_acc[0][1] - gm0) : 0.0f;
-        float p02 = (gm0 > -1e30f) ? ex2_approx_f32(s_acc[1][0] - gm0) : 0.0f;
-        float p03 = (gm0 > -1e30f) ? ex2_approx_f32(s_acc[1][1] - gm0) : 0.0f;
-        float p10 = (gm1 > -1e30f) ? ex2_approx_f32(s_acc[0][2] - gm1) : 0.0f;
-        float p11 = (gm1 > -1e30f) ? ex2_approx_f32(s_acc[0][3] - gm1) : 0.0f;
-        float p12 = (gm1 > -1e30f) ? ex2_approx_f32(s_acc[1][2] - gm1) : 0.0f;
-        float p13 = (gm1 > -1e30f) ? ex2_approx_f32(s_acc[1][3] - gm1) : 0.0f;
-
-        const __nv_bfloat162 b00 = __floats2bfloat162_rn(p00, p01);
-        const __nv_bfloat162 b01 = __floats2bfloat162_rn(p02, p03);
-        const __nv_bfloat162 b10 = __floats2bfloat162_rn(p10, p11);
-        const __nv_bfloat162 b11 = __floats2bfloat162_rn(p12, p13);
-        *reinterpret_cast<uint32_t*>(&P_s[r0_v][k_half + 2 * t])     = *reinterpret_cast<const uint32_t*>(&b00);
-        *reinterpret_cast<uint32_t*>(&P_s[r0_v][k_half + 8 + 2 * t]) = *reinterpret_cast<const uint32_t*>(&b01);
-        *reinterpret_cast<uint32_t*>(&P_s[r1_v][k_half + 2 * t])     = *reinterpret_cast<const uint32_t*>(&b10);
-        *reinterpret_cast<uint32_t*>(&P_s[r1_v][k_half + 8 + 2 * t]) = *reinterpret_cast<const uint32_t*>(&b11);
-
-        float sum0 = p00 + p01 + p02 + p03;
-        float sum1 = p10 + p11 + p12 + p13;
-        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2); sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1);
-        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2); sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1);
-        if (t == 0) {
-            sm_l[wn][r0_v] = sum0;
-            sm_l[wn][r1_v] = sum1;
-        }
-        __syncthreads();
-
-        // K_s is now 100% free: overlap K_{kb+1} DRAM fetch with P@V Tensor Core math!
-        if (kb + 1 < kb_end) issue_kv(K_s, k, k0 + TK);
-
-        const float alpha0 = (l_row[0] > 0.0f) ? ex2_approx_f32(m_row[0] - gm0) : 0.0f;
-        const float alpha1 = (l_row[1] > 0.0f) ? ex2_approx_f32(m_row[1] - gm1) : 0.0f;
+        for (int j = 0; j < NT_K; ++j)
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
+            for (int e = 0; e < 4; ++e) s_acc[j][e] = 0.0f;
+
+        // 1. Q @ K^T (XOR-swizzled ldmatrix4 -> ZERO bank conflicts!)
+        for (int dd8 = 0; dd8 < 32; dd8 += 2) {
+            uint32_t af[4];
+            ldmatrix4(af, &Q_s[r_q][fa2_swiz_d8(r_q, dd8 + c8_l)]);
+#pragma unroll
+            for (int j16 = 0; j16 < K16_N; ++j16) {
+                const int r_k = j16 * 16 + (lane & 15);
+                uint32_t bk[4];
+                ldmatrix4(bk, &K_s[r_k][fa2_swiz_d8(r_k, dd8 + c8_l)]);
+                const uint32_t b0[2] = {bk[0], bk[2]};
+                const uint32_t b1[2] = {bk[1], bk[3]};
+                mma_bf16_m16n8k16(s_acc[j16 * 2 + 0], af, b0);
+                mma_bf16_m16n8k16(s_acc[j16 * 2 + 1], af, b1);
+            }
+        }
+
+        // 2. Online Softmax 100% in registers (branchless interior fast path!)
+        float tile_m0 = m_row[0], tile_m1 = m_row[1];
+        const bool full_valid = (k0 + TK <= S) && (!causal || (k0 + TK - 1 <= qpos_min));
+        if (full_valid) {
+#pragma unroll
+            for (int j = 0; j < NT_K; ++j) {
+                s_acc[j][0] *= scale_log2;
+                s_acc[j][1] *= scale_log2;
+                s_acc[j][2] *= scale_log2;
+                s_acc[j][3] *= scale_log2;
+                tile_m0 = fmaxf(tile_m0, fmaxf(s_acc[j][0], s_acc[j][1]));
+                tile_m1 = fmaxf(tile_m1, fmaxf(s_acc[j][2], s_acc[j][3]));
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < NT_K; ++j) {
+                const int kc0 = k0 + j * 8 + 2 * t;
+                const int kc1 = kc0 + 1;
+                const bool ok00 = (kc0 < S) && (!causal || kc0 <= qpos0);
+                const bool ok01 = (kc1 < S) && (!causal || kc1 <= qpos0);
+                const bool ok10 = (kc0 < S) && (!causal || kc0 <= qpos1);
+                const bool ok11 = (kc1 < S) && (!causal || kc1 <= qpos1);
+                s_acc[j][0] = ok00 ? (s_acc[j][0] * scale_log2) : -INFINITY;
+                s_acc[j][1] = ok01 ? (s_acc[j][1] * scale_log2) : -INFINITY;
+                s_acc[j][2] = ok10 ? (s_acc[j][2] * scale_log2) : -INFINITY;
+                s_acc[j][3] = ok11 ? (s_acc[j][3] * scale_log2) : -INFINITY;
+                tile_m0 = fmaxf(tile_m0, fmaxf(s_acc[j][0], s_acc[j][1]));
+                tile_m1 = fmaxf(tile_m1, fmaxf(s_acc[j][2], s_acc[j][3]));
+            }
+        }
+        tile_m0 = fmaxf(tile_m0, __shfl_xor_sync(0xffffffffu, tile_m0, 2));
+        tile_m0 = fmaxf(tile_m0, __shfl_xor_sync(0xffffffffu, tile_m0, 1));
+        tile_m1 = fmaxf(tile_m1, __shfl_xor_sync(0xffffffffu, tile_m1, 2));
+        tile_m1 = fmaxf(tile_m1, __shfl_xor_sync(0xffffffffu, tile_m1, 1));
+
+        const float alpha0 = (l_row[0] > 0.0f) ? ex2_approx_f32(m_row[0] - tile_m0) : 0.0f;
+        const float alpha1 = (l_row[1] > 0.0f) ? ex2_approx_f32(m_row[1] - tile_m1) : 0.0f;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
             o_acc[j][0] *= alpha0; o_acc[j][1] *= alpha0;
             o_acc[j][2] *= alpha1; o_acc[j][3] *= alpha1;
         }
-        l_row[0] = l_row[0] * alpha0 + sm_l[0][r0_v] + sm_l[1][r0_v];
-        l_row[1] = l_row[1] * alpha1 + sm_l[0][r1_v] + sm_l[1][r1_v];
-        m_row[0] = gm0;
-        m_row[1] = gm1;
 
-        // 2. P@V: 8 warps compute 100% DISTINCT 16x128 tiles via ldmatrix4 + ldmatrix4_trans!
+        float sum0 = 0.0f, sum1 = 0.0f;
+        uint32_t p_bf16[K16_N][4];
 #pragma unroll
-        for (int k16 = 0; k16 < 2; ++k16) {
-            uint32_t pf[4];
-            ldmatrix4(pf, &P_s[r_ld][k16 * 16 + c_ld]);
+        for (int k16 = 0; k16 < K16_N; ++k16) {
+            const float p00 = (tile_m0 > -1e30f) ? ex2_approx_f32(s_acc[k16 * 2 + 0][0] - tile_m0) : 0.0f;
+            const float p01 = (tile_m0 > -1e30f) ? ex2_approx_f32(s_acc[k16 * 2 + 0][1] - tile_m0) : 0.0f;
+            const float p02 = (tile_m0 > -1e30f) ? ex2_approx_f32(s_acc[k16 * 2 + 1][0] - tile_m0) : 0.0f;
+            const float p03 = (tile_m0 > -1e30f) ? ex2_approx_f32(s_acc[k16 * 2 + 1][1] - tile_m0) : 0.0f;
+            const float p10 = (tile_m1 > -1e30f) ? ex2_approx_f32(s_acc[k16 * 2 + 0][2] - tile_m1) : 0.0f;
+            const float p11 = (tile_m1 > -1e30f) ? ex2_approx_f32(s_acc[k16 * 2 + 0][3] - tile_m1) : 0.0f;
+            const float p12 = (tile_m1 > -1e30f) ? ex2_approx_f32(s_acc[k16 * 2 + 1][2] - tile_m1) : 0.0f;
+            const float p13 = (tile_m1 > -1e30f) ? ex2_approx_f32(s_acc[k16 * 2 + 1][3] - tile_m1) : 0.0f;
+            sum0 += p00 + p01 + p02 + p03;
+            sum1 += p10 + p11 + p12 + p13;
+            const __nv_bfloat162 a0 = __floats2bfloat162_rn(p00, p01);
+            const __nv_bfloat162 a1 = __floats2bfloat162_rn(p10, p11);
+            const __nv_bfloat162 a2 = __floats2bfloat162_rn(p02, p03);
+            const __nv_bfloat162 a3 = __floats2bfloat162_rn(p12, p13);
+            p_bf16[k16][0] = *reinterpret_cast<const uint32_t*>(&a0);
+            p_bf16[k16][1] = *reinterpret_cast<const uint32_t*>(&a1);
+            p_bf16[k16][2] = *reinterpret_cast<const uint32_t*>(&a2);
+            p_bf16[k16][3] = *reinterpret_cast<const uint32_t*>(&a3);
+        }
+        sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2); sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1);
+        sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2); sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1);
+        l_row[0] = l_row[0] * alpha0 + sum0;
+        l_row[1] = l_row[1] * alpha1 + sum1;
+        m_row[0] = tile_m0;
+        m_row[1] = tile_m1;
+
+        // Wait for V_kb (also guarantees all warps finished reading K_s!)
+        cp_wait<0>();
+        __syncthreads();
+
+        // Overlap K_{kb+1} DRAM fetch with P @ V Tensor Core math!
+        if (kb + 1 < kb_end) issue_kv(K_s, k, k0 + TK);
+
+        // 3. O += P @ V (register-direct p_bf16 + XOR-swizzled ldmatrix4_trans -> ZERO bank conflicts!)
+#pragma unroll
+        for (int k16 = 0; k16 < K16_N; ++k16) {
             const int rb = k16 * 16 + (lane & 15);
 #pragma unroll
-            for (int j16 = 0; j16 < 8; ++j16) {
+            for (int j16 = 0; j16 < 16; ++j16) {
                 uint32_t bv[4];
-                ldmatrix4_trans(bv, &V_s[rb][d_half + j16 * 16 + c_ld]);
+                ldmatrix4_trans(bv, &V_s[rb][fa2_swiz_d8(rb, j16 * 2 + c8_l)]);
                 const uint32_t b0[2] = {bv[0], bv[1]};
                 const uint32_t b1[2] = {bv[2], bv[3]};
-                mma_bf16_m16n8k16(o_acc[j16 * 2 + 0], pf, b0);
-                mma_bf16_m16n8k16(o_acc[j16 * 2 + 1], pf, b1);
+                mma_bf16_m16n8k16(o_acc[j16 * 2 + 0], p_bf16[k16], b0);
+                mma_bf16_m16n8k16(o_acc[j16 * 2 + 1], p_bf16[k16], b1);
             }
         }
         if (kb + 1 < kb_end) {
@@ -779,8 +798,8 @@ k_attn_prefill_gqa8(const __nv_bfloat16* __restrict__ q,
     const int hq1 = hkv * group + (r1_v & 7);
 
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int dc = d_half + j * 8 + 2 * t;
+    for (int j = 0; j < 32; ++j) {
+        const int dc = j * 8 + 2 * t;
         if (qr0 < T) {
             float v0 = o_acc[j][0] * inv0, v1 = o_acc[j][1] * inv0;
             const size_t off0 = (static_cast<size_t>(qr0) * nq + hq0) * HD + dc;
@@ -1261,9 +1280,19 @@ int32_t q4_attn_prefill_union4(const Q4AttnUnion4Desc* d, Q4Stream stream) {
     if (d->t <= 0 || d->s <= 0 || d->hd != 256 || d->nq <= 0 || d->nkv <= 0) return Q4_ERR_INVALID_ARG;
 
     if (d->nq == 16 && d->nkv == 2 && d->block_mask == nullptr) {
+        constexpr size_t smem = 98304;  // 96 KiB exact (XOR-swizzled Q_s + K_s + V_s)
+        if (d->t >= 1024) {
+            // BM=128 (UQ=16), BN=32, 8 warps (256t): 2 warps/sub-core, 2x K/V reuse, 0 P_s roundtrip!
+            const dim3 grid(static_cast<unsigned>((d->t + 15) / 16), static_cast<unsigned>(d->nkv), 1);
+            return launch_kernel(k_attn_prefill_fa2<16, 32>, grid, dim3(256), smem, stream, d->flags,
+                                 static_cast<const __nv_bfloat16*>(d->q), static_cast<const __nv_bfloat16*>(d->q_gate),
+                                 static_cast<const __nv_bfloat16*>(d->k), static_cast<const __nv_bfloat16*>(d->v),
+                                 static_cast<__nv_bfloat16*>(d->y),
+                                 d->t, d->s, d->q_offset, d->nq, d->nkv, d->hd, d->scale, d->flags);
+        }
+        // Small T (< 1024): BM=64 (UQ=8), BN=64, 4 warps (128t) for higher grid count!
         const dim3 grid(static_cast<unsigned>((d->t + 7) / 8), static_cast<unsigned>(d->nkv), 1);
-        constexpr size_t smem = 32768 + 2 * 32 * 264 * sizeof(__nv_bfloat16) + 64 * 32 * sizeof(__nv_bfloat16);  // 70,656 B
-        return launch_kernel(k_attn_prefill_gqa8, grid, dim3(256), smem, stream, d->flags,
+        return launch_kernel(k_attn_prefill_fa2<8, 64>, grid, dim3(128), smem, stream, d->flags,
                              static_cast<const __nv_bfloat16*>(d->q), static_cast<const __nv_bfloat16*>(d->q_gate),
                              static_cast<const __nv_bfloat16*>(d->k), static_cast<const __nv_bfloat16*>(d->v),
                              static_cast<__nv_bfloat16*>(d->y),

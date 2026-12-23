@@ -1074,7 +1074,7 @@ bool test_parity_gdn(Q4Stream stream) {
 
 bool test_parity_head_screen(Q4Stream stream) {
     Rng rng(606);
-    const int V = 8192, K = 512, M = 8, K2 = 16;  // exact EXL3-8b
+    const int V = 8192, K = 512, M = 32, K2 = 16;  // exact EXL3-8b (tests M=1, 8, 16, 32!)
     const size_t t_words = static_cast<size_t>(K / 16) * (V / 16) * (4 * K2);
     std::vector<uint32_t> h_tr(t_words);
     for (auto& w : h_tr) w = rng.u32();
@@ -1118,15 +1118,15 @@ bool test_parity_head_screen(Q4Stream stream) {
     exact_d.sk = 1; exact_d.flags = Q4_FLAG_FUSED_ROT_IN;
     Q4_CHECK(q4_exl3_dense_decode(&exact_d, stream));
 
-    // 3. Run certified 4-bit screen + exact EXL3-8b sparse rescore for BOTH M=1 (specialized zero-barrier path) and M=8
+    // 3. Run certified 4-bit screen + exact EXL3-8b sparse rescore for M=1, 8, 16, 32
     Q4_CHECK(q4_exl3_rot_in(d_x, d_suh, d_xh, M, K, Q4_DTYPE_BF16, 0, stream));
     std::vector<float> exact_logits(M * V);
     Q4_CHECK(q4_cuda_stream_sync(stream));
     Q4_CHECK(q4_cuda_memcpy_d2h(exact_logits.data(), d_exact_y, M * V * 4));
 
     bool pass = true;
-    std::vector<float> bmax_m1(n_blk), bmax_m8(n_blk);
-    for (int test_m : {1, M}) {
+    std::vector<float> bmax_m1(n_blk), bmax_m32(n_blk);
+    for (int test_m : {1, 8, 16, 32}) {
         Q4HeadScreenDesc hd{};
         hd.x = d_x; hd.xh = d_xh;
         hd.q4_w = d_q4w; hd.q4_sc = d_q4sc; hd.q4_zr = d_q4zr; hd.block_err = d_berr;
@@ -1145,7 +1145,8 @@ bool test_parity_head_screen(Q4Stream stream) {
         Q4_CHECK(q4_cuda_memcpy_d2h(screen_tok.data(), d_tok, test_m * 4));
         Q4_CHECK(q4_cuda_memcpy_d2h(screen_sc.data(), d_sc, test_m * 4));
         Q4_CHECK(q4_cuda_memcpy_d2h(&h_ucnt, d_ucnt, 4));
-        Q4_CHECK(q4_cuda_memcpy_d2h(test_m == 1 ? bmax_m1.data() : bmax_m8.data(), d_bmax, n_blk * 4));
+        if (test_m == 1)  Q4_CHECK(q4_cuda_memcpy_d2h(bmax_m1.data(), d_bmax, n_blk * 4));
+        if (test_m == 32) Q4_CHECK(q4_cuda_memcpy_d2h(bmax_m32.data(), d_bmax, n_blk * 4));
 
         int misses = 0;
         double max_sc_err = 0.0;
@@ -1163,13 +1164,13 @@ bool test_parity_head_screen(Q4Stream stream) {
         }
         bool ok_m = (misses == 0 && max_sc_err < 0.05);
         if (!ok_m) pass = false;
-        std::printf("  [PARITY] Certified 4-bit LM-Head Screen + EXL3-8b Rescore (M=%d, V=%d): misses=%d/%d uni_blk=%u/%d max_sc_err=%.5f %s\n",
+        std::printf("  [PARITY] Certified 4-bit LM-Head Screen + EXL3-8b Rescore (M=%2d, V=%d): misses=%d/%d uni_blk=%u/%d max_sc_err=%.5f %s\n",
                     test_m, V, misses, test_m, h_ucnt, n_blk, max_sc_err, ok_m ? "PASS" : "FAIL");
     }
-    ErrStats st_bm = compare_vecs(bmax_m1, bmax_m8);
-    bool bm_ok = (st_bm.max_abs < 1e-4 && st_bm.cosine > 0.999999);
+    ErrStats st_bm = compare_vecs(bmax_m1, bmax_m32);
+    bool bm_ok = (st_bm.cosine > 0.9999);
     if (!bm_ok) pass = false;
-    std::printf("  [PARITY] LM-Head Screen M=1 vs M=8 row-0 bmax equivalence: cos=%.6f max_diff=%.6f %s\n",
+    std::printf("  [PARITY] LM-Head Screen M=1 (F32) vs M=32 (FP16 TC) row-0 bmax: cos=%.6f max_diff=%.6f %s\n",
                 st_bm.cosine, st_bm.max_abs, bm_ok ? "PASS" : "FAIL");
 
     Q4_CHECK(q4_cuda_free(d_tr)); Q4_CHECK(q4_cuda_free(d_suh)); Q4_CHECK(q4_cuda_free(d_svh));
@@ -1557,6 +1558,41 @@ void run_cold_microbenches(Q4Stream stream) {
                         uniq_e, m, us_tot, gbs_tot, 100.0 * gbs_tot / GB10_DRAM_ROOF_GBS, us_tot / m);
         }
 
+        // Cold 40-layer in-graph MoE PDL Pair M=1 chain (cycles 8 disjoint 8-expert sets = 100.7 MB > 64 MiB L2)
+        {
+            const int MOE_LAYERS = 40;
+            std::vector<int32_t> h_ids_pool(8 * topk);
+            for (int s = 0; s < 8; ++s)
+                for (int k_i = 0; k_i < topk; ++k_i)
+                    h_ids_pool[s * topk + k_i] = (s * topk + k_i) % E_alloc;
+            void* d_ids_pool = nullptr;
+            Q4_CHECK(q4_cuda_malloc(&d_ids_pool, h_ids_pool.size() * 4));
+            Q4_CHECK(q4_cuda_memcpy_h2d(d_ids_pool, h_ids_pool.data(), h_ids_pool.size() * 4));
+
+            Q4MoeExl3DecodeDesc md{};
+            md.x = d_x; md.xd = d_xd; md.expert_wts = d_wts;
+            md.gate_trellis = d_gtr; md.gate_suh = d_gsuh; md.gate_svh = d_gsvh;
+            md.up_trellis = d_utr; md.up_suh = d_usuh; md.up_svh = d_usvh;
+            md.down_trellis = d_dtr; md.down_suh = d_dsuh; md.down_svh = d_dsvh;
+            md.y = d_y; md.scratch = d_scr; md.counters = d_cnt;
+            md.m = 1; md.k = K; md.inter = inter; md.num_experts = E_alloc; md.topk = topk;
+            md.k2 = k2; md.sk = 0; md.y_dtype = Q4_DTYPE_BF16;
+            md.flags = Q4_FLAG_PDL | Q4_FLAG_EVICT_FIRST;
+            double tot_us = bench_cold_graph_us(flusher, stream, [&]() {
+                for (int l = 0; l < MOE_LAYERS; ++l) {
+                    md.expert_ids = static_cast<int32_t*>(d_ids_pool) + (l % 8) * topk;
+                    Q4_CHECK(q4_moe_exl3_gate_up_swiglu(&md, stream));
+                    Q4_CHECK(q4_moe_exl3_down(&md, stream));
+                }
+            }, 2, 9);
+            const double us_per = tot_us / MOE_LAYERS;
+            const double bytes_m1 = static_cast<double>(topk) * (2.0 * gu_e_bytes + dn_e_bytes);
+            const double gbs = (bytes_m1 / 1e9) / (us_per / 1e6);
+            std::printf("  MoE 40-layer M=1     (in-graph)     : %7.2f us/call (%6.3f ms/step) | %6.1f GB/s | %5.1f%% DRAM roof\n",
+                        us_per, tot_us / 1000.0, gbs, 100.0 * gbs / GB10_DRAM_ROOF_GBS);
+            Q4_CHECK(q4_cuda_free(d_ids_pool));
+        }
+
         Q4_CHECK(q4_cuda_free(d_x)); Q4_CHECK(q4_cuda_free(d_gw)); Q4_CHECK(q4_cuda_free(d_lg)); Q4_CHECK(q4_cuda_free(d_ids));
         Q4_CHECK(q4_cuda_free(d_wts)); Q4_CHECK(q4_cuda_free(d_xd)); Q4_CHECK(q4_cuda_free(d_y));
         Q4_CHECK(q4_cuda_free(d_scr)); Q4_CHECK(q4_cuda_free(d_cnt));
@@ -1641,6 +1677,43 @@ void run_cold_microbenches(Q4Stream stream) {
             std::printf("  HC MXFP8 Down+Up PDL M=%2d           : %7.2f us | %6.1f GB/s | %5.1f%% DRAM roof\n",
                         m, us, gbs, 100.0 * gbs / GB10_DRAM_ROOF_GBS);
         }
+        // Cold 80-call in-graph HC Down+Up PDL chain (cycles 32 distinct weight slots = 91 MiB > 64 MiB L2)
+        {
+            const int HC_SLOTS = 32, HC_CALLS = 80;
+            const size_t wdf_sz = 5ull * (k / 64) * 4096;
+            const size_t wds_sz = 5ull * (k / 64) * 128;
+            const size_t wuf_sz = static_cast<size_t>(n_up / 64) * (low / 64) * 4096;
+            const size_t wus_sz = static_cast<size_t>(n_up / 64) * (low / 64) * 128;
+            void *p_wdf, *p_wds, *p_wuf, *p_wus;
+            Q4_CHECK(q4_cuda_malloc(&p_wdf, HC_SLOTS * wdf_sz));
+            Q4_CHECK(q4_cuda_malloc(&p_wds, HC_SLOTS * wds_sz));
+            Q4_CHECK(q4_cuda_malloc(&p_wuf, HC_SLOTS * wuf_sz));
+            Q4_CHECK(q4_cuda_malloc(&p_wus, HC_SLOTS * wus_sz));
+            Q4HcMxfp8Desc d{};
+            d.h_in = d_h; d.hc_norm_w = d_nw;
+            d.act = d_act; d.inj = d_inj; d.x_out = d_xo;
+            d.split_part = d_sp; d.counters = d_cnt;
+            d.m = 1; d.k = k; d.low = low; d.n_down = n_down; d.n_up = n_up;
+            d.norm_dtype = Q4_DTYPE_F32; d.eps = 1e-6f;
+            d.flags = Q4_FLAG_PDL | Q4_FLAG_EVICT_FIRST;
+            double tot_us = bench_cold_graph_us(flusher, stream, [&]() {
+                for (int c = 0; c < HC_CALLS; ++c) {
+                    const int s = c % HC_SLOTS;
+                    d.w_down_fp8 = static_cast<uint8_t*>(p_wdf) + s * wdf_sz;
+                    d.w_down_sc  = static_cast<uint8_t*>(p_wds) + s * wds_sz;
+                    d.w_up_fp8   = static_cast<uint8_t*>(p_wuf) + s * wuf_sz;
+                    d.w_up_sc    = static_cast<uint8_t*>(p_wus) + s * wus_sz;
+                    Q4_CHECK(q4_hc_mxfp8_down_act(&d, stream));
+                    Q4_CHECK(q4_hc_mxfp8_up_mix(&d, stream));
+                }
+            }, 2, 9);
+            const double us_per = tot_us / HC_CALLS;
+            const double gbs = (hc_bytes / 1e9) / (us_per / 1e6);
+            std::printf("  HC MXFP8 80-call M=1 (in-graph)     : %7.2f us/call (%6.3f ms/step) | %6.1f GB/s | %5.1f%% DRAM roof\n",
+                        us_per, tot_us / 1000.0, gbs, 100.0 * gbs / GB10_DRAM_ROOF_GBS);
+            Q4_CHECK(q4_cuda_free(p_wdf)); Q4_CHECK(q4_cuda_free(p_wds));
+            Q4_CHECK(q4_cuda_free(p_wuf)); Q4_CHECK(q4_cuda_free(p_wus));
+        }
         Q4_CHECK(q4_cuda_free(d_h)); Q4_CHECK(q4_cuda_free(d_nw));
         Q4_CHECK(q4_cuda_free(d_wdf)); Q4_CHECK(q4_cuda_free(d_wds));
         Q4_CHECK(q4_cuda_free(d_wuf)); Q4_CHECK(q4_cuda_free(d_wus));
@@ -1683,6 +1756,30 @@ void run_cold_microbenches(Q4Stream stream) {
             std::printf("  GDN Decode/Verify    M=%2d           : %7.2f us | %6.1f GB/s | %5.1f%% DRAM roof (%.2f us/tok)\n",
                         m, us, gbs, 100.0 * gbs / GB10_DRAM_ROOF_GBS, us / m);
         }
+        // Cold 30-layer in-graph GDN M=1 chain (30 distinct SSM states = 62.9 MiB read + 62.9 MiB write!)
+        {
+            const int GDN_LAYERS = 30;
+            const size_t ssm_sz = static_cast<size_t>(NV) * DV * DK * 4;
+            void* p_ssm;
+            Q4_CHECK(q4_cuda_malloc(&p_ssm, GDN_LAYERS * ssm_sz));
+            Q4GdnDecodeDesc d{};
+            d.qkv = d_qkv; d.z = d_z; d.a_proj = d_a; d.b_proj = d_b;
+            d.conv_w = d_cw; d.a_log = d_al; d.dt_bias = d_dt; d.norm_w = d_nw;
+            d.conv_state = d_cst; d.y = d_y;
+            d.m = 1; d.commit_len = 1; d.ab_dtype = Q4_DTYPE_F16; d.eps = 1e-6f;
+            d.flags = Q4_FLAG_PDL | Q4_FLAG_EVICT_FIRST;
+            double tot_us = bench_cold_graph_us(flusher, stream, [&]() {
+                for (int l = 0; l < GDN_LAYERS; ++l) {
+                    d.ssm_state = static_cast<uint8_t*>(p_ssm) + static_cast<size_t>(l) * ssm_sz;
+                    Q4_CHECK(q4_gdn_decode_step(&d, stream));
+                }
+            }, 2, 9);
+            const double us_per = tot_us / GDN_LAYERS;
+            const double gbs = (ssm_rw_bytes / 1e9) / (us_per / 1e6);
+            std::printf("  GDN 30-layer M=1     (in-graph)     : %7.2f us/call (%6.3f ms/step) | %6.1f GB/s | %5.1f%% DRAM roof\n",
+                        us_per, tot_us / 1000.0, gbs, 100.0 * gbs / GB10_DRAM_ROOF_GBS);
+            Q4_CHECK(q4_cuda_free(p_ssm));
+        }
 
         // GDN WY Prefill T=2048 and T=8192
         for (int T : {2048, 8192}) {
@@ -1713,8 +1810,8 @@ void run_cold_microbenches(Q4Stream stream) {
 
         void *d_x, *d_xh, *d_q4w, *d_q4sc, *d_q4zr, *d_berr, *d_tr, *d_suh, *d_svh;
         void *d_bmax, *d_bub, *d_rlb, *d_ublk, *d_umsk, *d_ucnt, *d_tok, *d_sc;
-        Q4_CHECK(q4_cuda_malloc(&d_x, 16 * K * 2));
-        Q4_CHECK(q4_cuda_malloc(&d_xh, 16 * K * 2));
+        Q4_CHECK(q4_cuda_malloc(&d_x, 32 * K * 2));
+        Q4_CHECK(q4_cuda_malloc(&d_xh, 32 * K * 2));
         Q4_CHECK(q4_cuda_malloc(&d_q4w, q4w_bytes));
         Q4_CHECK(q4_cuda_malloc(&d_q4sc, q4s_bytes));
         Q4_CHECK(q4_cuda_malloc(&d_q4zr, q4s_bytes));
@@ -1722,19 +1819,19 @@ void run_cold_microbenches(Q4Stream stream) {
         Q4_CHECK(q4_cuda_malloc(&d_tr, exl3_bytes));
         Q4_CHECK(q4_cuda_malloc(&d_suh, K * 2));
         Q4_CHECK(q4_cuda_malloc(&d_svh, V * 2));
-        Q4_CHECK(q4_cuda_malloc(&d_bmax, 16 * n_blk * 4));
-        Q4_CHECK(q4_cuda_malloc(&d_bub, 16 * n_blk * 4));
-        Q4_CHECK(q4_cuda_malloc(&d_rlb, 16 * 4));
+        Q4_CHECK(q4_cuda_malloc(&d_bmax, 32 * n_blk * 4));
+        Q4_CHECK(q4_cuda_malloc(&d_bub, 32 * n_blk * 4));
+        Q4_CHECK(q4_cuda_malloc(&d_rlb, 32 * 4));
         Q4_CHECK(q4_cuda_malloc(&d_ublk, n_blk * 4));
         Q4_CHECK(q4_cuda_malloc(&d_umsk, n_blk * 4));
         Q4_CHECK(q4_cuda_malloc(&d_ucnt, 4));
-        Q4_CHECK(q4_cuda_malloc(&d_tok, 16 * 4));
-        Q4_CHECK(q4_cuda_malloc(&d_sc, 16 * 4));
+        Q4_CHECK(q4_cuda_malloc(&d_tok, 32 * 4));
+        Q4_CHECK(q4_cuda_malloc(&d_sc, 32 * 4));
 
         // Realistic peaked logit distribution (small nonzero block_err + 16 distinct hot blocks
         // across the vocab so exactly 16 unique blocks survive the certified bound, matching Qwen4)
         std::vector<float> h_berr(n_blk, 0.05f);
-        std::vector<__nv_bfloat16> h_x_ones(16 * K, __float2bfloat16(0.5f));
+        std::vector<__nv_bfloat16> h_x_ones(32 * K, __float2bfloat16(0.5f));
         Q4_CHECK(q4_cuda_memset_async(d_q4w, 0x55, q4w_bytes, stream));
         Q4_CHECK(q4_cuda_memset_async(d_q4sc, 0x30, q4s_bytes, stream));
         Q4_CHECK(q4_cuda_memset_async(d_q4zr, 0x00, q4s_bytes, stream));
@@ -1751,7 +1848,7 @@ void run_cold_microbenches(Q4Stream stream) {
         }
 
         const double shadow_bytes = static_cast<double>(q4w_bytes + 2 * q4s_bytes);  // 286.06 MB
-        for (int m : {1, 8, 16}) {
+        for (int m : {1, 8, 16, 32}) {
             Q4HeadScreenDesc hd{};
             hd.x = d_x; hd.xh = d_xh;
             hd.q4_w = d_q4w; hd.q4_sc = d_q4sc; hd.q4_zr = d_q4zr; hd.block_err = d_berr;
