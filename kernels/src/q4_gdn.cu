@@ -236,10 +236,10 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
 
     const int dv_start = sp * 32;                    // exact 32 rows/CTA = 8 rows/warp
 
-    __shared__ __align__(16) float q_s[DK];
-    __shared__ __align__(16) float k_s[DK];
-    __shared__ __align__(16) float v_s[DV];
-    __shared__ float wq_sq[4], wk_sq[4];
+    __shared__ __align__(16) float q_s[2][DK];
+    __shared__ __align__(16) float k_s[2][DK];
+    __shared__ __align__(16) float v_s[2][DV];
+    __shared__ float wq_sq[2][4], wk_sq[2][4];
 
     const uint64_t pol = (flags & Q4_FLAG_EVICT_FIRST) ? l2_evict_first_pol() : 0ull;
 
@@ -281,6 +281,7 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
     const float q_scale = rsqrtf(static_cast<float>(DK));  // 1 / sqrt(128)
 
     for (int r = 0; r < m; ++r) {
+        const int buf = r & 1;
         // 1. Depthwise Conv1D (k=4) + SiLU + L2-norm on Q, K, V
         const __nv_bfloat16* row_qkv = qkv + static_cast<size_t>(r) * CH;
         const float q_new = __bfloat162float(__ldg(row_qkv + q_base + tid));
@@ -294,7 +295,7 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
         cq0 = cq1; cq1 = cq2; cq2 = q_new;
         ck0 = ck1; ck1 = ck2; ck2 = k_new;
         cv0 = cv1; cv1 = cv2; cv2 = v_new;
-        v_s[tid] = vc;
+        v_s[buf][tid] = vc;
 
         float qsq = qc * qc;
         float ksq = kc * kc;
@@ -303,13 +304,13 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
             qsq += __shfl_xor_sync(0xffffffffu, qsq, off);
             ksq += __shfl_xor_sync(0xffffffffu, ksq, off);
         }
-        if (lane == 0) { wq_sq[warp] = qsq; wk_sq[warp] = ksq; }
+        if (lane == 0) { wq_sq[buf][warp] = qsq; wk_sq[buf][warp] = ksq; }
         __syncthreads();
 
-        const float q_inv = rsqrtf(wq_sq[0] + wq_sq[1] + wq_sq[2] + wq_sq[3] + 1e-6f) * q_scale;
-        const float k_inv = rsqrtf(wk_sq[0] + wk_sq[1] + wk_sq[2] + wk_sq[3] + 1e-6f);
-        q_s[tid] = qc * q_inv;
-        k_s[tid] = kc * k_inv;
+        const float q_inv = rsqrtf(wq_sq[buf][0] + wq_sq[buf][1] + wq_sq[buf][2] + wq_sq[buf][3] + 1e-6f) * q_scale;
+        const float k_inv = rsqrtf(wk_sq[buf][0] + wk_sq[buf][1] + wk_sq[buf][2] + wk_sq[buf][3] + 1e-6f);
+        q_s[buf][tid] = qc * q_inv;
+        k_s[buf][tid] = kc * k_inv;
         __syncthreads();
 
         // 2. Decay exp(g) and beta = sigmoid(b)
@@ -325,8 +326,8 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
         const float beta  = sigmoid_f32(b_val);
 
         // 3. Delta-rule state update & readout in registers (all 48 SMs active, ZERO atomics!)
-        const float4 q4 = *reinterpret_cast<const float4*>(q_s + dk_col);
-        const float4 k4 = *reinterpret_cast<const float4*>(k_s + dk_col);
+        const float4 q4 = *reinterpret_cast<const float4*>(q_s[buf] + dk_col);
+        const float4 k4 = *reinterpret_cast<const float4*>(k_s[buf] + dk_col);
 
 #pragma unroll
         for (int d = 0; d < 8; ++d) {
@@ -338,7 +339,7 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) pred += __shfl_xor_sync(0xffffffffu, pred, off);
 
-            const float delta = beta * (v_s[dv] - pred);
+            const float delta = beta * (v_s[buf][dv] - pred);
             s_reg[d][0] = __fmaf_rn(delta, k4.x, s_reg[d][0]);
             s_reg[d][1] = __fmaf_rn(delta, k4.y, s_reg[d][1]);
             s_reg[d][2] = __fmaf_rn(delta, k4.z, s_reg[d][2]);
@@ -362,7 +363,6 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
                          make_float4(s_reg[d][0], s_reg[d][1], s_reg[d][2], s_reg[d][3]));
             }
         }
-        if (r + 1 < m) __syncthreads();
     }
 
     pdl_launch();

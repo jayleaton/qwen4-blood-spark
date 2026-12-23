@@ -364,6 +364,20 @@ __device__ __forceinline__ uint32_t exl3_decode2(uint32_t s0, uint32_t s1) {
     }
 }
 
+// Fused * 128.0f (2^7) Q4_CB_MUL1 decode for direct E4M3 quantization with constant UE8M0 scale 120 (2^-7):
+// Exact MUL1 range is [-3.453, +3.449] -> * 128 lies in [-442.0, +441.5] <= 448.0 (0 saturation, 0 dynamic scale!).
+__device__ __forceinline__ __half2_raw exl3_decode2_mul1_x128(uint32_t s0, uint32_t s1) {
+    const uint32_t x0 = s0 * 0x83DCD12Du;
+    const uint32_t x1 = s1 * 0x83DCD12Du;
+    const uint32_t h0 = __dp4a(x0, 0x01010101u, 0x6400u);
+    const uint32_t h1 = __dp4a(x1, 0x01010101u, 0x6400u);
+    const uint32_t hh = (h0 & 0xffffu) | (h1 << 16);
+    const half2 r = __hfma2(*reinterpret_cast<const half2*>(&hh),
+                            __half2half2(__ushort_as_half(0x3aee)),
+                            __half2half2(__ushort_as_half(0xe531)));
+    return static_cast<__half2_raw>(r);
+}
+
 template <int K2, int CB>
 __device__ __forceinline__ void exl3_decode_lane(const uint32_t (&w)[exl3_lane_words<K2>()], int lane,
                                                  uint32_t (&b0)[2], uint32_t (&b1)[2]) {

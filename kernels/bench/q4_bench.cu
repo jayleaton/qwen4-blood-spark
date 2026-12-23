@@ -841,7 +841,7 @@ bool test_parity_hc_mxfp8(Q4Stream stream) {
     Q4_CHECK(q4_cuda_malloc(&d_wus, wu_sc.size())); Q4_CHECK(q4_cuda_memcpy_h2d(d_wus, wu_sc.data(), wu_sc.size()));
 
     const float eps = 1e-6f;
-    for (int m : {1, 4, 16, 32, 256}) {
+    for (int m : {1, 4, 16, 32, 64, 128, 256}) {
         std::vector<__nv_bfloat16> h_h(m * k);
         for (auto& v : h_h) v = __float2bfloat16(rng.uniform(-1.0f, 1.0f));
 
@@ -849,7 +849,8 @@ bool test_parity_hc_mxfp8(Q4Stream stream) {
         if (m <= 32) {
             for (int r = 0; r < m; ++r) check_rows.push_back(r);
         } else {
-            check_rows = {0, 1, 63, 64, 127, 128, m - 2, m - 1};
+            check_rows = {0, 1, 31, 32, 63, m - 2, m - 1};
+            if (m > 128) check_rows.push_back(128);
         }
         std::vector<float> ref_x(check_rows.size() * n_up, 0.0f);
         for (size_t ci = 0; ci < check_rows.size(); ++ci) {
@@ -887,10 +888,10 @@ bool test_parity_hc_mxfp8(Q4Stream stream) {
         Q4_CHECK(q4_cuda_malloc(&d_act, m * low * 2));
         Q4_CHECK(q4_cuda_malloc(&d_inj, m * 16 * 2));
         Q4_CHECK(q4_cuda_malloc(&d_xout, m * n_up * 2));
-        if (m <= 64) {
+        if (m <= 128) {
             Q4_CHECK(q4_cuda_malloc(&d_sp, 8 * m * n_down * 4));
-            Q4_CHECK(q4_cuda_malloc(&d_cnt, 128 * 4));
-            Q4_CHECK(q4_cuda_memset_async(d_cnt, 0, 128 * 4, stream));
+            Q4_CHECK(q4_cuda_malloc(&d_cnt, 256 * 4));
+            Q4_CHECK(q4_cuda_memset_async(d_cnt, 0, 256 * 4, stream));
         }
 
         Q4HcMxfp8Desc desc{};
@@ -916,7 +917,7 @@ bool test_parity_hc_mxfp8(Q4Stream stream) {
         }
 
         ErrStats st = compare_vecs(gpu, ref_x);
-        const double cos_thr = (m > 64) ? 0.990 : 0.999;  // M<=64 uses exact FP16 TC batch-invariant path
+        const double cos_thr = (m > 128) ? 0.990 : 0.999;  // M<=128 uses exact FP16 TC batch-invariant path
         bool pass = (st.cosine > cos_thr);
         if (!pass) ok = false;
         std::printf("  [PARITY] HC MXFP8 Down+Act + Up+Mix (M=%3d, 8192->272->2048): cos=%.6f rmse=%.5f %s\n",
@@ -1647,10 +1648,10 @@ bool test_parity_row0_invariance(Q4Stream stream) {
     bool ok = true;
     Rng rng(909);
     std::printf("\n================================================================================\n");
-    std::printf("ROW-0 BATCH INVARIANCE SUITE (M=1 vs M=2/4/8/16/32, NON-ZERO RANDOM ROWS 1..M-1)\n");
+    std::printf("ROW-0 BATCH INVARIANCE SUITE (M=1 vs M=2/4/8/16/32/64/128, NON-ZERO RANDOM ROWS)\n");
     std::printf("================================================================================\n");
 
-    // 1. q4_exl3_dense (all 5 Qwen4 decode shapes, K2=12, FUSED_ROT_IN)
+    // 1. q4_exl3_dense (all 5 Qwen4 decode shapes, K2=12, FUSED_ROT_IN, M=2..128)
     {
         struct Shape { const char* name; int k; int n; };
         const Shape shapes[] = {
@@ -1660,7 +1661,7 @@ bool test_parity_row0_invariance(Q4Stream stream) {
             {"2048-> 512", 2048,  512},
             {" 512->2048",  512, 2048},
         };
-        const int K2 = 12, TW = 48, MAX_M = 32;
+        const int K2 = 12, TW = 48, MAX_M = 128;
         for (const auto& sh : shapes) {
             const int K = sh.k, N = sh.n;
             const size_t t_words = static_cast<size_t>(K / 16) * (N / 16) * TW;
@@ -1697,11 +1698,11 @@ bool test_parity_row0_invariance(Q4Stream stream) {
 
             std::vector<__nv_bfloat16> ref0, cur0;
             run_m(1, ref0);
-            for (int m : {2, 4, 8, 16, 32}) {
+            for (int m : {2, 4, 8, 16, 32, 64, 128}) {
                 run_m(m, cur0);
                 BitDiffStats st = diff_bf16(ref0, cur0, N);
                 if (!st.bit_exact()) ok = false;
-                std::printf("  [ROW0-INV] q4_exl3_dense %-10s M=1 vs M=%2d: max_abs=%.6g max_ulp=%u bit_exact=%s %s\n",
+                std::printf("  [ROW0-INV] q4_exl3_dense %-10s M=1 vs M=%3d: max_abs=%.6g max_ulp=%u bit_exact=%s %s\n",
                             sh.name, m, st.max_abs, st.max_ulp, st.bit_exact() ? "YES" : "NO",
                             st.bit_exact() ? "PASS" : "FAIL");
             }
@@ -1712,9 +1713,9 @@ bool test_parity_row0_invariance(Q4Stream stream) {
         }
     }
 
-    // 2. q4_moe_router (E=256, K=2048, topk=8)
+    // 2. q4_moe_router (E=256, K=2048, topk=8, M=2..128)
     {
-        const int E = 256, K = 2048, TOPK = 8, MAX_M = 32;
+        const int E = 256, K = 2048, TOPK = 8, MAX_M = 128;
         std::vector<__nv_bfloat16> h_x(MAX_M * K);
         std::vector<half> h_w(E * K);
         for (auto& v : h_x) v = __float2bfloat16(rng.uniform(-1.0f, 1.0f));
@@ -1743,7 +1744,7 @@ bool test_parity_row0_invariance(Q4Stream stream) {
         std::vector<float> ref_lg, ref_wts, cur_lg, cur_wts;
         std::vector<int32_t> ref_ids, cur_ids;
         run_m(1, ref_lg, ref_ids, ref_wts);
-        for (int m : {2, 4, 8, 16, 32}) {
+        for (int m : {2, 4, 8, 16, 32, 64, 128}) {
             run_m(m, cur_lg, cur_ids, cur_wts);
             BitDiffStats st_l = diff_f32(ref_lg, cur_lg, E);
             BitDiffStats st_w = diff_f32(ref_wts, cur_wts, TOPK);
@@ -1751,7 +1752,7 @@ bool test_parity_row0_invariance(Q4Stream stream) {
             for (int j = 0; j < TOPK; ++j) if (ref_ids[j] != cur_ids[j]) ++id_miss;
             bool exact = st_l.bit_exact() && st_w.bit_exact() && (id_miss == 0);
             if (!exact) ok = false;
-            std::printf("  [ROW0-INV] q4_moe_router            M=1 vs M=%2d: max_abs=%.6g max_ulp=%u id_miss=%d bit_exact=%s %s\n",
+            std::printf("  [ROW0-INV] q4_moe_router            M=1 vs M=%3d: max_abs=%.6g max_ulp=%u id_miss=%d bit_exact=%s %s\n",
                         m, std::max(st_l.max_abs, st_w.max_abs), std::max(st_l.max_ulp, st_w.max_ulp),
                         id_miss, exact ? "YES" : "NO", exact ? "PASS" : "FAIL");
         }
@@ -1760,9 +1761,9 @@ bool test_parity_row0_invariance(Q4Stream stream) {
         Q4_CHECK(q4_cuda_free(d_ids)); Q4_CHECK(q4_cuda_free(d_wts));
     }
 
-    // 3. q4_exl3_moe (Gate||Up+SwiGLU + Down, K2=8, E=32 mixed shared + distinct routing!)
+    // 3. q4_exl3_moe (Gate||Up+SwiGLU + Down, K2=8, E=32 mixed shared + distinct routing, M=2..128!)
     {
-        const int E = 32, K = 2048, INTER = 512, TOPK = 8, K2 = 8, TW = 32, MAX_M = 32;
+        const int E = 32, K = 2048, INTER = 512, TOPK = 8, K2 = 8, TW = 32, MAX_M = 128;
         const size_t gu_w = static_cast<size_t>(K / 16) * (INTER / 16) * TW;
         const size_t dn_w = static_cast<size_t>(INTER / 16) * (K / 16) * TW;
         std::vector<uint32_t> h_gt(E * gu_w), h_ut(E * gu_w), h_dt(E * dn_w);
@@ -1834,13 +1835,13 @@ bool test_parity_row0_invariance(Q4Stream stream) {
         std::vector<half> ref_xd, cur_xd;
         std::vector<__nv_bfloat16> ref_y, cur_y;
         run_m(1, ref_xd, ref_y);
-        for (int m : {2, 4, 8, 16, 32}) {
+        for (int m : {2, 4, 8, 16, 32, 64, 128}) {
             run_m(m, cur_xd, cur_y);
             BitDiffStats st_xd = diff_f16(ref_xd, cur_xd, TOPK * INTER);
             BitDiffStats st_y  = diff_bf16(ref_y, cur_y, K);
             bool exact = st_xd.bit_exact() && st_y.bit_exact();
             if (!exact) ok = false;
-            std::printf("  [ROW0-INV] q4_exl3_moe              M=1 vs M=%2d: xd(abs=%.6g ulp=%u) y(abs=%.6g ulp=%u) bit_exact=%s %s\n",
+            std::printf("  [ROW0-INV] q4_exl3_moe              M=1 vs M=%3d: xd(abs=%.6g ulp=%u) y(abs=%.6g ulp=%u) bit_exact=%s %s\n",
                         m, st_xd.max_abs, st_xd.max_ulp, st_y.max_abs, st_y.max_ulp,
                         exact ? "YES" : "NO", exact ? "PASS" : "FAIL");
         }
@@ -1853,9 +1854,9 @@ bool test_parity_row0_invariance(Q4Stream stream) {
         Q4_CHECK(q4_cuda_free(d_cnt));
     }
 
-    // 4 & 5. q4_mxfp8_hc_down_act and q4_mxfp8_hc_up_mix
+    // 4 & 5. q4_mxfp8_hc_down_act and q4_mxfp8_hc_up_mix (M=2..128)
     {
-        const int K = 8192, N_DN = 272, LOW = 256, N_UP = 2048, MAX_M = 32;
+        const int K = 8192, N_DN = 272, LOW = 256, N_UP = 2048, MAX_M = 128;
         const float eps = 1e-6f;
         const int n64_d = (N_DN + 63) / 64, kg_d = K / 64;
         const int n64_u = (N_UP + 63) / 64, kg_u = LOW / 64;
@@ -1902,13 +1903,13 @@ bool test_parity_row0_invariance(Q4Stream stream) {
 
         std::vector<__nv_bfloat16> ref_act, ref_inj, cur_act, cur_inj;
         run_dn(1, ref_act, ref_inj);
-        for (int m : {2, 4, 8, 16, 32}) {
+        for (int m : {2, 4, 8, 16, 32, 64, 128}) {
             run_dn(m, cur_act, cur_inj);
             BitDiffStats sa = diff_bf16(ref_act, cur_act, LOW);
             BitDiffStats si = diff_bf16(ref_inj, cur_inj, 16);
             bool exact = sa.bit_exact() && si.bit_exact();
             if (!exact) ok = false;
-            std::printf("  [ROW0-INV] q4_mxfp8_hc_down_act     M=1 vs M=%2d: max_abs=%.6g max_ulp=%u bit_exact=%s %s\n",
+            std::printf("  [ROW0-INV] q4_mxfp8_hc_down_act     M=1 vs M=%3d: max_abs=%.6g max_ulp=%u bit_exact=%s %s\n",
                         m, std::max(sa.max_abs, si.max_abs), std::max(sa.max_ulp, si.max_ulp),
                         exact ? "YES" : "NO", exact ? "PASS" : "FAIL");
         }
@@ -1929,11 +1930,11 @@ bool test_parity_row0_invariance(Q4Stream stream) {
         };
         std::vector<__nv_bfloat16> ref_x, cur_x;
         run_up(1, ref_x);
-        for (int m : {2, 4, 8, 16, 32}) {
+        for (int m : {2, 4, 8, 16, 32, 64, 128}) {
             run_up(m, cur_x);
             BitDiffStats st = diff_bf16(ref_x, cur_x, N_UP);
             if (!st.bit_exact()) ok = false;
-            std::printf("  [ROW0-INV] q4_mxfp8_hc_up_mix       M=1 vs M=%2d: max_abs=%.6g max_ulp=%u bit_exact=%s %s\n",
+            std::printf("  [ROW0-INV] q4_mxfp8_hc_up_mix       M=1 vs M=%3d: max_abs=%.6g max_ulp=%u bit_exact=%s %s\n",
                         m, st.max_abs, st.max_ulp, st.bit_exact() ? "YES" : "NO", st.bit_exact() ? "PASS" : "FAIL");
         }
 
@@ -2168,7 +2169,7 @@ void run_cold_microbenches(Q4Stream stream) {
             {"Shd/QKV (2048-> 512)", 2048,  512, 100, false},
             {"Shd Dn  ( 512->2048)",  512, 2048,  40, false},
         };
-        const int max_m = 64, max_k = 4096, max_n = 8192, k2 = 12;
+        const int max_m = 128, max_k = 4096, max_n = 8192, k2 = 12;
         const size_t max_tr_bytes = static_cast<size_t>(max_k / 16) * (max_n / 16) * (4 * k2) * 4;
         // Allocate 16 distinct 12.6 MB slabs (~201 MB total > 8x 24 MiB L2) for true cold back-to-back in-graph chains!
         constexpr int N_SLABS = 16;
@@ -2212,7 +2213,7 @@ void run_cold_microbenches(Q4Stream stream) {
                         sh.name, chain_us, chain_gbs, 100.0 * chain_gbs / GB10_DRAM_ROOF_GBS,
                         sh.calls_per_step, chain_us * sh.calls_per_step / 1000.0);
 
-            const std::vector<int> ms = sh.bench_batch ? std::vector<int>{1, 8, 16, 32, 64} : std::vector<int>{1, 8, 16};
+            const std::vector<int> ms = sh.bench_batch ? std::vector<int>{1, 8, 16, 32, 64, 128} : std::vector<int>{1, 8, 16};
             for (int m : ms) {
                 int sk_list[2] = {0, 1};
                 const char* sk_lbl[2] = {"auto(48SM)", "SK=1(pow2)"};
@@ -2237,35 +2238,37 @@ void run_cold_microbenches(Q4Stream stream) {
             }
         }
 
-        // Exact 250-call Cold In-Graph Qwen4 EXL3 Dense Workload Replay (990.9 MB total weights -> 4.202 ms DRAM floor!)
+        // Exact 250-call Cold In-Graph Qwen4 EXL3 Dense Workload Replay (M=1, M=8, M=16 — 990.9 MB weights -> 4.202 ms floor!)
         {
             const size_t pool_bytes = static_cast<size_t>(N_SLABS) * max_tr_bytes;
             double total_bytes = 0.0;
             for (const auto& sh : shapes)
                 total_bytes += static_cast<double>(sh.calls_per_step) * (sh.k / 16) * (sh.n / 16) * (4 * k2) * 4.0;
-            double us_250 = bench_cold_graph_us(flusher, stream, [&]() {
-                size_t byte_off = 0;
-                for (const auto& sh : shapes) {
-                    const size_t wb = static_cast<size_t>(sh.k / 16) * (sh.n / 16) * (4 * k2) * 4;
-                    for (int c = 0; c < sh.calls_per_step; ++c) {
-                        if (byte_off + wb > pool_bytes) byte_off = 0;
-                        Q4Exl3DenseDesc d{};
-                        d.x = d_x;
-                        d.trellis = static_cast<const uint8_t*>(d_tr_pool) + byte_off;
-                        d.suh = d_suh; d.svh = d_svh; d.y = d_y;
-                        d.split_z = d_z; d.counters = d_cnt;
-                        d.m = 1; d.n = sh.n; d.k = sh.k; d.k2 = k2;
-                        d.codebook = Q4_CB_MUL1; d.x_dtype = Q4_DTYPE_BF16; d.y_dtype = Q4_DTYPE_BF16;
-                        d.sk = 0;
-                        d.flags = Q4_FLAG_FUSED_ROT_IN | Q4_FLAG_PDL | Q4_FLAG_EVICT_FIRST;
-                        Q4_CHECK(q4_exl3_dense_decode(&d, stream));
-                        byte_off += (wb + 4095) & ~size_t(4095);
+            for (int rm : {1, 8, 16}) {
+                double us_250 = bench_cold_graph_us(flusher, stream, [&]() {
+                    size_t byte_off = 0;
+                    for (const auto& sh : shapes) {
+                        const size_t wb = static_cast<size_t>(sh.k / 16) * (sh.n / 16) * (4 * k2) * 4;
+                        for (int c = 0; c < sh.calls_per_step; ++c) {
+                            if (byte_off + wb > pool_bytes) byte_off = 0;
+                            Q4Exl3DenseDesc d{};
+                            d.x = d_x;
+                            d.trellis = static_cast<const uint8_t*>(d_tr_pool) + byte_off;
+                            d.suh = d_suh; d.svh = d_svh; d.y = d_y;
+                            d.split_z = d_z; d.counters = d_cnt;
+                            d.m = rm; d.n = sh.n; d.k = sh.k; d.k2 = k2;
+                            d.codebook = Q4_CB_MUL1; d.x_dtype = Q4_DTYPE_BF16; d.y_dtype = Q4_DTYPE_BF16;
+                            d.sk = 0;
+                            d.flags = Q4_FLAG_FUSED_ROT_IN | Q4_FLAG_PDL | Q4_FLAG_EVICT_FIRST;
+                            Q4_CHECK(q4_exl3_dense_decode(&d, stream));
+                            byte_off += (wb + 4095) & ~size_t(4095);
+                        }
                     }
-                }
-            }, 3, 11);
-            double gbs_250 = (total_bytes / 1e9) / (us_250 / 1e6);
-            std::printf("  >> QWEN4 250-CALL M=1 DENSE REPLAY  : %7.3f ms | %6.1f GB/s | %5.1f%% DRAM roof (floor 4.202 ms)\n",
-                        us_250 / 1000.0, gbs_250, 100.0 * gbs_250 / GB10_DRAM_ROOF_GBS);
+                }, 3, 11);
+                double gbs_250 = (total_bytes / 1e9) / (us_250 / 1e6);
+                std::printf("  >> QWEN4 250-CALL M=%2d DENSE REPLAY : %7.3f ms | %6.1f GB/s | %5.1f%% DRAM roof (floor 4.202 ms)\n",
+                            rm, us_250 / 1000.0, gbs_250, 100.0 * gbs_250 / GB10_DRAM_ROOF_GBS);
+            }
         }
 
         Q4_CHECK(q4_cuda_free(d_x)); Q4_CHECK(q4_cuda_free(d_tr_pool)); Q4_CHECK(q4_cuda_free(d_suh));
@@ -2313,7 +2316,7 @@ void run_cold_microbenches(Q4Stream stream) {
         Q4_CHECK(q4_cuda_memset_async(d_cnt, 0, max_m * topk * 4 * 4, stream));
 
         // Router bench
-        for (int m : {1, 8, 16, 32, 64}) {
+        for (int m : {1, 8, 16, 32, 64, 128}) {
             Q4MoeRouteDesc rd{};
             rd.x = d_x; rd.gate_w = d_gw; rd.logits = d_lg; rd.expert_ids = d_ids; rd.expert_wts = d_wts;
             rd.m = m; rd.k = K; rd.num_experts = E; rd.topk = topk; rd.norm_topk = 1;
@@ -2559,19 +2562,19 @@ void run_cold_microbenches(Q4Stream stream) {
         Q4_CHECK(q4_cuda_malloc(&d_act, static_cast<size_t>(max_hm) * low * 2));
         Q4_CHECK(q4_cuda_malloc(&d_inj, static_cast<size_t>(max_hm) * 16 * 2));
         Q4_CHECK(q4_cuda_malloc(&d_xo, static_cast<size_t>(max_hm) * n_up * 2));
-        Q4_CHECK(q4_cuda_malloc(&d_sp, 8 * 64 * n_down * 4));
+        Q4_CHECK(q4_cuda_malloc(&d_sp, 8 * 128 * n_down * 4));
         Q4_CHECK(q4_cuda_malloc(&d_cnt, 256 * 4));
         Q4_CHECK(q4_cuda_memset_async(d_cnt, 0, 256 * 4, stream));
 
         const double hc_bytes = (static_cast<double>(n_down) * k + static_cast<double>(n_up) * low) * (1.0 + 1.0 / 32.0);
-        for (int m : {1, 8, 16, 32, 64, 2048}) {
+        for (int m : {1, 8, 16, 32, 64, 128, 2048}) {
             Q4HcMxfp8Desc d{};
             d.h_in = d_h; d.hc_norm_w = d_nw;
             d.w_down_fp8 = d_wdf; d.w_down_sc = d_wds;
             d.w_up_fp8 = d_wuf; d.w_up_sc = d_wus;
             d.act = d_act; d.inj = d_inj; d.x_out = d_xo;
-            d.split_part = (m <= 64) ? d_sp : nullptr;
-            d.counters = (m <= 64) ? d_cnt : nullptr;
+            d.split_part = (m <= 128) ? d_sp : nullptr;
+            d.counters = (m <= 128) ? d_cnt : nullptr;
             d.m = m; d.k = k; d.low = low; d.n_down = n_down; d.n_up = n_up;
             d.norm_dtype = Q4_DTYPE_F32; d.eps = 1e-6f;
             d.flags = Q4_FLAG_PDL | Q4_FLAG_EVICT_FIRST;
@@ -2591,7 +2594,7 @@ void run_cold_microbenches(Q4Stream stream) {
             });
             if (m == 8)  sum_hc_m8_us  = us;
             if (m == 16) sum_hc_m16_us = us;
-            if (m <= 64) {
+            if (m <= 128) {
                 double gbs = (hc_bytes / 1e9) / (us / 1e6);
                 std::printf("  HC MXFP8 Down+Up PDL M=%4d         : %7.2f us | %6.1f GB/s | %5.1f%% DRAM roof\n",
                             m, us, gbs, 100.0 * gbs / GB10_DRAM_ROOF_GBS);

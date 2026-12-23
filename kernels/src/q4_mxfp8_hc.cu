@@ -1122,10 +1122,10 @@ k_hc_mxfp8_up_mix_4w(const __nv_bfloat16* __restrict__ act_in,
 // ============================================================================
 
 constexpr int Q4_HC_TC_SK    = 8;
-constexpr int Q4_HC_TC_MAX_M = 64;
+constexpr int Q4_HC_TC_MAX_M = 128;
 constexpr int Q4_HC_TC_MAX_N = 320;
 __device__ __align__(16) float g_hc_tc_sp[Q4_HC_TC_SK * Q4_HC_TC_MAX_M * Q4_HC_TC_MAX_N];
-__device__ int g_hc_tc_cnt[32];
+__device__ int g_hc_tc_cnt[32 * 8];
 
 __device__ __forceinline__ float hc_ld_f32_cg(const float* p) {
     float r;
@@ -1157,6 +1157,10 @@ k_hc_mxfp8_down_act_tc(const __nv_bfloat16* __restrict__ h_in,
     const int bid       = static_cast<int>(blockIdx.x);
     const int nt        = bid % n_tiles;
     const int split     = bid / n_tiles;        // 0..7
+    const int m_blk     = (MAX_M == 1) ? 0 : static_cast<int>(blockIdx.y);
+    const int r0_blk    = m_blk * MAX_M;
+    const int rn_blk    = (MAX_M == 1) ? 1 : imin(MAX_M, m - r0_blk);
+    if (rn_blk <= 0) return;
     const int tid       = static_cast<int>(threadIdx.x);
     const int warp      = tid >> 5;             // 0..3
     const int lane      = tid & 31;
@@ -1176,7 +1180,7 @@ k_hc_mxfp8_down_act_tc(const __nv_bfloat16* __restrict__ h_in,
     const int n64         = col >> 6;
     const int n_loc       = col & 63;
 
-    const bool use_evict = ((flags & Q4_FLAG_EVICT_FIRST) != 0) && (m <= MAX_M);
+    const bool use_evict = ((flags & Q4_FLAG_EVICT_FIRST) != 0) && (gridDim.y == 1);
     const uint64_t pol   = use_evict ? l2_evict_first_pol() : 0ull;
 
     const int ws_row_base = ((g & 3) << 5) + ((g >> 2) << 4);
@@ -1207,8 +1211,9 @@ k_hc_mxfp8_down_act_tc(const __nv_bfloat16* __restrict__ h_in,
 
     pdl_wait();
 
-    for (int r0 = 0; r0 < m; r0 += MAX_M) {
-        const int rn = imin(MAX_M, m - r0);
+    {
+        const int r0 = r0_blk;
+        const int rn = rn_blk;
 
         // 1. Single-barrier 4-warp cooperative RMSNorm + FP16 h_norm[0..rn-1][0..1023]
         //    Stores half(h * nw) BEFORE the barrier and multiplies acc * rinv AFTER the K-loop ->
@@ -1306,7 +1311,6 @@ k_hc_mxfp8_down_act_tc(const __nv_bfloat16* __restrict__ h_in,
         // 2. ZERO-CTA-BARRIER K-loop with 0-bank-conflict XOR w_s staging!
         uint4 w_cur = w_pref0;
         uint16_t sc_cur = sc_pref0;
-        if (r0 > 0) load_w64(kb0, w_cur, sc_cur);
 
         if constexpr (MAX_M == 1) {
             uint4 w_nxt = w_pref1;
@@ -1457,7 +1461,7 @@ k_hc_mxfp8_down_act_tc(const __nv_bfloat16* __restrict__ h_in,
                 sc_cur = sc_nxt;
             }
 
-            if (r0 + MAX_M >= m) pdl_launch();
+            pdl_launch();
 
             // Direct coalesced float2 stores to g_hc_tc_sp with post-K rinv scaling (0-ULP bit-exact with M=1!)
             const float ri0 = (g < rn) ? rsqrtf((w_ss[0][g] + w_ss[1][g] + w_ss[2][g] + w_ss[3][g]) / static_cast<float>(d_stream) + eps) : 0.0f;
@@ -1476,24 +1480,25 @@ k_hc_mxfp8_down_act_tc(const __nv_bfloat16* __restrict__ h_in,
                 if (g < rn) g_hc_tc_sp[(static_cast<size_t>(split) * m + (r0 + g)) * n_down + c_out] = (acc0[0] + acc1[0]) * ri0;
                 if (g + 8 < rn) g_hc_tc_sp[(static_cast<size_t>(split) * m + (r0 + g + 8)) * n_down + c_out] = (acc0[2] + acc1[2]) * ri1;
             }
-            if (r0 + MAX_M < m) __syncthreads();
         }
     }
 
     __threadfence();
     __syncthreads();
+    const int cnt_idx = m_blk * 32 + nt;
     if (tid == 0) {
-        const int arr = atomicAdd(&g_hc_tc_cnt[nt], 1) + 1;
+        const int arr = atomicAdd(&g_hc_tc_cnt[cnt_idx], 1) + 1;
         is_last = (arr == Q4_HC_TC_SK) ? 1 : 0;
-        if (is_last) g_hc_tc_cnt[nt] = 0;
+        if (is_last) g_hc_tc_cnt[cnt_idx] = 0;
     }
     __syncthreads();
 
     if (is_last) {
-        // All 4 warps (128t = 32 cols x 4 rows/iter) coalesce SK=8 reduction -> act_out / inj_out!
+        // All 4 warps (128t = 32 cols x 4 rows/iter) coalesce SK=8 reduction for this m_blk!
         const int c_w = nt * 32 + lane;
         if (c_w < n_down) {
-            for (int row = warp; row < m; row += 4) {
+            for (int rr = warp; rr < rn_blk; rr += 4) {
+                const int row = r0_blk + rr;
                 float sv[Q4_HC_TC_SK];
 #pragma unroll
                 for (int sp = 0; sp < Q4_HC_TC_SK; ++sp) {
@@ -1529,6 +1534,10 @@ k_hc_mxfp8_up_mix_tc(const __nv_bfloat16* __restrict__ act_in,
     __shared__ float kred_up[2][16];
 
     const int n_blk = static_cast<int>(blockIdx.x);
+    const int m_blk = (MAX_M == 1) ? 0 : static_cast<int>(blockIdx.y);
+    const int r0_blk = m_blk * MAX_M;
+    const int rn_blk = (MAX_M == 1) ? 1 : imin(MAX_M, m - r0_blk);
+    if (rn_blk <= 0) return;
     const int tid   = static_cast<int>(threadIdx.x);
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
@@ -1542,7 +1551,7 @@ k_hc_mxfp8_up_mix_tc(const __nv_bfloat16* __restrict__ act_in,
     const int n64   = col >> 6;
     const int n_loc = col & 63;
 
-    const bool use_evict = ((flags & Q4_FLAG_EVICT_FIRST) != 0) && (m <= MAX_M);
+    const bool use_evict = ((flags & Q4_FLAG_EVICT_FIRST) != 0) && (gridDim.y == 1);
     const uint64_t pol   = use_evict ? l2_evict_first_pol() : 0ull;
 
     const int ws_row_base = ((g & 3) << 5) + ((g >> 2) << 4);
@@ -1669,8 +1678,9 @@ k_hc_mxfp8_up_mix_tc(const __nv_bfloat16* __restrict__ act_in,
 
         pdl_wait();
 
-        for (int r0 = 0; r0 < m; r0 += MAX_M) {
-            const int rn = imin(MAX_M, m - r0);
+        {
+            const int r0 = r0_blk;
+            const int rn = rn_blk;
 
             for (int r = warp; r < rn; r += 2) {
                 const uint4 au = __ldg(reinterpret_cast<const uint4*>(act_in + static_cast<size_t>(r0 + r) * low + lane * 8));
@@ -1741,13 +1751,12 @@ k_hc_mxfp8_up_mix_tc(const __nv_bfloat16* __restrict__ act_in,
                 }
             }
 
-            if (r0 + MAX_M >= m) pdl_launch();
+            pdl_launch();
 
             if (c0 + 1 < n_up) {
                 if (g < rn) write_pair(r0 + g, acc0[0] + acc1[0], acc0[1] + acc1[1]);
                 if (g + 8 < rn) write_pair(r0 + g + 8, acc0[2] + acc1[2], acc0[3] + acc1[3]);
             }
-            if (r0 + MAX_M < m) __syncthreads();
         }
     }
 }
@@ -2324,12 +2333,13 @@ int32_t q4_hc_mxfp8_down_act(const Q4HcMxfp8Desc* d, Q4Stream stream) {
     if (!d || !d->h_in || !d->hc_norm_w || !d->w_down_fp8 || !d->w_down_sc || !d->act) return Q4_ERR_INVALID_ARG;
     if (d->m <= 0 || d->k <= 0 || (d->k & 255) || d->n_down <= 0 || d->low <= 0) return Q4_ERR_INVALID_ARG;
 
-    // Unified bit-exact FP16 Tensor Core path for M=1..64 (0-ULP [ROW0-INV]!):
-    //   M=1    : N_TILE=16 -> 136 CTAs (1 wave, full 48-SM balance!)
-    //   M=2..64: N_TILE=32 ->  72 CTAs (1 wave even at 34 KiB SMEM, HALF h_in reads, 0 kred barrier!)
+    // Unified bit-exact FP16 Tensor Core path for M=1..128 (0-ULP [ROW0-INV]!):
+    //   M=1     : N_TILE=16 -> 136 CTAs (1 wave, full 48-SM balance!)
+    //   M=2..128: N_TILE=32 ->  72 * ceil(M/16) CTAs (full 48-SM parallel M-blocks, L2-cached W_down!)
     if (d->m <= Q4_HC_TC_MAX_M && d->k == 8192 && d->n_down <= Q4_HC_TC_MAX_N) {
         const int n_tiles = (d->m == 1) ? ((d->n_down + 15) >> 4) : ((d->n_down + 31) >> 5);
-        const dim3 grid_tc(static_cast<unsigned>(n_tiles * Q4_HC_TC_SK), 1, 1);
+        const int m_blks  = (d->m <= 8) ? 1 : ((d->m + 15) >> 4);
+        const dim3 grid_tc(static_cast<unsigned>(n_tiles * Q4_HC_TC_SK), static_cast<unsigned>(m_blks), 1);
         auto launch_tc = [&](auto fn) {
             return launch_kernel(fn, grid_tc, dim3(128), 0, stream, d->flags,
                                  static_cast<const __nv_bfloat16*>(d->h_in), d->hc_norm_w,
@@ -2342,8 +2352,8 @@ int32_t q4_hc_mxfp8_down_act(const Q4HcMxfp8Desc* d, Q4Stream stream) {
         return launch_tc(k_hc_mxfp8_down_act_tc<16>);
     }
 
-    // Zero-scratch SK=1 single-CTA full-N_down native sm_121a MXFP8 Tensor Core path for prefill M > 64!
-    if (d->m > 64 && d->k == 8192 && d->n_down <= 320) {
+    // Zero-scratch SK=1 single-CTA full-N_down native sm_121a MXFP8 Tensor Core path for prefill M > 128!
+    if (d->m > Q4_HC_TC_MAX_M && d->k == 8192 && d->n_down <= 320) {
         const dim3 grid_fn(static_cast<unsigned>((d->m + 31) >> 5), 1, 1);
         return launch_kernel(k_hc_mxfp8_down_act_prefill_fulln, grid_fn, dim3(256), 0, stream, d->flags,
                              static_cast<const __nv_bfloat16*>(d->h_in), d->hc_norm_w,
@@ -2352,8 +2362,8 @@ int32_t q4_hc_mxfp8_down_act(const Q4HcMxfp8Desc* d, Q4Stream stream) {
                              d->m, d->n_down, d->k, d->low, d->norm_dtype, d->eps, d->flags);
     }
 
-    // General multi-CTA fallback for M > 64 with n_down > 320
-    if (d->m > 64 && d->k == 8192) {
+    // General multi-CTA fallback for M > 128 with n_down > 320
+    if (d->m > Q4_HC_TC_MAX_M && d->k == 8192) {
         const int n64_cnt = (d->n_down + 63) >> 6;
         const int m_blks  = (d->m + 63) >> 6;
         const dim3 grid_pf(static_cast<unsigned>(n64_cnt), static_cast<unsigned>(m_blks), 1);
@@ -2386,8 +2396,8 @@ int32_t q4_hc_mxfp8_up_mix(const Q4HcMxfp8Desc* d, Q4Stream stream) {
     if (!d || !d->act || !d->w_up_fp8 || !d->w_up_sc || !d->x_out) return Q4_ERR_INVALID_ARG;
     if (d->m <= 0 || d->n_up <= 0 || d->low <= 0 || (d->low & 127)) return Q4_ERR_INVALID_ARG;
 
-    // Wide 64x64 native sm_121a MXFP8 Tensor Core path for prefill M > 64 (up to M=8192+!)
-    if (d->m > 64 && d->low <= 256 && (d->low & 63) == 0) {
+    // Wide 64x64 native sm_121a MXFP8 Tensor Core path for prefill M > 128 (up to M=8192+!)
+    if (d->m > Q4_HC_TC_MAX_M && d->low <= 256 && (d->low & 63) == 0) {
         const dim3 grid_mma(static_cast<unsigned>((d->n_up + 63) >> 6), static_cast<unsigned>((d->m + 63) >> 6), 1);
         return launch_kernel(k_hc_mxfp8_up_mix_mma, grid_mma, dim3(256), 0, stream, d->flags,
                              static_cast<const __nv_bfloat16*>(d->act), static_cast<const __nv_bfloat16*>(d->inj),
@@ -2397,11 +2407,12 @@ int32_t q4_hc_mxfp8_up_mix(const Q4HcMxfp8Desc* d, Q4Stream stream) {
                              d->m, d->n_up, d->low, d->k, d->flags);
     }
 
-    // Unified bit-exact FP16 Tensor Core path for M=1..64 (0-ULP [ROW0-INV]!):
-    //   M=1    : 128t (4 warps = 2 N-groups x 2 K-halves = 10.67 warps/SM, 2 uint4/lane!)
-    //   M=2..64:  64t (2 warps = 2 N-groups x 1 K-chunk, 1 barrier!)
-    if (d->m <= 64 && d->low == 256) {
-        const dim3 grid_tc(static_cast<unsigned>((d->n_up + 15) >> 4), 1, 1);
+    // Unified bit-exact FP16 Tensor Core path for M=1..128 (0-ULP [ROW0-INV]!):
+    //   M=1     : 128t (4 warps = 2 N-groups x 2 K-halves = 10.67 warps/SM, 2 uint4/lane!)
+    //   M=2..128:  64t (2 warps = 2 N-groups x 1 K-chunk, parallel M-blocks via grid.y, 1 barrier!)
+    if (d->m <= Q4_HC_TC_MAX_M && d->low == 256) {
+        const int m_blks = (d->m <= 8) ? 1 : ((d->m + 15) >> 4);
+        const dim3 grid_tc(static_cast<unsigned>((d->n_up + 15) >> 4), static_cast<unsigned>(m_blks), 1);
         const dim3 blk_tc((d->m == 1) ? 128u : 64u, 1, 1);
         auto launch_tc = [&](auto fn) {
             return launch_kernel(fn, grid_tc, blk_tc, 0, stream, d->flags,
