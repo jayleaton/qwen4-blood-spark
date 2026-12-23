@@ -606,9 +606,15 @@ k_head_screen_fused_tc(const __nv_bfloat16* __restrict__ x,
 // ============================================================================
 // 5C. Single-CTA Certified Candidate Selector & Compactor (0 B spills)
 //
-// Selects every block b where bub[r, b] >= row_lb[r] (mathematically guaranteed
-// to contain the exact argmax!), plus ensures at least min_hot blocks/row for
-// sampling, and compacts unique blocks into uni_blocks[], uni_masks[], *uni_count.
+// Per-row selection (independent across rows -> 0-ULP [ROW0-INV] & zero overflow!):
+//   - If a row has 1..max_hot blocks with bub[r, b] >= row_lb[r], selects ALL of them
+//     (mathematically certified exact argmax!).
+//   - If a row has > max_hot surviving blocks (e.g. large ||x||_2 ~ 50-150 on real
+//     hidden states where Cauchy-Schwarz margin is wide), NEVER truncates by block ID!
+//     Instead uses exact 4-pass 8-bit radix selection in SMEM to keep the top
+//     (max_hot - max_hot/4) surviving blocks by bmax[r, b] PLUS the top (max_hot/4)
+//     remaining surviving blocks by bub[r, b].
+//   - Guarantees |union_r S_r| <= min(nb, m * max_hot) with ZERO dropped high-ID winners!
 // ============================================================================
 
 __global__ void __launch_bounds__(1024)
@@ -620,67 +626,177 @@ k_head_select_compact(const float* __restrict__ bmax,
                       uint32_t* __restrict__ uni_count,
                       int m, int nb, int min_hot, int max_hot) {
     pdl_wait();
+    extern __shared__ uint32_t s_masks[];  // [nb] bitmask of active rows per block
+    __shared__ uint32_t hist[256];
     __shared__ uint32_t warp_cnt[32];
-    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ uint32_t s_tot;
+    __shared__ uint32_t s_chosen;
+    __shared__ uint32_t s_above;
+    __shared__ uint32_t s_tie_used;
+    __shared__ uint32_t s_base;
+
+    const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    // Each thread scans up to 4 blocks (1024 * 4 = 4096 >= 3880!)
-    uint32_t masks[4] = {0u, 0u, 0u, 0u};
-    uint32_t local_cnt = 0u;
-
-    for (int j = 0; j < 4; ++j) {
-        const int b = tid * 4 + j;
-        if (b < nb) {
-            uint32_t msk = 0u;
-            for (int r = 0; r < m; ++r) {
-                if (bub[static_cast<size_t>(r) * nb + b] >= row_lb[r]) {
-                    msk |= (1u << r);
-                }
-            }
-            masks[j] = msk;
-            if (msk != 0u) ++local_cnt;
-        }
-    }
-
-    // Prefix sum across 1024 threads
-    uint32_t inc = local_cnt;
-#pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const uint32_t t = __shfl_up_sync(0xffffffffu, inc, off);
-        if (lane >= off) inc += t;
-    }
-    if (lane == 31) warp_cnt[warp] = inc;
+    for (int b = tid; b < nb; b += 1024) s_masks[b] = 0u;
     __syncthreads();
-    if (warp == 0) {
-        uint32_t s = warp_cnt[lane];
+
+    auto reduce_sum_1024 = [&](uint32_t val) -> uint32_t {
+        uint32_t inc = val;
 #pragma unroll
         for (int off = 1; off < 32; off <<= 1) {
-            const uint32_t t = __shfl_up_sync(0xffffffffu, s, off);
-            if (lane >= off) s += t;
+            const uint32_t t = __shfl_up_sync(0xffffffffu, inc, off);
+            if (lane >= off) inc += t;
         }
-        warp_cnt[lane] = s;
+        if (lane == 31) warp_cnt[warp] = inc;
+        __syncthreads();
+        if (warp == 0) {
+            uint32_t s = warp_cnt[lane];
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const uint32_t t = __shfl_up_sync(0xffffffffu, s, off);
+                if (lane >= off) s += t;
+            }
+            warp_cnt[lane] = s;
+        }
+        __syncthreads();
+        return inc - val + (warp ? warp_cnt[warp - 1] : 0u);  // exclusive prefix; total in warp_cnt[31]
+    };
+
+    const int cap_r = imin(nb, imax(1, max_hot));
+
+    for (int r = 0; r < m; ++r) {
+        const float* bmax_r = bmax + static_cast<size_t>(r) * nb;
+        const float* bub_r  = bub  + static_cast<size_t>(r) * nb;
+        const float lb_r    = row_lb[r];
+        const uint32_t rbit = 1u << r;
+
+        // 1. Count surviving blocks for row r (bub[r, b] >= row_lb[r])
+        uint32_t local_surv = 0u;
+        for (int b = tid; b < nb; b += 1024) {
+            if (bub_r[b] >= lb_r) ++local_surv;
+        }
+        reduce_sum_1024(local_surv);
+        if (tid == 0) s_tot = warp_cnt[31];
+        __syncthreads();
+        const uint32_t surv_cnt = s_tot;
+
+        if (surv_cnt > 0u && surv_cnt <= static_cast<uint32_t>(cap_r)) {
+            // Fast certified-exact path: select ALL surviving blocks!
+            for (int b = tid; b < nb; b += 1024) {
+                if (bub_r[b] >= lb_r) s_masks[b] |= rbit;
+            }
+            __syncthreads();
+            continue;
+        }
+
+        // Overflow (surv_cnt > cap_r) or degenerate (surv_cnt == 0):
+        // Select exact top-K blocks by score via 4-pass 8-bit radix select (never drops high-ID winners!)
+        const bool only_surv = (surv_cnt > 0u);
+        const int k_bub  = (!only_surv || cap_r <= 4) ? 0 : (cap_r >> 2);
+        const int k_bmax = cap_r - k_bub;
+
+        auto radix_pick = [&](const float* score_r, int pick_k, bool skip_already_picked) {
+            if (pick_k <= 0) return;
+            uint32_t prefix = 0u;
+            uint32_t mask   = 0u;
+            uint32_t rem    = static_cast<uint32_t>(pick_k);
+
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                if (tid < 256) hist[tid] = 0u;
+                __syncthreads();
+                for (int b = tid; b < nb; b += 1024) {
+                    const bool elig = (!only_surv || (bub_r[b] >= lb_r)) &&
+                                      (!skip_already_picked || ((s_masks[b] & rbit) == 0u));
+                    if (elig) {
+                        const float sv = score_r[b];
+                        const uint32_t key = head_f32_to_ordered(isnan(sv) ? -INFINITY : sv);
+                        if ((key & mask) == prefix) {
+                            atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
+                        }
+                    }
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    uint32_t acc = 0u;
+                    uint32_t chosen = 0u;
+                    for (int bkt = 255; bkt >= 0; --bkt) {
+                        const uint32_t c = hist[bkt];
+                        if (acc + c >= rem) {
+                            chosen = static_cast<uint32_t>(bkt);
+                            break;
+                        }
+                        acc += c;
+                    }
+                    s_chosen = chosen;
+                    s_above  = acc;
+                }
+                __syncthreads();
+                prefix |= (s_chosen << shift);
+                mask   |= (0xFFu << shift);
+                rem    -= s_above;
+            }
+
+            const uint32_t tau = prefix;
+            if (tid == 0) s_tie_used = 0u;
+            __syncthreads();
+
+            for (int b0 = 0; b0 < nb; b0 += 1024) {
+                const int b = b0 + tid;
+                bool is_gt = false;
+                uint32_t is_eq = 0u;
+                if (b < nb) {
+                    const bool elig = (!only_surv || (bub_r[b] >= lb_r)) &&
+                                      (!skip_already_picked || ((s_masks[b] & rbit) == 0u));
+                    if (elig) {
+                        const float sv = score_r[b];
+                        const uint32_t key = head_f32_to_ordered(isnan(sv) ? -INFINITY : sv);
+                        if (key > tau) is_gt = true;
+                        else if (key == tau) is_eq = 1u;
+                    }
+                }
+                const uint32_t eq_off = reduce_sum_1024(is_eq);
+                if (b < nb && (is_gt || (is_eq && (s_tie_used + eq_off) < rem))) {
+                    s_masks[b] |= rbit;
+                }
+                __syncthreads();
+                if (tid == 0) s_tie_used += warp_cnt[31];
+                __syncthreads();
+            }
+        };
+
+        radix_pick(bmax_r, k_bmax, false);
+        if (k_bub > 0) radix_pick(bub_r, k_bub, true);
     }
+
+    // Compact all non-zero s_masks[0..nb-1] into uni_blocks[], uni_masks[], *uni_count.
+    // Since every row selected <= max_hot blocks, total <= min(nb, m * max_hot) is guaranteed!
+    const uint32_t total_cap = static_cast<uint32_t>(imin(nb, m * cap_r));
+    if (tid == 0) s_base = 0u;
     __syncthreads();
 
-    uint32_t pos = inc - local_cnt + (warp ? warp_cnt[warp - 1] : 0u);
-    const uint32_t total_cap = static_cast<uint32_t>(imin(nb, m * max_hot));
-    for (int j = 0; j < 4; ++j) {
-        const int b = tid * 4 + j;
-        if (b < nb && masks[j] != 0u) {
-            if (pos < total_cap) {
-                uni_blocks[pos] = static_cast<uint32_t>(b);
-                uni_masks[pos] = masks[j];
-            }
-            ++pos;
+    for (int b0 = 0; b0 < nb; b0 += 1024) {
+        const int b = b0 + tid;
+        const uint32_t msk = (b < nb) ? s_masks[b] : 0u;
+        const uint32_t active = (msk != 0u) ? 1u : 0u;
+        const uint32_t off = reduce_sum_1024(active);
+        const uint32_t pos = s_base + off;
+        if (active && pos < total_cap) {
+            uni_blocks[pos] = static_cast<uint32_t>(b);
+            uni_masks[pos]  = msk;
         }
+        __syncthreads();
+        if (tid == 0) s_base += warp_cnt[31];
+        __syncthreads();
     }
+
     if (tid == 0) {
-        const uint32_t tot = warp_cnt[31];
+        const uint32_t tot = s_base;
         *uni_count = (tot < total_cap) ? tot : total_cap;
     }
     pdl_launch();
-    (void)bmax; (void)min_hot;
+    (void)min_hot;
 }
 
 // ============================================================================
@@ -991,7 +1107,8 @@ int32_t q4_head_screen_and_rescore(const Q4HeadScreenDesc* d, Q4Stream stream) {
     }
     if (rc != Q4_OK) return rc;
 
-    rc = launch_kernel(k_head_select_compact, dim3(1), dim3(1024), 0, stream, d->flags,
+    const size_t smem_sel = static_cast<size_t>(nb) * sizeof(uint32_t);
+    rc = launch_kernel(k_head_select_compact, dim3(1), dim3(1024), smem_sel, stream, d->flags,
                        static_cast<const float*>(d->bmax), static_cast<const float*>(d->bub),
                        static_cast<const float*>(d->row_lb),
                        static_cast<uint32_t*>(d->uni_blocks), static_cast<uint32_t*>(d->uni_masks),
