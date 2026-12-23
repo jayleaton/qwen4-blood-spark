@@ -78,7 +78,8 @@ priv struct EngineBundle {
     pub precision: spec.DrafterPrecision
 }
 
-priv fn map_model_err(e: model.Error) -> spec.Error {
+priv fn log_and_map_model_err(ctx: str, e: model.Error) -> spec.Error needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("serve_err[${ctx}]: ${e}")
     match e {
         .InvalidSlot { .. } => spec.Error.SlotOutOfRange,
         .InvalidArgument { .. } => spec.Error.InvalidArgument,
@@ -90,14 +91,14 @@ priv fn map_model_err(e: model.Error) -> spec.Error {
 priv layer LiveTargetAndDrafter(
     bundle: std.sync.Shared<std.sync.Mutex<EngineBundle>>,
     prec: spec.DrafterPrecision,
-): spec.TargetModel, spec.DrafterModel needs { cuda_ffi.Cuda } {
+): spec.TargetModel, spec.DrafterModel needs { cuda_ffi.Cuda, std.sys.Stdio } {
     fn prefill_chunk(slot_id: u32, tokens: [u32], kv_offset: u64) -> u32 fails { spec.Error } {
         let res = std.sync.Shared.with_mutex<EngineBundle, Result<u32, model.Error>>(bundle, |mut b: EngineBundle| -> Result<u32, model.Error> {
             try b.engine.prefill_range(slot_id, tokens, kv_offset)
         })
         match res {
             .Ok(v) => v,
-            .Err(e) => fail map_model_err(e),
+            .Err(e) => fail log_and_map_model_err("prefill_chunk", e),
         }
     }
 
@@ -122,7 +123,7 @@ priv layer LiveTargetAndDrafter(
             .Ok(tmp) => {
                 for i in 0u64..n_out { argmax_out[i] = tmp[i] }
             }
-            .Err(e) => fail map_model_err(e),
+            .Err(e) => fail log_and_map_model_err("verify_batch", e),
         }
     }
 
@@ -132,7 +133,7 @@ priv layer LiveTargetAndDrafter(
         })
         match res {
             .Ok(_) => {},
-            .Err(e) => fail map_model_err(e),
+            .Err(e) => fail log_and_map_model_err("commit_gdn", e),
         }
     }
 
@@ -142,7 +143,7 @@ priv layer LiveTargetAndDrafter(
         })
         match res {
             .Ok(_) => {},
-            .Err(e) => fail map_model_err(e),
+            .Err(e) => fail log_and_map_model_err("rollback_gdn", e),
         }
     }
 
@@ -179,7 +180,7 @@ priv layer LiveTargetAndDrafter(
                 }
                 k
             }
-            .Err(e) => fail map_model_err(e),
+            .Err(e) => fail log_and_map_model_err("draft_dflash2", e),
         }
     }
 
@@ -198,7 +199,7 @@ priv layer LiveTargetAndDrafter(
                 if k > 0u32 { draft_out[0] = tok }
                 k
             }
-            .Err(e) => fail map_model_err(e),
+            .Err(e) => fail log_and_map_model_err("draft_mtp", e),
         }
     }
 
@@ -211,7 +212,7 @@ priv layer Qwen4InferenceEngine(
     tok: tokenizer.Tokenizer,
     bundle: std.sync.Shared<std.sync.Mutex<EngineBundle>>,
     prec: spec.DrafterPrecision,
-): server.InferenceEngine needs { cuda_ffi.Cuda } {
+): server.InferenceEngine needs { cuda_ffi.Cuda, std.sys.Stdio } {
     fn model_id() -> str { model_name.clone() }
     fn health_ready() -> bool { true }
 
@@ -233,14 +234,9 @@ priv layer Qwen4InferenceEngine(
             ignore_eos: req.ignore_eos,
             draft_enabled: req.draft,
         }
-        let t0: u64 = std.perf.now_ns()
-        let out: server.GenerationOutcome = provide { LiveTargetAndDrafter(bundle, prec) } {
-            server.run_tokens_via_scheduler(tok, prompt_ids.view_of(), params, model_name, starts_in_thinking)?
-        }
-        let elapsed_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
-        server.GenerationOutcome {
-            decode_ms: elapsed_ms,
-            ..move out
+        let sched_cfg = spec.SchedulerConfig { enable_mtp: false }
+        provide { LiveTargetAndDrafter(bundle, prec) } {
+            server.run_tokens_via_scheduler_with_config(tok, prompt_ids.view_of(), params, model_name, starts_in_thinking, sched_cfg)?
         }
     }
 
@@ -257,14 +253,9 @@ priv layer Qwen4InferenceEngine(
             ignore_eos: req.ignore_eos,
             draft_enabled: req.draft,
         }
-        let t0: u64 = std.perf.now_ns()
-        let out: server.GenerationOutcome = provide { LiveTargetAndDrafter(bundle, prec) } {
-            server.run_tokens_via_scheduler(tok, prompt_ids.view_of(), params, model_name, false)?
-        }
-        let elapsed_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
-        server.GenerationOutcome {
-            decode_ms: elapsed_ms,
-            ..move out
+        let sched_cfg = spec.SchedulerConfig { enable_mtp: false }
+        provide { LiveTargetAndDrafter(bundle, prec) } {
+            server.run_tokens_via_scheduler_with_config(tok, prompt_ids.view_of(), params, model_name, false, sched_cfg)?
         }
     }
 
@@ -277,7 +268,10 @@ priv layer Qwen4InferenceEngine(
         )
         let entries: Vec<model.TeacherForceEntry> = match res {
             .Ok(v) => move v,
-            .Err(_) => fail server.Error.EngineFailure,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("serve_err[teacher_force]: ${e}")
+                fail server.Error.EngineFailure
+            }
         }
         let rows: Vec<server.TeacherForceRow> = Vec.with_capacity<server.TeacherForceRow>(entries.len())
         for i in 0u64..entries.len() {
@@ -293,7 +287,7 @@ priv layer Qwen4InferenceEngine(
 }
 
 /// Runs one in-process HTTP request dispatch against a freshly initialized mock engine bundle (for unit testing).
-pub fn run_serve_inprocess_smoke() -> bool needs { cuda_ffi.Cuda, std.sys.Fs } fails { server.Error } {
+pub fn run_serve_inprocess_smoke() -> bool needs { cuda_ffi.Cuda, std.sys.Fs, std.sys.Stdio } fails { server.Error } {
     let tok = load_tokenizer_for_serve(.None)?
     let model_cfg = weights.Qwen4Config.qwen4_35b_a3b()
     let eng_cfg = model.EngineConfig.compact_test()

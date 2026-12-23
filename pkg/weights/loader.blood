@@ -125,6 +125,39 @@ priv fn ShardPool.upload_tensor(mut pool: ShardPool, name: str) -> (cuda_ffi.Dev
     (dp, meta)
 }
 
+priv fn ShardPool.upload_f16_plus_bias_to_f32(mut pool: ShardPool, name: str, bias: f32) -> (cuda_ffi.DevPtr, TensorMeta) needs { cuda_ffi.Cuda } fails { Error } {
+    let .Some((si, meta)) = pool.find(name) else {
+        fail Error.MissingTensor { name: name.clone() }
+    }
+    let count = meta.byte_len / 2u64
+    let dp = pool.alloc_dev(count * 4u64)?
+    let hptr = pool.shards[si].host_ptr_for(meta)
+    try { cuda_ffi.Cuda.upload_f16_plus_bias_to_f32(dp, hptr, count, bias)? } catch { e => fail from_cuda(move e) }
+    (dp, meta)
+}
+
+priv fn ShardPool.upload_bf16_plus_bias_to_bf16(mut pool: ShardPool, name: str, bias: f32) -> (cuda_ffi.DevPtr, TensorMeta) needs { cuda_ffi.Cuda } fails { Error } {
+    let .Some((si, meta)) = pool.find(name) else {
+        fail Error.MissingTensor { name: name.clone() }
+    }
+    let count = meta.byte_len / 2u64
+    let dp = pool.alloc_dev(meta.byte_len)?
+    let hptr = pool.shards[si].host_ptr_for(meta)
+    try { cuda_ffi.Cuda.upload_bf16_plus_bias_to_bf16(dp, hptr, count, bias)? } catch { e => fail from_cuda(move e) }
+    (dp, meta)
+}
+
+priv fn ShardPool.upload_bf16_to_f32(mut pool: ShardPool, name: str) -> (cuda_ffi.DevPtr, TensorMeta) needs { cuda_ffi.Cuda } fails { Error } {
+    let .Some((si, meta)) = pool.find(name) else {
+        fail Error.MissingTensor { name: name.clone() }
+    }
+    let count = meta.byte_len / 2u64
+    let dp = pool.alloc_dev(count * 4u64)?
+    let hptr = pool.shards[si].host_ptr_for(meta)
+    try { cuda_ffi.Cuda.upload_bf16_to_f32(dp, hptr, count)? } catch { e => fail from_cuda(move e) }
+    (dp, meta)
+}
+
 priv fn ShardPool.read_i32_scalar(pool: ShardPool, name: str) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
     let .Some((si, meta)) = pool.find(name) else {
         return 1u32
@@ -159,6 +192,7 @@ priv fn ShardPool.load_mxfp8_tiled_pair(
     mut pool: ShardPool,
     name_a: str,
     name_b_opt: Option<str>,
+    scale: f32,
     options: LoadOptions,
 ) -> cuda_ffi.Mxfp8MatDesc needs { cuda_ffi.Cuda } fails { Error } {
     let .Some((si_a, meta_a)) = pool.find(name_a) else {
@@ -194,7 +228,7 @@ priv fn ShardPool.load_mxfp8_tiled_pair(
     let codes = pool.alloc_dev(fp8_bytes)?
     let scales = pool.alloc_dev(sc_bytes)?
     try {
-        cuda_ffi.Cuda.host_f16_to_mxfp8_tiled(host_a, rows_a, host_b, rows_b, k, codes, scales, pool.stream)?
+        cuda_ffi.Cuda.host_f16_to_mxfp8_tiled_scaled(host_a, rows_a, host_b, rows_b, k, scale, codes, scales, pool.stream)?
     } catch {
         e => fail from_cuda(move e)
     }
@@ -202,10 +236,13 @@ priv fn ShardPool.load_mxfp8_tiled_pair(
 }
 
 priv fn ShardPool.load_hc(mut pool: ShardPool, prefix: str, has_inject: bool, config: Qwen4Config, options: LoadOptions) -> cuda_ffi.HcWeightsDesc needs { cuda_ffi.Cuda } fails { Error } {
-    let (hc_norm, _) = pool.upload_tensor("${prefix}.hc_norm.weight")?
+    // Qwen4 GatedResidual hc_norm is F16 with constant_bias=1.0; convert once to F32 (1.0 + w)
+    let (hc_norm, _) = pool.upload_f16_plus_bias_to_f32("${prefix}.hc_norm.weight", 1.0f32)?
     let inj_opt: Option<str> = if has_inject { .Some("${prefix}.block_inject_weight.weight") } else { .None }
-    let down = pool.load_mxfp8_tiled_pair("${prefix}.input_mix_weight_down.weight", inj_opt, options)?
-    let up = pool.load_mxfp8_tiled_pair("${prefix}.input_mix_weight_up.weight", .None, options)?
+    // Fold 1/hc_count (0.25) into down + block_inject MXFP8 weights so q4_hc_mxfp8_down_act computes exact Qwen4 down & inject!
+    let inv_hc: f32 = 1.0f32 / config.hc_count.to_f32()
+    let down = pool.load_mxfp8_tiled_pair("${prefix}.input_mix_weight_down.weight", inj_opt, inv_hc, options)?
+    let up = pool.load_mxfp8_tiled_pair("${prefix}.input_mix_weight_up.weight", .None, 1.0f32, options)?
     let inj_raw: u64 = if has_inject {
         let (ip, _) = pool.upload_tensor("${prefix}.block_inject_weight.weight")?
         ip.raw
@@ -303,8 +340,8 @@ priv fn ShardPool.load_layer(mut pool: ShardPool, lp: str, layer_idx: u32, is_fu
         let v_proj = pool.load_exl3("${lp}.self_attn.v_proj")?
         let o_proj = pool.load_exl3("${lp}.self_attn.o_proj")?
         let index_qk_proj = pool.load_exl3("${lp}.self_attn.indexer.index_qk_proj")?
-        let (q_norm, _) = pool.upload_tensor("${lp}.self_attn.q_norm.weight")?
-        let (k_norm, _) = pool.upload_tensor("${lp}.self_attn.k_norm.weight")?
+        let (q_norm, _) = pool.upload_bf16_plus_bias_to_bf16("${lp}.self_attn.q_norm.weight", 1.0f32)?
+        let (k_norm, _) = pool.upload_bf16_plus_bias_to_bf16("${lp}.self_attn.k_norm.weight", 1.0f32)?
         let (idx_q_norm, _) = pool.upload_tensor("${lp}.self_attn.indexer.q_layernorm.weight")?
         let (idx_k_norm, _) = pool.upload_tensor("${lp}.self_attn.indexer.k_layernorm.weight")?
         LayerAttnWeights.Full(FullAttnLayerWeights { q_proj, k_proj, v_proj, o_proj, index_qk_proj, q_norm, k_norm, idx_q_norm, idx_k_norm })
@@ -315,8 +352,8 @@ priv fn ShardPool.load_layer(mut pool: ShardPool, lp: str, layer_idx: u32, is_fu
         let (in_proj_a, _) = pool.upload_tensor("${lp}.linear_attn.in_proj_a.weight")?
         let (in_proj_b, _) = pool.upload_tensor("${lp}.linear_attn.in_proj_b.weight")?
         let (conv1d, _) = pool.upload_tensor("${lp}.linear_attn.conv1d.weight")?
-        let (a_log, _) = pool.upload_tensor("${lp}.linear_attn.A_log")?
-        let (dt_bias, _) = pool.upload_tensor("${lp}.linear_attn.dt_bias")?
+        let (a_log, _) = pool.upload_bf16_to_f32("${lp}.linear_attn.A_log")?
+        let (dt_bias, _) = pool.upload_bf16_to_f32("${lp}.linear_attn.dt_bias")?
         let (norm, _) = pool.upload_tensor("${lp}.linear_attn.norm.weight")?
         LayerAttnWeights.Gdn(GdnLayerWeights { in_proj_qkv, in_proj_z, out_proj, in_proj_a, in_proj_b, conv1d, a_log, dt_bias, norm })
     }
@@ -325,9 +362,9 @@ priv fn ShardPool.load_layer(mut pool: ShardPool, lp: str, layer_idx: u32, is_fu
         let (conv1d, _) = pool.upload_tensor("${lp}.ple.conv1d.weight")?
         let (key_proj, _) = pool.upload_tensor("${lp}.ple.key_proj.weight")?
         let (value_proj, _) = pool.upload_tensor("${lp}.ple.value_proj.weight")?
-        let (norm_conv, _) = pool.upload_tensor("${lp}.ple.norm_conv.weight")?
-        let (norm_key, _) = pool.upload_tensor("${lp}.ple.norm_key.weight")?
-        let (norm_query, _) = pool.upload_tensor("${lp}.ple.norm_query.weight")?
+        let (norm_conv, _) = pool.upload_bf16_plus_bias_to_bf16("${lp}.ple.norm_conv.weight", 1.0f32)?
+        let (norm_key, _) = pool.upload_bf16_plus_bias_to_bf16("${lp}.ple.norm_key.weight", 1.0f32)?
+        let (norm_query, _) = pool.upload_bf16_plus_bias_to_bf16("${lp}.ple.norm_query.weight", 1.0f32)?
         .Some(PleProjWeights { conv1d, key_proj, value_proj, norm_conv, norm_key, norm_query })
     } else {
         .None

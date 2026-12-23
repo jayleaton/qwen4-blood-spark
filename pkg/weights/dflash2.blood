@@ -1,34 +1,35 @@
 /// DFlash2 5-layer speculative drafter weight loader (`model.safetensors`, 81 BF16 tensors).
-/// Supports native BF16 (`precision_bits == 0`) plus load-time quantized precision modes (`4`/`8`)
-/// and synthetic GPU allocation for CPU/mock bring-up tests.
+/// Quantizes all 51 linear projections at load time into tiled SM121a MXFP8 (`[ceil(N/64), K/64, 64, 64]`
+/// E4M3 + UE8M0 scales) for fast coalesced GB10 decode (~1.1 ms/pass) while keeping norms, conv bases,
+/// and candidate selector codebooks in native BF16.
 namespace weights
 
 @derive(Eq)
 pub struct Dflash2LayerWeights {
     pub input_ln: cuda_ffi.DevPtr
     pub post_ln: cuda_ffi.DevPtr
-    pub q_proj: cuda_ffi.DevPtr
-    pub k_proj: cuda_ffi.DevPtr
-    pub v_proj: cuda_ffi.DevPtr
-    pub o_proj: cuda_ffi.DevPtr
+    pub q_proj: cuda_ffi.Mxfp8MatDesc
+    pub k_proj: cuda_ffi.Mxfp8MatDesc
+    pub v_proj: cuda_ffi.Mxfp8MatDesc
+    pub o_proj: cuda_ffi.Mxfp8MatDesc
     pub q_norm: cuda_ffi.DevPtr
     pub k_norm: cuda_ffi.DevPtr
-    pub gate_proj: cuda_ffi.DevPtr
-    pub up_proj: cuda_ffi.DevPtr
-    pub down_proj: cuda_ffi.DevPtr
+    pub gate_proj: cuda_ffi.Mxfp8MatDesc
+    pub up_proj: cuda_ffi.Mxfp8MatDesc
+    pub down_proj: cuda_ffi.Mxfp8MatDesc
     pub attn_conv_base: cuda_ffi.DevPtr
-    pub attn_conv_proj: cuda_ffi.DevPtr
+    pub attn_conv_proj: cuda_ffi.Mxfp8MatDesc
     pub mlp_conv_base: cuda_ffi.DevPtr
-    pub mlp_conv_proj: cuda_ffi.DevPtr
+    pub mlp_conv_proj: cuda_ffi.Mxfp8MatDesc
 }
 
 pub struct Dflash2Weights {
     pub config: Dflash2Config
     pub precision_bits: u32
-    pub fc_w: cuda_ffi.DevPtr
+    pub fc_w: cuda_ffi.Mxfp8MatDesc
     pub hidden_norm: cuda_ffi.DevPtr
     pub final_norm: cuda_ffi.DevPtr
-    pub cand_hidden_proj: cuda_ffi.DevPtr
+    pub cand_hidden_proj: cuda_ffi.Mxfp8MatDesc
     pub cand_pred_codebook: cuda_ffi.DevPtr
     pub cand_succ_codebook: cuda_ffi.DevPtr
     pub layers: Vec<Dflash2LayerWeights>
@@ -54,7 +55,51 @@ priv fn df_upload(
     dp
 }
 
-/// Loads all 81 tensors of `Qwen4-35B-A3B-Dflash2/model.safetensors` onto GPU memory.
+priv fn df_upload_mxfp8(
+    sf: SafetensorsFile,
+    name: str,
+    stream: cuda_ffi.StreamHandle,
+    mut allocs: Vec<u64>,
+    mut total_bytes: u64,
+) -> cuda_ffi.Mxfp8MatDesc needs { cuda_ffi.Cuda } fails { Error } {
+    let meta = try { sf.tensors.get(name)? } catch {
+        std.NotFound { .. } => fail Error.MissingTensor { name: name.clone() },
+    }
+    if meta.shape.len() != 2u64 {
+        fail Error.InvalidFormat { msg: "expected 2D DFlash2 matrix ${name}" }
+    }
+    let rows = meta.shape[0]
+    let k = meta.shape[1]
+    if k == 0u64 || (k & 63u64) != 0u64 {
+        fail Error.InvalidFormat { msg: "DFlash2 matrix ${name} K=${k} not divisible by 64" }
+    }
+    let n_tiles = (rows + 63u64) / 64u64
+    let k_tiles = k / 64u64
+    let fp8_bytes = n_tiles * k_tiles * 4096u64
+    let sc_bytes = n_tiles * k_tiles * 128u64
+    let dp_fp8 = try { cuda_ffi.Cuda.mem_alloc(fp8_bytes)? } catch { e => fail from_cuda(move e) }
+    allocs.push(dp_fp8.raw)
+    total_bytes += fp8_bytes
+    let dp_sc = try { cuda_ffi.Cuda.mem_alloc(sc_bytes)? } catch { e => fail from_cuda(move e) }
+    allocs.push(dp_sc.raw)
+    total_bytes += sc_bytes
+    let hptr = sf.host_ptr_for(meta)
+    try {
+        cuda_ffi.Cuda.host_bf16_to_mxfp8_tiled(hptr, rows.to_u32(), k.to_u32(), dp_fp8, dp_sc, stream)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+    cuda_ffi.Mxfp8MatDesc {
+        codes: dp_fp8.raw,
+        scales: dp_sc.raw,
+        k: k.to_u32(),
+        n: rows.to_u32(),
+        flags: 0u32,
+    }
+}
+
+/// Loads all 81 tensors of `Qwen4-35B-A3B-Dflash2/model.safetensors` onto GPU memory,
+/// quantizing all 51 linear projections to tiled MXFP8.
 pub fn Dflash2Weights.load_from_dir(
     drafter_dir: str,
     precision_bits: u32,
@@ -67,10 +112,10 @@ pub fn Dflash2Weights.load_from_dir(
     let allocs: Vec<u64> = []
     let total_bytes: u64 = 0u64
 
-    let fc_w = df_upload(sf, "fc.weight", stream, mut allocs, mut total_bytes)?
+    let fc_w = df_upload_mxfp8(sf, "fc.weight", stream, mut allocs, mut total_bytes)?
     let hidden_norm = df_upload(sf, "hidden_norm.weight", stream, mut allocs, mut total_bytes)?
     let final_norm = df_upload(sf, "norm.weight", stream, mut allocs, mut total_bytes)?
-    let cand_hidden_proj = df_upload(sf, "candidate_selector.hidden_projection.weight", stream, mut allocs, mut total_bytes)?
+    let cand_hidden_proj = df_upload_mxfp8(sf, "candidate_selector.hidden_projection.weight", stream, mut allocs, mut total_bytes)?
     let cand_pred_codebook = df_upload(sf, "candidate_selector.predecessor_codebook", stream, mut allocs, mut total_bytes)?
     let cand_succ_codebook = df_upload(sf, "candidate_selector.successor_codebook", stream, mut allocs, mut total_bytes)?
 
@@ -79,19 +124,19 @@ pub fn Dflash2Weights.load_from_dir(
         let p = "layers.${l}"
         let input_ln = df_upload(sf, "${p}.input_layernorm.weight", stream, mut allocs, mut total_bytes)?
         let post_ln = df_upload(sf, "${p}.post_attention_layernorm.weight", stream, mut allocs, mut total_bytes)?
-        let q_proj = df_upload(sf, "${p}.self_attn.q_proj.weight", stream, mut allocs, mut total_bytes)?
-        let k_proj = df_upload(sf, "${p}.self_attn.k_proj.weight", stream, mut allocs, mut total_bytes)?
-        let v_proj = df_upload(sf, "${p}.self_attn.v_proj.weight", stream, mut allocs, mut total_bytes)?
-        let o_proj = df_upload(sf, "${p}.self_attn.o_proj.weight", stream, mut allocs, mut total_bytes)?
+        let q_proj = df_upload_mxfp8(sf, "${p}.self_attn.q_proj.weight", stream, mut allocs, mut total_bytes)?
+        let k_proj = df_upload_mxfp8(sf, "${p}.self_attn.k_proj.weight", stream, mut allocs, mut total_bytes)?
+        let v_proj = df_upload_mxfp8(sf, "${p}.self_attn.v_proj.weight", stream, mut allocs, mut total_bytes)?
+        let o_proj = df_upload_mxfp8(sf, "${p}.self_attn.o_proj.weight", stream, mut allocs, mut total_bytes)?
         let q_norm = df_upload(sf, "${p}.self_attn.q_norm.weight", stream, mut allocs, mut total_bytes)?
         let k_norm = df_upload(sf, "${p}.self_attn.k_norm.weight", stream, mut allocs, mut total_bytes)?
-        let gate_proj = df_upload(sf, "${p}.mlp.gate_proj.weight", stream, mut allocs, mut total_bytes)?
-        let up_proj = df_upload(sf, "${p}.mlp.up_proj.weight", stream, mut allocs, mut total_bytes)?
-        let down_proj = df_upload(sf, "${p}.mlp.down_proj.weight", stream, mut allocs, mut total_bytes)?
+        let gate_proj = df_upload_mxfp8(sf, "${p}.mlp.gate_proj.weight", stream, mut allocs, mut total_bytes)?
+        let up_proj = df_upload_mxfp8(sf, "${p}.mlp.up_proj.weight", stream, mut allocs, mut total_bytes)?
+        let down_proj = df_upload_mxfp8(sf, "${p}.mlp.down_proj.weight", stream, mut allocs, mut total_bytes)?
         let attn_conv_base = df_upload(sf, "${p}.attention_conv.base_kernel", stream, mut allocs, mut total_bytes)?
-        let attn_conv_proj = df_upload(sf, "${p}.attention_conv.kernel_projection.weight", stream, mut allocs, mut total_bytes)?
+        let attn_conv_proj = df_upload_mxfp8(sf, "${p}.attention_conv.kernel_projection.weight", stream, mut allocs, mut total_bytes)?
         let mlp_conv_base = df_upload(sf, "${p}.mlp_conv.base_kernel", stream, mut allocs, mut total_bytes)?
-        let mlp_conv_proj = df_upload(sf, "${p}.mlp_conv.kernel_projection.weight", stream, mut allocs, mut total_bytes)?
+        let mlp_conv_proj = df_upload_mxfp8(sf, "${p}.mlp_conv.kernel_projection.weight", stream, mut allocs, mut total_bytes)?
         layers.push(Dflash2LayerWeights {
             input_ln,
             post_ln,
@@ -129,39 +174,53 @@ pub fn Dflash2Weights.load_from_dir(
     }
 }
 
+priv fn synth_mx(p: cuda_ffi.DevPtr, n: u32, k: u32) -> cuda_ffi.Mxfp8MatDesc {
+    cuda_ffi.Mxfp8MatDesc {
+        codes: p.raw,
+        scales: p.offset(128u64).raw,
+        k,
+        n,
+        flags: 0u32,
+    }
+}
+
 /// Allocates a compact synthetic 5-layer DFlash2 drafter for `cuda_ffi.Mock` / CPU bring-up.
 pub fn Dflash2Weights.alloc_synthetic(config: Dflash2Config, precision_bits: u32) -> Dflash2Weights needs { cuda_ffi.Cuda } fails { Error } {
     let base = try { cuda_ffi.Cuda.mem_alloc(65536u64)? } catch { e => fail from_cuda(move e) }
     let allocs: Vec<u64> = []
     allocs.push(base.raw)
+    let d = config.hidden_size
+    let q_w = config.num_attention_heads * config.head_dim
+    let kv_w = config.num_key_value_heads * config.head_dim
+    let dyn_w = (d / 16u32) * 4u32
     let layers: Vec<Dflash2LayerWeights> = []
     for i in 0u32..config.num_hidden_layers {
         let p = base.offset(4096u64 + i.to_u64() * 512u64)
         layers.push(Dflash2LayerWeights {
             input_ln: p,
             post_ln: p,
-            q_proj: p,
-            k_proj: p,
-            v_proj: p,
-            o_proj: p,
+            q_proj: synth_mx(p, q_w, d),
+            k_proj: synth_mx(p, kv_w, d),
+            v_proj: synth_mx(p, kv_w, d),
+            o_proj: synth_mx(p, d, q_w),
             q_norm: p,
             k_norm: p,
-            gate_proj: p,
-            up_proj: p,
-            down_proj: p,
+            gate_proj: synth_mx(p, 6144u32, d),
+            up_proj: synth_mx(p, 6144u32, d),
+            down_proj: synth_mx(p, d, 6144u32),
             attn_conv_base: p,
-            attn_conv_proj: p,
+            attn_conv_proj: synth_mx(p, dyn_w, d),
             mlp_conv_base: p,
-            mlp_conv_proj: p,
+            mlp_conv_proj: synth_mx(p, dyn_w, d),
         })
     }
     Dflash2Weights {
         config: config.clone(),
         precision_bits,
-        fc_w: base,
+        fc_w: synth_mx(base, d, d * 5u32),
         hidden_norm: base.offset(256u64),
         final_norm: base.offset(512u64),
-        cand_hidden_proj: base.offset(768u64),
+        cand_hidden_proj: synth_mx(base.offset(768u64), config.selector_rank, d),
         cand_pred_codebook: base.offset(1024u64),
         cand_succ_codebook: base.offset(2048u64),
         layers,

@@ -56,6 +56,18 @@ pub service Cuda {
         host_f16_b: u64, rows_b: u32,
         k: u32, dst_fp8: DevPtr, dst_sc: DevPtr, stream: StreamHandle,
     ) -> () fails { CudaError }
+    fn host_f16_to_mxfp8_tiled_scaled(
+        host_f16_a: u64, rows_a: u32,
+        host_f16_b: u64, rows_b: u32,
+        k: u32, scale: f32, dst_fp8: DevPtr, dst_sc: DevPtr, stream: StreamHandle,
+    ) -> () fails { CudaError }
+    fn host_bf16_to_mxfp8_tiled(
+        host_bf16: u64, rows: u32, k: u32,
+        dst_fp8: DevPtr, dst_sc: DevPtr, stream: StreamHandle,
+    ) -> () fails { CudaError }
+    fn upload_f16_plus_bias_to_f32(dst_f32: DevPtr, host_f16: u64, count: u64, bias: f32) -> () fails { CudaError }
+    fn upload_bf16_plus_bias_to_bf16(dst_bf16: DevPtr, host_bf16: u64, count: u64, bias: f32) -> () fails { CudaError }
+    fn upload_bf16_to_f32(dst_f32: DevPtr, host_bf16: u64, count: u64) -> () fails { CudaError }
 
     // Lane 2 libq4_kernels.so (ABI v1) entrypoints
     fn load_kernels(so_path: str) -> i32 fails { CudaError }
@@ -77,6 +89,30 @@ pub service Cuda {
     fn k_moe_decode(stream: StreamHandle, w: MoeWeightsDesc, x_bf16: DevPtr, y_bf16: DevPtr, scratch: DevPtr, scratch_bytes: u64, m: u32, flags: u32) -> () fails { CudaError }
     fn k_head_screen_and_rescore(stream: StreamHandle, head: HeadScreenDesc, x_bf16: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, logits_opt: DevPtr, head_scratch: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
     fn k_argmax_bf16(stream: StreamHandle, logits_bf16: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, m: u32, v: u32, flags: u32) -> () fails { CudaError }
+    fn k_exl3_dense_decode_typed(stream: StreamHandle, w: Exl3MatDesc, x_bf16: DevPtr, y_out: DevPtr, split_z: DevPtr, counters: DevPtr, m: u32, y_dtype: i32, flags: u32) -> () fails { CudaError }
+    fn k_exl3_prefill_linear(stream: StreamHandle, w: Exl3MatDesc, x_bf16: DevPtr, y_bf16: DevPtr, mxfp8_ws: DevPtr, mxfp8_ws_bytes: u64, split_z: DevPtr, counters: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
+    fn g_embed_expand4(stream: StreamHandle, table_bf16: DevPtr, ids_i32: DevPtr, h_out_bf16: DevPtr, m: u32, d: u32, vocab: u32) -> () fails { CudaError }
+    fn g_hc_apply_inject(stream: StreamHandle, h_inout: DevPtr, y_in: DevPtr, inj_raw: DevPtr, m: u32, d: u32) -> () fails { CudaError }
+    fn g_hc_stream_mean(stream: StreamHandle, h_in: DevPtr, tap_out: DevPtr, m: u32, d: u32) -> () fails { CudaError }
+    fn g_f16_matvec_bf16(stream: StreamHandle, x_bf16: DevPtr, w_f16: DevPtr, y_bf16: DevPtr, m: u32, n: u32, k: u32) -> () fails { CudaError }
+    fn g_gdn_decode_sigmoid(stream: StreamHandle, qkv: DevPtr, z: DevPtr, a_proj: DevPtr, b_proj: DevPtr, conv_w: DevPtr, a_log: DevPtr, dt_bias: DevPtr, norm_w: DevPtr, conv_state: DevPtr, ssm_state: DevPtr, ssm_commit: DevPtr, y_out: DevPtr, m: u32, commit_len: u32, eps: f32, flags: u32) -> () fails { CudaError }
+    fn g_full_attn_qkv_prep(stream: StreamHandle, q_raw: DevPtr, k_in: DevPtr, v_in: DevPtr, q_nw: DevPtr, k_nw: DevPtr, positions: DevPtr, page_table: DevPtr, k_cache: DevPtr, v_cache: DevPtr, q_out: DevPtr, q_gate_out: DevPtr, m: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, rope_dim: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
+    fn g_attn_decode_gqa_dyn(stream: StreamHandle, q: DevPtr, q_gate: DevPtr, k_cache: DevPtr, v_cache: DevPtr, page_table: DevPtr, positions: DevPtr, y_out: DevPtr, m: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, scale: f32, flags: u32) -> () fails { CudaError }
+    fn g_kv_gather_paged(stream: StreamHandle, k_cache: DevPtr, v_cache: DevPtr, page_table: DevPtr, k_cont: DevPtr, v_cont: DevPtr, s_len: u32, page_size: u32, nkv: u32, hd: u32) -> () fails { CudaError }
+    fn g_ple_apply(stream: StreamHandle, h_inout: DevPtr, key_raw: DevPtr, val_in: DevPtr, norm_key: DevPtr, norm_query: DevPtr, norm_conv: DevPtr, conv_w_f16: DevPtr, conv_state: DevPtr, tmp_gated: DevPtr, tmp_normed: DevPtr, m: u32, d: u32, eps: f32) -> () fails { CudaError }
+    fn g_swiglu_mul(stream: StreamHandle, gate: DevPtr, up: DevPtr, out: DevPtr, n_elems: u32) -> () fails { CudaError }
+    fn g_gdn_state_replay(stream: StreamHandle, qkv: DevPtr, a_proj: DevPtr, b_proj: DevPtr, conv_w: DevPtr, a_log: DevPtr, dt_bias: DevPtr, conv_state: DevPtr, ssm_state: DevPtr, rows: u32, flags: u32) -> () fails { CudaError }
+    fn g_ple_conv_replay(stream: StreamHandle, gated_key: DevPtr, conv_state: DevPtr, rows: u32, ch: u32) -> () fails { CudaError }
+    fn g_embed_bf16(stream: StreamHandle, table_bf16: DevPtr, ids_i32: DevPtr, out_bf16: DevPtr, m: u32, d: u32, vocab: u32) -> () fails { CudaError }
+    fn g_bf16_gemm(stream: StreamHandle, x_bf16: DevPtr, w_bf16: DevPtr, y_bf16: DevPtr, m: u32, n: u32, k: u32) -> () fails { CudaError }
+    fn g_dflash2_concat_taps(stream: StreamHandle, t0: DevPtr, t1: DevPtr, t2: DevPtr, t3: DevPtr, t4: DevPtr, out: DevPtr, m: u32, d: u32) -> () fails { CudaError }
+    fn g_dflash2_dyn_conv(stream: StreamHandle, x: DevPtr, dyn: DevPtr, base_kernel: DevPtr, residual: DevPtr, out: DevPtr, rows: u32, d: u32, group: u32, branch: u32, block_rows: u32) -> () fails { CudaError }
+    fn g_dflash2_qk_norm_rope(stream: StreamHandle, norm_w: DevPtr, x_inout: DevPtr, m: u32, n_heads: u32, hd: u32, start_pos: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
+    fn g_dflash2_ring_scatter(stream: StreamHandle, k_in: DevPtr, v_in: DevPtr, ring_k: DevPtr, ring_v: DevPtr, m: u32, kv_width: u32, start_pos: u32, ring_rows: u32) -> () fails { CudaError }
+    fn g_dflash2_block_attn(stream: StreamHandle, q: DevPtr, kb: DevPtr, vb: DevPtr, ring_k: DevPtr, ring_v: DevPtr, out: DevPtr, block_rows: u32, nq: u32, nkv: u32, hd: u32, ring_begin: u32, ring_end: u32, ring_rows: u32, window: u32, scale: f32) -> () fails { CudaError }
+    fn g_dflash2_selector_walk(stream: StreamHandle, head: HeadScreenDesc, x_bf16: DevPtr, gate_bf16: DevPtr, pred_cb_bf16: DevPtr, succ_cb_bf16: DevPtr, head_scratch: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, anchor_token: u32, rows: u32, rank: u32, flags: u32) -> () fails { CudaError }
+    fn g_mxfp8_gemm(stream: StreamHandle, x_bf16: DevPtr, w: Mxfp8MatDesc, y_bf16: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
+    fn g_kl_row_stats(stream: StreamHandle, logits_f32: DevPtr, ref_top_ix: DevPtr, ref_top_lp: DevPtr, ref_residual: DevPtr, out_kl: DevPtr, out_argmax: DevPtr, m: u32, v: u32, k_ref: u32) -> () fails { CudaError }
 }
 
 priv fn check_drv(rc: i32, op: str) -> () fails { CudaError } {
@@ -286,6 +322,33 @@ pub layer Live: Cuda needs { Sys } {
         check_drv(Sys.host_f16_to_mxfp8_tiled(host_f16_a, rows_a, host_f16_b, rows_b, k, dst_fp8.raw, dst_sc.raw, stream.raw), "host_f16_to_mxfp8_tiled")?
     }
 
+    fn host_f16_to_mxfp8_tiled_scaled(
+        host_f16_a: u64, rows_a: u32,
+        host_f16_b: u64, rows_b: u32,
+        k: u32, scale: f32, dst_fp8: DevPtr, dst_sc: DevPtr, stream: StreamHandle,
+    ) -> () fails { CudaError } {
+        check_drv(Sys.host_f16_to_mxfp8_tiled_scaled(host_f16_a, rows_a, host_f16_b, rows_b, k, scale, dst_fp8.raw, dst_sc.raw, stream.raw), "host_f16_to_mxfp8_tiled_scaled")?
+    }
+
+    fn host_bf16_to_mxfp8_tiled(
+        host_bf16: u64, rows: u32, k: u32,
+        dst_fp8: DevPtr, dst_sc: DevPtr, stream: StreamHandle,
+    ) -> () fails { CudaError } {
+        check_drv(Sys.host_bf16_to_mxfp8_tiled(host_bf16, rows, k, dst_fp8.raw, dst_sc.raw, stream.raw), "host_bf16_to_mxfp8_tiled")?
+    }
+
+    fn upload_f16_plus_bias_to_f32(dst_f32: DevPtr, host_f16: u64, count: u64, bias: f32) -> () fails { CudaError } {
+        check_drv(Sys.upload_f16_plus_bias_to_f32(dst_f32.raw, host_f16, count, bias), "upload_f16_plus_bias_to_f32")?
+    }
+
+    fn upload_bf16_plus_bias_to_bf16(dst_bf16: DevPtr, host_bf16: u64, count: u64, bias: f32) -> () fails { CudaError } {
+        check_drv(Sys.upload_bf16_plus_bias_to_bf16(dst_bf16.raw, host_bf16, count, bias), "upload_bf16_plus_bias_to_bf16")?
+    }
+
+    fn upload_bf16_to_f32(dst_f32: DevPtr, host_bf16: u64, count: u64) -> () fails { CudaError } {
+        check_drv(Sys.upload_bf16_to_f32(dst_f32.raw, host_bf16, count), "upload_bf16_to_f32")?
+    }
+
     fn load_kernels(so_path: str) -> i32 fails { CudaError } {
         let ver: i32 = 0i32
         check_drv(Sys.load_kernels(std.bytes.of_str(so_path), mut ver), "load_kernels")?
@@ -366,6 +429,102 @@ pub layer Live: Cuda needs { Sys } {
     fn k_argmax_bf16(stream: StreamHandle, logits_bf16: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, m: u32, v: u32, flags: u32) -> () fails { CudaError } {
         check_kern(Sys.k_argmax_bf16(stream.raw, logits_bf16.raw, out_tokens_i32.raw, out_scores_f32.raw, m, v, flags), "q4_argmax_bf16")?
     }
+
+    fn k_exl3_dense_decode_typed(stream: StreamHandle, w: Exl3MatDesc, x_bf16: DevPtr, y_out: DevPtr, split_z: DevPtr, counters: DevPtr, m: u32, y_dtype: i32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_exl3_dense_decode_typed(stream.raw, w, x_bf16.raw, y_out.raw, split_z.raw, counters.raw, m, y_dtype, flags), "q4_exl3_dense_decode_typed")?
+    }
+
+    fn k_exl3_prefill_linear(stream: StreamHandle, w: Exl3MatDesc, x_bf16: DevPtr, y_bf16: DevPtr, mxfp8_ws: DevPtr, mxfp8_ws_bytes: u64, split_z: DevPtr, counters: DevPtr, m: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_exl3_prefill_linear(stream.raw, w, x_bf16.raw, y_bf16.raw, mxfp8_ws.raw, mxfp8_ws_bytes, split_z.raw, counters.raw, m, flags), "q4_exl3_prefill_linear")?
+    }
+
+    fn g_embed_expand4(stream: StreamHandle, table_bf16: DevPtr, ids_i32: DevPtr, h_out_bf16: DevPtr, m: u32, d: u32, vocab: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_embed_expand4(stream.raw, table_bf16.raw, ids_i32.raw, h_out_bf16.raw, m, d, vocab), "q4g_embed_expand4")?
+    }
+
+    fn g_hc_apply_inject(stream: StreamHandle, h_inout: DevPtr, y_in: DevPtr, inj_raw: DevPtr, m: u32, d: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_hc_apply_inject(stream.raw, h_inout.raw, y_in.raw, inj_raw.raw, m, d), "q4g_hc_apply_inject")?
+    }
+
+    fn g_hc_stream_mean(stream: StreamHandle, h_in: DevPtr, tap_out: DevPtr, m: u32, d: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_hc_stream_mean(stream.raw, h_in.raw, tap_out.raw, m, d), "q4g_hc_stream_mean")?
+    }
+
+    fn g_f16_matvec_bf16(stream: StreamHandle, x_bf16: DevPtr, w_f16: DevPtr, y_bf16: DevPtr, m: u32, n: u32, k: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_f16_matvec_bf16(stream.raw, x_bf16.raw, w_f16.raw, y_bf16.raw, m, n, k), "q4g_f16_matvec_bf16")?
+    }
+
+    fn g_gdn_decode_sigmoid(stream: StreamHandle, qkv: DevPtr, z: DevPtr, a_proj: DevPtr, b_proj: DevPtr, conv_w: DevPtr, a_log: DevPtr, dt_bias: DevPtr, norm_w: DevPtr, conv_state: DevPtr, ssm_state: DevPtr, ssm_commit: DevPtr, y_out: DevPtr, m: u32, commit_len: u32, eps: f32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_gdn_decode_sigmoid(stream.raw, qkv.raw, z.raw, a_proj.raw, b_proj.raw, conv_w.raw, a_log.raw, dt_bias.raw, norm_w.raw, conv_state.raw, ssm_state.raw, ssm_commit.raw, y_out.raw, m, commit_len, eps, flags), "q4g_gdn_decode_sigmoid")?
+    }
+
+    fn g_full_attn_qkv_prep(stream: StreamHandle, q_raw: DevPtr, k_in: DevPtr, v_in: DevPtr, q_nw: DevPtr, k_nw: DevPtr, positions: DevPtr, page_table: DevPtr, k_cache: DevPtr, v_cache: DevPtr, q_out: DevPtr, q_gate_out: DevPtr, m: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, rope_dim: u32, rope_theta: f32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_full_attn_qkv_prep(stream.raw, q_raw.raw, k_in.raw, v_in.raw, q_nw.raw, k_nw.raw, positions.raw, page_table.raw, k_cache.raw, v_cache.raw, q_out.raw, q_gate_out.raw, m, page_size, nq, nkv, hd, rope_dim, rope_theta, eps), "q4g_full_attn_qkv_prep")?
+    }
+
+    fn g_attn_decode_gqa_dyn(stream: StreamHandle, q: DevPtr, q_gate: DevPtr, k_cache: DevPtr, v_cache: DevPtr, page_table: DevPtr, positions: DevPtr, y_out: DevPtr, m: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, scale: f32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_attn_decode_gqa_dyn(stream.raw, q.raw, q_gate.raw, k_cache.raw, v_cache.raw, page_table.raw, positions.raw, y_out.raw, m, page_size, nq, nkv, hd, scale, flags), "q4g_attn_decode_gqa_dyn")?
+    }
+
+    fn g_kv_gather_paged(stream: StreamHandle, k_cache: DevPtr, v_cache: DevPtr, page_table: DevPtr, k_cont: DevPtr, v_cont: DevPtr, s_len: u32, page_size: u32, nkv: u32, hd: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_kv_gather_paged(stream.raw, k_cache.raw, v_cache.raw, page_table.raw, k_cont.raw, v_cont.raw, s_len, page_size, nkv, hd), "q4g_kv_gather_paged")?
+    }
+
+    fn g_ple_apply(stream: StreamHandle, h_inout: DevPtr, key_raw: DevPtr, val_in: DevPtr, norm_key: DevPtr, norm_query: DevPtr, norm_conv: DevPtr, conv_w_f16: DevPtr, conv_state: DevPtr, tmp_gated: DevPtr, tmp_normed: DevPtr, m: u32, d: u32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_ple_apply(stream.raw, h_inout.raw, key_raw.raw, val_in.raw, norm_key.raw, norm_query.raw, norm_conv.raw, conv_w_f16.raw, conv_state.raw, tmp_gated.raw, tmp_normed.raw, m, d, eps), "q4g_ple_apply")?
+    }
+
+    fn g_swiglu_mul(stream: StreamHandle, gate: DevPtr, up: DevPtr, out: DevPtr, n_elems: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_swiglu_mul(stream.raw, gate.raw, up.raw, out.raw, n_elems), "q4g_swiglu_mul")?
+    }
+
+    fn g_gdn_state_replay(stream: StreamHandle, qkv: DevPtr, a_proj: DevPtr, b_proj: DevPtr, conv_w: DevPtr, a_log: DevPtr, dt_bias: DevPtr, conv_state: DevPtr, ssm_state: DevPtr, rows: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_gdn_state_replay(stream.raw, qkv.raw, a_proj.raw, b_proj.raw, conv_w.raw, a_log.raw, dt_bias.raw, conv_state.raw, ssm_state.raw, rows, flags), "q4g_gdn_state_replay")?
+    }
+
+    fn g_ple_conv_replay(stream: StreamHandle, gated_key: DevPtr, conv_state: DevPtr, rows: u32, ch: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_ple_conv_replay(stream.raw, gated_key.raw, conv_state.raw, rows, ch), "q4g_ple_conv_replay")?
+    }
+
+    fn g_embed_bf16(stream: StreamHandle, table_bf16: DevPtr, ids_i32: DevPtr, out_bf16: DevPtr, m: u32, d: u32, vocab: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_embed_bf16(stream.raw, table_bf16.raw, ids_i32.raw, out_bf16.raw, m, d, vocab), "q4g_embed_bf16")?
+    }
+
+    fn g_bf16_gemm(stream: StreamHandle, x_bf16: DevPtr, w_bf16: DevPtr, y_bf16: DevPtr, m: u32, n: u32, k: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_bf16_gemm(stream.raw, x_bf16.raw, w_bf16.raw, y_bf16.raw, m, n, k), "q4g_bf16_gemm")?
+    }
+
+    fn g_dflash2_concat_taps(stream: StreamHandle, t0: DevPtr, t1: DevPtr, t2: DevPtr, t3: DevPtr, t4: DevPtr, out: DevPtr, m: u32, d: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_concat_taps(stream.raw, t0.raw, t1.raw, t2.raw, t3.raw, t4.raw, out.raw, m, d), "q4g_dflash2_concat_taps")?
+    }
+
+    fn g_dflash2_dyn_conv(stream: StreamHandle, x: DevPtr, dyn: DevPtr, base_kernel: DevPtr, residual: DevPtr, out: DevPtr, rows: u32, d: u32, group: u32, branch: u32, block_rows: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_dyn_conv(stream.raw, x.raw, dyn.raw, base_kernel.raw, residual.raw, out.raw, rows, d, group, branch, block_rows), "q4g_dflash2_dyn_conv")?
+    }
+
+    fn g_dflash2_qk_norm_rope(stream: StreamHandle, norm_w: DevPtr, x_inout: DevPtr, m: u32, n_heads: u32, hd: u32, start_pos: u32, rope_theta: f32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_qk_norm_rope(stream.raw, norm_w.raw, x_inout.raw, m, n_heads, hd, start_pos, rope_theta, eps), "q4g_dflash2_qk_norm_rope")?
+    }
+
+    fn g_dflash2_ring_scatter(stream: StreamHandle, k_in: DevPtr, v_in: DevPtr, ring_k: DevPtr, ring_v: DevPtr, m: u32, kv_width: u32, start_pos: u32, ring_rows: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_ring_scatter(stream.raw, k_in.raw, v_in.raw, ring_k.raw, ring_v.raw, m, kv_width, start_pos, ring_rows), "q4g_dflash2_ring_scatter")?
+    }
+
+    fn g_dflash2_block_attn(stream: StreamHandle, q: DevPtr, kb: DevPtr, vb: DevPtr, ring_k: DevPtr, ring_v: DevPtr, out: DevPtr, block_rows: u32, nq: u32, nkv: u32, hd: u32, ring_begin: u32, ring_end: u32, ring_rows: u32, window: u32, scale: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_block_attn(stream.raw, q.raw, kb.raw, vb.raw, ring_k.raw, ring_v.raw, out.raw, block_rows, nq, nkv, hd, ring_begin, ring_end, ring_rows, window, scale), "q4g_dflash2_block_attn")?
+    }
+
+    fn g_dflash2_selector_walk(stream: StreamHandle, head: HeadScreenDesc, x_bf16: DevPtr, gate_bf16: DevPtr, pred_cb_bf16: DevPtr, succ_cb_bf16: DevPtr, head_scratch: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, anchor_token: u32, rows: u32, rank: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_selector_walk(stream.raw, head, x_bf16.raw, gate_bf16.raw, pred_cb_bf16.raw, succ_cb_bf16.raw, head_scratch.raw, out_tokens_i32.raw, out_scores_f32.raw, anchor_token, rows, rank, flags), "q4g_dflash2_selector_walk")?
+    }
+
+    fn g_mxfp8_gemm(stream: StreamHandle, x_bf16: DevPtr, w: Mxfp8MatDesc, y_bf16: DevPtr, m: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_mxfp8_gemm(stream.raw, x_bf16.raw, w, y_bf16.raw, m, flags), "q4g_mxfp8_gemm_small_m")?
+    }
+
+    fn g_kl_row_stats(stream: StreamHandle, logits_f32: DevPtr, ref_top_ix: DevPtr, ref_top_lp: DevPtr, ref_residual: DevPtr, out_kl: DevPtr, out_argmax: DevPtr, m: u32, v: u32, k_ref: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_kl_row_stats(stream.raw, logits_f32.raw, ref_top_ix.raw, ref_top_lp.raw, ref_residual.raw, out_kl.raw, out_argmax.raw, m, v, k_ref), "q4g_kl_row_stats")?
+    }
 }
 
 /// Stateless/zero-alloc CPU mock provider suitable for `@budget(max_heap_allocs: 0)` tests.
@@ -441,6 +600,11 @@ pub layer Mock: Cuda {
     fn host_unregister(_h: HostMapHandle) -> () fails { CudaError } {}
     fn drop_page_cache(_path: str) -> () fails { CudaError } {}
     fn host_f16_to_mxfp8_tiled(_a: u64, _ra: u32, _b: u64, _rb: u32, _k: u32, _df: DevPtr, _ds: DevPtr, _s: StreamHandle) -> () fails { CudaError } {}
+    fn host_f16_to_mxfp8_tiled_scaled(_a: u64, _ra: u32, _b: u64, _rb: u32, _k: u32, _sc: f32, _df: DevPtr, _ds: DevPtr, _s: StreamHandle) -> () fails { CudaError } {}
+    fn host_bf16_to_mxfp8_tiled(_h: u64, _r: u32, _k: u32, _df: DevPtr, _ds: DevPtr, _s: StreamHandle) -> () fails { CudaError } {}
+    fn upload_f16_plus_bias_to_f32(_d: DevPtr, _h: u64, _c: u64, _b: f32) -> () fails { CudaError } {}
+    fn upload_bf16_plus_bias_to_bf16(_d: DevPtr, _h: u64, _c: u64, _b: f32) -> () fails { CudaError } {}
+    fn upload_bf16_to_f32(_d: DevPtr, _h: u64, _c: u64) -> () fails { CudaError } {}
 
     fn load_kernels(_so_path: str) -> i32 fails { CudaError } { 1i32 }
     fn k_workspace_query(_md: i32, _mp: i32) -> WorkspaceReq fails { CudaError } {
@@ -469,6 +633,30 @@ pub layer Mock: Cuda {
     fn k_moe_decode(_s: StreamHandle, _w: MoeWeightsDesc, _x: DevPtr, _y: DevPtr, _sc: DevPtr, _sb: u64, _m: u32, _fl: u32) -> () fails { CudaError } {}
     fn k_head_screen_and_rescore(_s: StreamHandle, _h: HeadScreenDesc, _x: DevPtr, _ot: DevPtr, _os: DevPtr, _lo: DevPtr, _hs: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
     fn k_argmax_bf16(_s: StreamHandle, _l: DevPtr, _ot: DevPtr, _os: DevPtr, _m: u32, _v: u32, _fl: u32) -> () fails { CudaError } {}
+    fn k_exl3_dense_decode_typed(_s: StreamHandle, _w: Exl3MatDesc, _x: DevPtr, _y: DevPtr, _sz: DevPtr, _c: DevPtr, _m: u32, _yd: i32, _fl: u32) -> () fails { CudaError } {}
+    fn k_exl3_prefill_linear(_s: StreamHandle, _w: Exl3MatDesc, _x: DevPtr, _y: DevPtr, _mw: DevPtr, _mb: u64, _sz: DevPtr, _c: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
+    fn g_embed_expand4(_s: StreamHandle, _tb: DevPtr, _id: DevPtr, _ho: DevPtr, _m: u32, _d: u32, _v: u32) -> () fails { CudaError } {}
+    fn g_hc_apply_inject(_s: StreamHandle, _h: DevPtr, _y: DevPtr, _in: DevPtr, _m: u32, _d: u32) -> () fails { CudaError } {}
+    fn g_hc_stream_mean(_s: StreamHandle, _h: DevPtr, _t: DevPtr, _m: u32, _d: u32) -> () fails { CudaError } {}
+    fn g_f16_matvec_bf16(_s: StreamHandle, _x: DevPtr, _w: DevPtr, _y: DevPtr, _m: u32, _n: u32, _k: u32) -> () fails { CudaError } {}
+    fn g_gdn_decode_sigmoid(_s: StreamHandle, _q: DevPtr, _z: DevPtr, _a: DevPtr, _b: DevPtr, _cw: DevPtr, _al: DevPtr, _db: DevPtr, _nw: DevPtr, _cs: DevPtr, _ss: DevPtr, _sc: DevPtr, _y: DevPtr, _m: u32, _cl: u32, _ep: f32, _fl: u32) -> () fails { CudaError } {}
+    fn g_full_attn_qkv_prep(_s: StreamHandle, _qr: DevPtr, _ki: DevPtr, _vi: DevPtr, _qn: DevPtr, _kn: DevPtr, _p: DevPtr, _pt: DevPtr, _kc: DevPtr, _vc: DevPtr, _qo: DevPtr, _qg: DevPtr, _m: u32, _ps: u32, _nq: u32, _nkv: u32, _hd: u32, _rd: u32, _rt: f32, _ep: f32) -> () fails { CudaError } {}
+    fn g_attn_decode_gqa_dyn(_s: StreamHandle, _q: DevPtr, _qg: DevPtr, _kc: DevPtr, _vc: DevPtr, _pt: DevPtr, _p: DevPtr, _y: DevPtr, _m: u32, _ps: u32, _nq: u32, _nkv: u32, _hd: u32, _sc: f32, _fl: u32) -> () fails { CudaError } {}
+    fn g_kv_gather_paged(_s: StreamHandle, _kc: DevPtr, _vc: DevPtr, _pt: DevPtr, _ko: DevPtr, _vo: DevPtr, _sl: u32, _ps: u32, _nkv: u32, _hd: u32) -> () fails { CudaError } {}
+    fn g_ple_apply(_s: StreamHandle, _h: DevPtr, _kr: DevPtr, _v: DevPtr, _nk: DevPtr, _nq: DevPtr, _nc: DevPtr, _cw: DevPtr, _cs: DevPtr, _tg: DevPtr, _tn: DevPtr, _m: u32, _d: u32, _ep: f32) -> () fails { CudaError } {}
+    fn g_swiglu_mul(_s: StreamHandle, _g: DevPtr, _u: DevPtr, _o: DevPtr, _n: u32) -> () fails { CudaError } {}
+    fn g_gdn_state_replay(_s: StreamHandle, _q: DevPtr, _a: DevPtr, _b: DevPtr, _cw: DevPtr, _al: DevPtr, _db: DevPtr, _cs: DevPtr, _ss: DevPtr, _r: u32, _f: u32) -> () fails { CudaError } {}
+    fn g_ple_conv_replay(_s: StreamHandle, _gk: DevPtr, _cs: DevPtr, _r: u32, _ch: u32) -> () fails { CudaError } {}
+    fn g_embed_bf16(_s: StreamHandle, _tb: DevPtr, _id: DevPtr, _o: DevPtr, _m: u32, _d: u32, _v: u32) -> () fails { CudaError } {}
+    fn g_bf16_gemm(_s: StreamHandle, _x: DevPtr, _w: DevPtr, _y: DevPtr, _m: u32, _n: u32, _k: u32) -> () fails { CudaError } {}
+    fn g_dflash2_concat_taps(_s: StreamHandle, _t0: DevPtr, _t1: DevPtr, _t2: DevPtr, _t3: DevPtr, _t4: DevPtr, _o: DevPtr, _m: u32, _d: u32) -> () fails { CudaError } {}
+    fn g_dflash2_dyn_conv(_s: StreamHandle, _x: DevPtr, _dy: DevPtr, _bk: DevPtr, _rs: DevPtr, _o: DevPtr, _r: u32, _d: u32, _g: u32, _br: u32, _bl: u32) -> () fails { CudaError } {}
+    fn g_dflash2_qk_norm_rope(_s: StreamHandle, _nw: DevPtr, _x: DevPtr, _m: u32, _nh: u32, _hd: u32, _sp: u32, _th: f32, _ep: f32) -> () fails { CudaError } {}
+    fn g_dflash2_ring_scatter(_s: StreamHandle, _ki: DevPtr, _vi: DevPtr, _rk: DevPtr, _rv: DevPtr, _m: u32, _kw: u32, _sp: u32, _rr: u32) -> () fails { CudaError } {}
+    fn g_dflash2_block_attn(_s: StreamHandle, _q: DevPtr, _kb: DevPtr, _vb: DevPtr, _rk: DevPtr, _rv: DevPtr, _o: DevPtr, _bl: u32, _nq: u32, _nkv: u32, _hd: u32, _rb: u32, _re: u32, _rr: u32, _w: u32, _sc: f32) -> () fails { CudaError } {}
+    fn g_dflash2_selector_walk(_s: StreamHandle, _h: HeadScreenDesc, _x: DevPtr, _g: DevPtr, _pc: DevPtr, _sc: DevPtr, _hs: DevPtr, _ot: DevPtr, _os: DevPtr, _at: u32, _r: u32, _rk: u32, _fl: u32) -> () fails { CudaError } {}
+    fn g_mxfp8_gemm(_s: StreamHandle, _x: DevPtr, _w: Mxfp8MatDesc, _y: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
+    fn g_kl_row_stats(_s: StreamHandle, _l: DevPtr, _ix: DevPtr, _lp: DevPtr, _res: DevPtr, _ok: DevPtr, _oa: DevPtr, _m: u32, _v: u32, _kr: u32) -> () fails { CudaError } {}
 }
 
 // ---------- Linear RAII Resource Handles ----------

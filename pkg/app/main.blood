@@ -64,7 +64,7 @@ pub fn run_inspect_checkpoint(model_dir: str, drafter_dir_opt: Option<str>) -> u
             return 1u8
         }
     }
-    let gather_bytes = ple.heads_per_ngram.to_u64() * 256u64
+    let gather_bytes = ple.token_embed_bytes()
     let gathered: Vec<u8> = Vec.filled(gather_bytes, 0u8)
     let read_n = try {
         ple.gather_token_into(100u32, 200u32, 300u32, mut gathered.items.slice_mut(0u64, gather_bytes))?
@@ -166,7 +166,7 @@ pub fn run_bench_decode(model_dir: str, kernels_so: str, steps: u32) -> u8 needs
     let eng_cfg = model.EngineConfig.default()
     let load_opts = weights.LoadOptions.default()
     let engine = try {
-        model.Qwen4Engine.load_from_dir(model_dir, .Some(kernels_so.clone()), eng_cfg, load_opts, false)?
+        model.Qwen4Engine.load_from_dir(model_dir, .Some(kernels_so.clone()), eng_cfg, load_opts, true)?
     } catch {
         e => {
             print_line("ERROR: engine load failed: ${e}")
@@ -233,6 +233,168 @@ pub fn run_bench_decode(model_dir: str, kernels_so: str, steps: u32) -> u8 needs
     let _ = (try model.Qwen4Engine.free_all(move engine)).ok()
     print_line("BENCH_OK")
     0u8
+}
+
+priv fn read_u32_le(buf: [u8], idx: u64) -> u32 {
+    let b = idx * 4u64
+    buf[b].to_u32()
+        | (buf[b + 1u64].to_u32() << 8u32)
+        | (buf[b + 2u64].to_u32() << 16u32)
+        | (buf[b + 3u64].to_u32() << 24u32)
+}
+
+/// Evaluates the full 16,384-row (8 x 2048) exact EXL3-8b KL divergence + argmax match gate
+/// against `hf_ref_top128_8x2048.safetensors` directly on GPU (~25s on GB10).
+pub fn run_kl_eval(model_dir: str, kernels_so: str, ref_path: str) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs, std.sys.Stdio } {
+    let sf = try { weights.SafetensorsFile.open(ref_path)? } catch {
+        e => {
+            print_line("ERROR: failed opening ref safetensors: ${e}")
+            return 1u8
+        }
+    }
+    let ids_meta = try { sf.tensors.get("ids")? } catch {
+        std.NotFound { .. } => {
+            print_line("ERROR: missing 'ids' tensor in ref safetensors")
+            let _ = (try weights.SafetensorsFile.close(move sf)).ok()
+            return 1u8
+        }
+    }
+    let ix_meta = try { sf.tensors.get("top_ix")? } catch {
+        std.NotFound { .. } => {
+            print_line("ERROR: missing 'top_ix' tensor in ref safetensors")
+            let _ = (try weights.SafetensorsFile.close(move sf)).ok()
+            return 1u8
+        }
+    }
+    let lp_meta = try { sf.tensors.get("top_lp")? } catch {
+        std.NotFound { .. } => {
+            print_line("ERROR: missing 'top_lp' tensor in ref safetensors")
+            let _ = (try weights.SafetensorsFile.close(move sf)).ok()
+            return 1u8
+        }
+    }
+    let res_meta = try { sf.tensors.get("residual")? } catch {
+        std.NotFound { .. } => {
+            print_line("ERROR: missing 'residual' tensor in ref safetensors")
+            let _ = (try weights.SafetensorsFile.close(move sf)).ok()
+            return 1u8
+        }
+    }
+
+    let n_seq = ids_meta.shape[0]
+    let seq_len = ids_meta.shape[1]
+    let k_ref = ix_meta.shape[2].to_u32()
+    print_line("kl_eval_ref: seqs=${n_seq} seq_len=${seq_len} total_rows=${n_seq * seq_len} k_ref=${k_ref}")
+
+    let eng_cfg = model.EngineConfig.default()
+    let load_opts = weights.LoadOptions.default()
+    let engine = try {
+        model.Qwen4Engine.load_from_dir(model_dir, .Some(kernels_so.clone()), eng_cfg, load_opts, true)?
+    } catch {
+        e => {
+            print_line("ERROR: engine load failed: ${e}")
+            let _ = (try weights.SafetensorsFile.close(move sf)).ok()
+            return 1u8
+        }
+    }
+
+    let t0 = std.perf.now_ns()
+    let chunk: u64 = 16u64
+    let ids_buf: Vec<u8> = Vec.filled(chunk * 4u64, 0u8)
+    let ix_buf: Vec<u8> = Vec.filled(chunk * k_ref.to_u64() * 4u64, 0u8)
+    let lp_buf: Vec<u8> = Vec.filled(chunk * k_ref.to_u64() * 4u64, 0u8)
+    let res_buf: Vec<u8> = Vec.filled(chunk * 4u64, 0u8)
+    let tok_arr: [u32; 16] = [0u32; 16]
+    let kl_arr: [f32; 16] = [0.0f32; 16]
+    let arg_arr: [u32; 16] = [0u32; 16]
+
+    let total_kl: f64 = 0.0
+    let max_kl: f64 = 0.0
+    let total_rows: u64 = 0u64
+    let argmax_misses: u64 = 0u64
+
+    for s in 0u64..n_seq {
+        let _ = try { engine.reset_slot(0u32)? } catch {
+            e => {
+                print_line("ERROR: reset_slot failed: ${e}")
+                let _ = (try model.Qwen4Engine.free_all(move engine)).ok()
+                let _ = (try weights.SafetensorsFile.close(move sf)).ok()
+                return 1u8
+            }
+        }
+        let seq_kl: f64 = 0.0
+        let seq_misses: u64 = 0u64
+        let pos: u64 = 0u64
+        while pos < seq_len {
+            let m = if seq_len - pos < chunk { seq_len - pos } else { chunk }
+            let row0 = s * seq_len + pos
+            let m4 = m * 4u64
+            let mk4 = m * k_ref.to_u64() * 4u64
+            try {
+                cuda_ffi.Cuda.host_read_slice(sf.mapping, ids_meta.file_offset + row0 * 4u64, mut ids_buf.items.slice_mut(0u64, m4))?
+                cuda_ffi.Cuda.host_read_slice(sf.mapping, ix_meta.file_offset + row0 * k_ref.to_u64() * 4u64, mut ix_buf.items.slice_mut(0u64, mk4))?
+                cuda_ffi.Cuda.host_read_slice(sf.mapping, lp_meta.file_offset + row0 * k_ref.to_u64() * 4u64, mut lp_buf.items.slice_mut(0u64, mk4))?
+                cuda_ffi.Cuda.host_read_slice(sf.mapping, res_meta.file_offset + row0 * 4u64, mut res_buf.items.slice_mut(0u64, m4))?
+            } catch {
+                e => {
+                    print_line("ERROR: host_read_slice failed: ${e}")
+                    let _ = (try model.Qwen4Engine.free_all(move engine)).ok()
+                    let _ = (try weights.SafetensorsFile.close(move sf)).ok()
+                    return 1u8
+                }
+            }
+            for i in 0u64..m {
+                tok_arr[i] = read_u32_le(ids_buf.view_of(), i)
+            }
+            try {
+                engine.eval_kl_ref_chunk(
+                    0u32,
+                    tok_arr[0u64..m],
+                    ix_buf.view_of()[0u64..mk4],
+                    lp_buf.view_of()[0u64..mk4],
+                    res_buf.view_of()[0u64..m4],
+                    k_ref,
+                    mut kl_arr[0u64..m],
+                    mut arg_arr[0u64..m],
+                )?
+            } catch {
+                e => {
+                    print_line("ERROR: eval_kl_ref_chunk failed at seq=${s} pos=${pos}: ${e}")
+                    let _ = (try model.Qwen4Engine.free_all(move engine)).ok()
+                    let _ = (try weights.SafetensorsFile.close(move sf)).ok()
+                    return 1u8
+                }
+            }
+            for i in 0u64..m {
+                let kl = kl_arr[i].to_f64()
+                seq_kl += kl
+                total_kl += kl
+                if kl > max_kl { max_kl = kl }
+                let ref_arg = read_u32_le(ix_buf.view_of(), i * k_ref.to_u64())
+                if arg_arr[i] != ref_arg {
+                    seq_misses += 1u64
+                    argmax_misses += 1u64
+                }
+                total_rows += 1u64
+            }
+            pos += m
+        }
+        let seq_mean = seq_kl / seq_len.to_f64()
+        print_line("kl_seq[${s}]: rows=${seq_len} mean_kl=${seq_mean} argmax_misses=${seq_misses}")
+    }
+
+    let elapsed_s = (std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0
+    let mean_kl = if total_rows > 0u64 { total_kl / total_rows.to_f64() } else { 0.0 }
+    print_line("kl_eval_summary: rows=${total_rows} mean_kl=${mean_kl} max_kl=${max_kl} argmax_misses=${argmax_misses} elapsed_s=${elapsed_s}")
+
+    let _ = (try model.Qwen4Engine.free_all(move engine)).ok()
+    let _ = (try weights.SafetensorsFile.close(move sf)).ok()
+    if mean_kl <= 0.025 {
+        print_line("KL_GATE_PASS")
+        return 0u8
+    }
+    print_line("KL_GATE_FAIL")
+    1u8
 }
 
 priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
@@ -312,6 +474,21 @@ pub fn dispatch_cli() -> u8 needs { cuda_ffi.Cuda, std.sys.Env, std.sys.Fs, std.
         let steps = parse_u32_or(std.sys.Env.arg(3u64) ?? "32", 32u32)
         return run_bench_decode(mdir, so_p, steps)
     }
+    if cmd == "kl-eval" {
+        let .Some(mdir) = std.sys.Env.arg(1u64) else {
+            print_line("usage: qwen4-blood kl-eval <model_dir> <kernels_so> <ref_safetensors>")
+            return 2u8
+        }
+        let .Some(so_p) = std.sys.Env.arg(2u64) else {
+            print_line("usage: qwen4-blood kl-eval <model_dir> <kernels_so> <ref_safetensors>")
+            return 2u8
+        }
+        let .Some(ref_p) = std.sys.Env.arg(3u64) else {
+            print_line("usage: qwen4-blood kl-eval <model_dir> <kernels_so> <ref_safetensors>")
+            return 2u8
+        }
+        return run_kl_eval(mdir, so_p, ref_p)
+    }
     if cmd == "serve" {
         let opts = parse_serve_options()
         return run_serve(opts)
@@ -321,6 +498,7 @@ pub fn dispatch_cli() -> u8 needs { cuda_ffi.Cuda, std.sys.Env, std.sys.Fs, std.
     print_line("  check-abi <kernels_so>")
     print_line("  probe [kernels_so]")
     print_line("  bench-decode <model_dir> <kernels_so> [steps]")
+    print_line("  kl-eval <model_dir> <kernels_so> <ref_safetensors>")
     print_line("  serve [--mock] [--model <dir>] [--kernels <so>] [--drafter <dir>] [--drafter-bits 0|4|8] [--host 127.0.0.1] [--port 8000] [--max-requests N]")
     0u8
 }

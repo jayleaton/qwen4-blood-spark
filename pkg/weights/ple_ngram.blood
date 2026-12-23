@@ -1,10 +1,11 @@
 /// Resident PLE n-gram embedding table (`ngram_embedding.safetensors`, 40.96 GB, 128 shards).
-/// Supports parallel sequential page-cache prewarming and zero-alloc 3-gram hash lookup/gather.
+/// Implements exact Qwen4 2-gram + 3-gram XOR hashing with EOS boundary reset and zero-alloc row gather.
 namespace weights
 
 @derive(Copy, Eq, Show)
 pub struct PleShardSlice {
     pub file_offset: u64
+    pub start_row: u64
     pub rows: u64
     pub dim: u64
     pub row_bytes: u64
@@ -14,8 +15,12 @@ pub struct PleNgramTable {
     pub file: SafetensorsFile
     pub shards: Vec<PleShardSlice>
     pub multipliers: [i64; 3]
+    pub head_offsets: Vec<u64>
+    pub head_vocab_sizes: Vec<u64>
     pub ngram_size: u32
     pub heads_per_ngram: u32
+    pub num_heads: u32
+    pub eos_token_id: u32
     pub split_parts: u32
     pub registered_dev: cuda_ffi.DevPtr
 }
@@ -32,24 +37,65 @@ priv fn read_i64_le(b: [u8], off: u64) -> i64 {
     u.to_i64()
 }
 
-/// Deterministic wrapping polynomial hash for 3-gram row indexing into a shard.
-/// Matches Qwen4 PLE modular hashing: `(sum_k token[k] * mult[k]) % shard_rows`.
+/// Mathematical floor-modulo `((a % m) + m) % m` matching PyTorch `torch.remainder(a, m)` for `m > 0`.
+priv fn floor_mod_i64(a: i64, m: u64) -> u64 {
+    if m == 0u64 { return 0u64 }
+    let mi = m.to_i64()
+    let r = a % mi
+    if r < 0i64 { (r + mi).to_u64() } else { r.to_u64() }
+}
+
+/// Exact Qwen4 2-gram / 3-gram XOR hash with EOS segment reset:
+/// `t_prev2 = th[pos-2]`, `t_prev1 = th[pos-1]`, `t_cur = th[pos]`.
+/// `head_idx in 0..heads_per_ngram` -> 2-gram `(s0*m0) ^ (s1*m1)`.
+/// `head_idx in heads_per_ngram..2*heads_per_ngram` -> 3-gram `(s0*m0) ^ (s1*m1) ^ (s2*m2)`.
 @overflow(wrap)
+pub fn hash_qwen4_ngram_uid(
+    t_prev2: u32,
+    t_prev1: u32,
+    t_cur: u32,
+    eos_token_id: u32,
+    mults: [i64; 3],
+    is_trigram: bool,
+    vocab_size: u64,
+    offset: u64,
+) -> u64 {
+    if vocab_size == 0u64 { return offset }
+    let s0 = t_cur.to_u64().to_i64()
+    let s1 = t_prev1.to_u64().to_i64()
+    let s2 = if t_prev1 == eos_token_id { eos_token_id.to_u64().to_i64() } else { t_prev2.to_u64().to_i64() }
+    let mixed2: i64 = (s0 * mults[0]) ^ (s1 * mults[1])
+    let mixed: i64 = if is_trigram { mixed2 ^ (s2 * mults[2]) } else { mixed2 }
+    floor_mod_i64(mixed, vocab_size) + offset
+}
+
+/// Backward-compatible wrapper for legacy unit tests.
 pub fn hash_ngram_row(t0: u32, t1: u32, t2: u32, mults: [i64; 3], shard_idx: u32, shard_rows: u64) -> u64 {
-    if shard_rows == 0u64 { return 0u64 }
-    let m0 = mults[0].to_u64()
-    let m1 = mults[1].to_u64()
-    let m2 = mults[2].to_u64()
-    let salt = (shard_idx.to_u64() + 1u64) * 0x9E37_79B9_7F4A_7C15u64
-    let h = t0.to_u64() * m0 + t1.to_u64() * m1 + t2.to_u64() * m2 + salt
-    h % shard_rows
+    hash_qwen4_ngram_uid(t0, t1, t2, 248044u32, mults, shard_idx >= 8u32, shard_rows, 0u64)
+}
+
+priv fn read_i64_vec(sf: SafetensorsFile, key: str) -> Option<Vec<u64>> needs { cuda_ffi.Cuda } fails { Error } {
+    let .Some(tm) = sf.tensors.get_view(key) else { return .None }
+    let n = tm.byte_len / 8u64
+    let buf: Vec<u8> = Vec.filled(tm.byte_len, 0u8)
+    try {
+        cuda_ffi.Cuda.host_read_slice(sf.mapping, tm.file_offset, mut buf.items.slice_mut(0u64, tm.byte_len))?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        out.push(read_i64_le(buf.view_of(), i * 8u64).to_u64())
+    }
+    .Some(move out)
 }
 
 pub fn PleNgramTable.open(model_dir: str, config: Qwen4Config) -> PleNgramTable needs { cuda_ffi.Cuda } fails { Error } {
     let path = std.path.join(model_dir, "ngram_embedding.safetensors")
     let sf = SafetensorsFile.open(path)?
+    let base_key = "model.language_model.layers.${config.ple_layer_id}.ple.ple_embedding"
     let mults: [i64; 3] = [1i64, 31i64, 997i64]
-    let mult_key = "model.language_model.layers.${config.ple_layer_id}.ple.ple_embedding.layer_multipliers"
+    let mult_key = "${base_key}.layer_multipliers"
     if sf.tensors.get_view(mult_key) is .Some(mm) {
         if mm.byte_len >= 24u64 {
             let buf: Vec<u8> = Vec.filled(24u64, 0u8)
@@ -61,8 +107,9 @@ pub fn PleNgramTable.open(model_dir: str, config: Qwen4Config) -> PleNgramTable 
     }
 
     let shards: Vec<PleShardSlice> = Vec.with_capacity<PleShardSlice>(config.split_ngram_parts.to_u64())
+    let cum_rows: u64 = 0u64
     for i in 0u32..config.split_ngram_parts {
-        let key = "model.language_model.layers.${config.ple_layer_id}.ple.ple_embedding.ngram_embedding.shard_${i}.weight"
+        let key = "${base_key}.ngram_embedding.shard_${i}.weight"
         let .Some(tm) = sf.tensors.get_view(key) else {
             fail Error.MissingTensor { name: key }
         }
@@ -72,15 +119,46 @@ pub fn PleNgramTable.open(model_dir: str, config: Qwen4Config) -> PleNgramTable 
         let rows = tm.shape[0]
         let dim = tm.shape[1]
         let row_bytes = dim * 2u64 // BF16
-        shards.push(PleShardSlice { file_offset: tm.file_offset, rows, dim, row_bytes })
+        shards.push(PleShardSlice { file_offset: tm.file_offset, start_row: cum_rows, rows, dim, row_bytes })
+        cum_rows += rows
     }
 
+    let num_heads: u32 = if config.ngram_size >= 2u32 {
+        (config.ngram_size - 1u32) * config.heads_per_ngram
+    } else {
+        config.heads_per_ngram
+    }
+
+    let head_offsets: Vec<u64> = match read_i64_vec(sf, "${base_key}.ngram_heads_offsets")? {
+        .Some(v) => move v,
+        .None => {
+            // Synthetic fallback for compact unit tests without explicit offset tensors
+            let v: Vec<u64> = Vec.with_capacity<u64>(num_heads.to_u64())
+            for _ in 0u32..num_heads { v.push(0u64) }
+            move v
+        }
+    }
+    let head_vocab_sizes: Vec<u64> = match read_i64_vec(sf, "${base_key}.ngram_heads_vocab_sizes")? {
+        .Some(v) => move v,
+        .None => {
+            let v: Vec<u64> = Vec.with_capacity<u64>(num_heads.to_u64())
+            let fallback_rows = if cum_rows > 0u64 { cum_rows } else { 1u64 }
+            for _ in 0u32..num_heads { v.push(fallback_rows) }
+            move v
+        }
+    }
+
+    let actual_heads: u32 = if head_offsets.len() > 0u64 { head_offsets.len().to_u32() } else { num_heads }
     PleNgramTable {
         file: sf,
         shards,
         multipliers: mults,
+        head_offsets,
+        head_vocab_sizes,
         ngram_size: config.ngram_size,
         heads_per_ngram: config.heads_per_ngram,
+        num_heads: actual_heads,
+        eos_token_id: config.eos_token_id,
         split_parts: config.split_ngram_parts,
         registered_dev: cuda_ffi.DevPtr.null(),
     }
@@ -98,24 +176,40 @@ pub fn PleNgramTable.register_unified(mut tbl: PleNgramTable) -> cuda_ffi.DevPtr
     dp
 }
 
-/// Zero-alloc gather of 1 token's 3-gram embedding segments into `dst` (size = `heads_per_ngram * shard_dim * 2` bytes).
+/// Byte width of one token's gathered PLE embedding vector (`num_heads * head_dim * 2` = 4096 B on Qwen4).
+pub fn PleNgramTable.token_embed_bytes(tbl: PleNgramTable) -> u64 {
+    if tbl.shards.is_empty() { return 0u64 }
+    tbl.num_heads.to_u64() * tbl.shards[0].row_bytes
+}
+
+/// Zero-alloc gather of 1 token's exact 2-gram + 3-gram embedding into `dst` (4096 B = 2048 BF16 on Qwen4).
+/// `t_prev2` = token at `pos-2` (or `eos`), `t_prev1` = token at `pos-1` (or `eos`), `t_cur` = token at `pos`.
+@budget(max_heap_allocs: 0)
 pub fn PleNgramTable.gather_token_into(
     tbl: PleNgramTable,
-    t0: u32,
-    t1: u32,
-    t2: u32,
+    t_prev2: u32,
+    t_prev1: u32,
+    t_cur: u32,
     mut dst: [u8],
 ) -> u64 needs { cuda_ffi.Cuda } fails { Error } {
     let n_shards = tbl.shards.len()
     if n_shards == 0u64 { return 0u64 }
-    let heads = tbl.heads_per_ngram.to_u64()
+    let shard0_rows = tbl.shards[0].rows
+    if shard0_rows == 0u64 { return 0u64 }
+    let heads = tbl.num_heads.to_u64()
     let written: u64 = 0u64
     for h in 0u64..heads {
-        let shard_idx = ((t2.to_u64() + h) % n_shards).to_u32()
-        let sh = tbl.shards[shard_idx.to_u64()]
+        let is_tri = h >= tbl.heads_per_ngram.to_u64()
+        let vsz = if h < tbl.head_vocab_sizes.len() { tbl.head_vocab_sizes[h] } else { shard0_rows }
+        let off = if h < tbl.head_offsets.len() { tbl.head_offsets[h] } else { 0u64 }
+        let uid = hash_qwen4_ngram_uid(t_prev2, t_prev1, t_cur, tbl.eos_token_id, tbl.multipliers, is_tri, vsz, off)
+        let shard_idx = uid / shard0_rows
+        let local_row = uid % shard0_rows
+        let si = if shard_idx < n_shards { shard_idx } else { n_shards - 1u64 }
+        let sh = tbl.shards[si]
         if written + sh.row_bytes > dst.len() { break }
-        let row = hash_ngram_row(t0, t1, t2, tbl.multipliers, shard_idx, sh.rows)
-        let byte_off = sh.file_offset + row * sh.row_bytes
+        let clamped_row = if local_row < sh.rows { local_row } else { sh.rows - 1u64 }
+        let byte_off = sh.file_offset + clamped_row * sh.row_bytes
         try {
             cuda_ffi.Cuda.host_read_slice(tbl.file.mapping, byte_off, mut dst[written..written + sh.row_bytes])?
         } catch {

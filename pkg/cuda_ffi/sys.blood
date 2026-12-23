@@ -64,6 +64,18 @@ pub shareable extern service Sys {
         host_f16_b: u64, rows_b: u32,
         k: u32, dst_fp8: u64, dst_sc: u64, stream: u64,
     ) -> i32 = "q4_cuda_host_f16_to_mxfp8_tiled";
+    priv fn host_f16_to_mxfp8_tiled_scaled(
+        host_f16_a: u64, rows_a: u32,
+        host_f16_b: u64, rows_b: u32,
+        k: u32, scale: f32, dst_fp8: u64, dst_sc: u64, stream: u64,
+    ) -> i32 = "q4_cuda_host_f16_to_mxfp8_tiled_scaled";
+    priv fn host_bf16_to_mxfp8_tiled(
+        host_bf16: u64, rows: u32, k: u32,
+        dst_fp8: u64, dst_sc: u64, stream: u64,
+    ) -> i32 = "q4_cuda_host_bf16_to_mxfp8_tiled";
+    priv fn upload_f16_plus_bias_to_f32(dst_f32: u64, host_f16: u64, count: u64, bias: f32) -> i32 = "q4_cuda_upload_f16_plus_bias_to_f32";
+    priv fn upload_bf16_plus_bias_to_bf16(dst_bf16: u64, host_bf16: u64, count: u64, bias: f32) -> i32 = "q4_cuda_upload_bf16_plus_bias_to_bf16";
+    priv fn upload_bf16_to_f32(dst_f32: u64, host_bf16: u64, count: u64) -> i32 = "q4_cuda_upload_bf16_to_f32";
 
     // Lane 2 libq4_kernels.so (ABI v1) bridge
     priv fn load_kernels(so_path: [u8], mut out_abi_ver: i32) -> i32 = "q4_cuda_load_kernels";
@@ -85,4 +97,30 @@ pub shareable extern service Sys {
     priv fn k_moe_decode(stream: u64, w: MoeWeightsDesc, x_bf16: u64, y_bf16: u64, scratch: u64, scratch_bytes: u64, m: u32, flags: u32) -> i32 = "q4_cuda_k_moe_decode";
     priv fn k_head_screen_and_rescore(stream: u64, head: HeadScreenDesc, x_bf16: u64, out_tokens_i32: u64, out_scores_f32: u64, logits_opt: u64, head_scratch: u64, m: u32, flags: u32) -> i32 = "q4_cuda_k_head_screen_and_rescore";
     priv fn k_argmax_bf16(stream: u64, logits_bf16: u64, out_tokens_i32: u64, out_scores_f32: u64, m: u32, v: u32, flags: u32) -> i32 = "q4_cuda_k_argmax_bf16";
+    priv fn k_exl3_dense_decode_typed(stream: u64, w: Exl3MatDesc, x_bf16: u64, y_out: u64, split_z: u64, counters: u64, m: u32, y_dtype: i32, flags: u32) -> i32 = "q4_cuda_k_exl3_dense_decode_typed";
+    priv fn k_exl3_prefill_linear(stream: u64, w: Exl3MatDesc, x_bf16: u64, y_bf16: u64, mxfp8_ws: u64, mxfp8_ws_bytes: u64, split_z: u64, counters: u64, m: u32, flags: u32) -> i32 = "q4_cuda_k_exl3_prefill_linear";
+
+    // Companion Qwen4 exact glue kernels (libq4_glue.so)
+    priv fn g_embed_expand4(stream: u64, table_bf16: u64, ids_i32: u64, h_out_bf16: u64, m: u32, d: u32, vocab: u32) -> i32 = "q4_cuda_g_embed_expand4";
+    priv fn g_hc_apply_inject(stream: u64, h_inout: u64, y_in: u64, inj_raw: u64, m: u32, d: u32) -> i32 = "q4_cuda_g_hc_apply_inject";
+    priv fn g_hc_stream_mean(stream: u64, h_in: u64, tap_out: u64, m: u32, d: u32) -> i32 = "q4_cuda_g_hc_stream_mean";
+    priv fn g_f16_matvec_bf16(stream: u64, x_bf16: u64, w_f16: u64, y_bf16: u64, m: u32, n: u32, k: u32) -> i32 = "q4_cuda_g_f16_matvec_bf16";
+    priv fn g_gdn_decode_sigmoid(stream: u64, qkv: u64, z: u64, a_proj: u64, b_proj: u64, conv_w: u64, a_log: u64, dt_bias: u64, norm_w: u64, conv_state: u64, ssm_state: u64, ssm_commit: u64, y_out: u64, m: u32, commit_len: u32, eps: f32, flags: u32) -> i32 = "q4_cuda_g_gdn_decode_sigmoid";
+    priv fn g_full_attn_qkv_prep(stream: u64, q_raw: u64, k_in: u64, v_in: u64, q_nw: u64, k_nw: u64, positions: u64, page_table: u64, k_cache: u64, v_cache: u64, q_out: u64, q_gate_out: u64, m: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, rope_dim: u32, rope_theta: f32, eps: f32) -> i32 = "q4_cuda_g_full_attn_qkv_prep";
+    priv fn g_attn_decode_gqa_dyn(stream: u64, q: u64, q_gate: u64, k_cache: u64, v_cache: u64, page_table: u64, positions: u64, y_out: u64, m: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, scale: f32, flags: u32) -> i32 = "q4_cuda_g_attn_decode_gqa_dyn";
+    priv fn g_kv_gather_paged(stream: u64, k_cache: u64, v_cache: u64, page_table: u64, k_cont: u64, v_cont: u64, s_len: u32, page_size: u32, nkv: u32, hd: u32) -> i32 = "q4_cuda_g_kv_gather_paged";
+    priv fn g_ple_apply(stream: u64, h_inout: u64, key_raw: u64, val_in: u64, norm_key: u64, norm_query: u64, norm_conv: u64, conv_w_f16: u64, conv_state: u64, tmp_gated: u64, tmp_normed: u64, m: u32, d: u32, eps: f32) -> i32 = "q4_cuda_g_ple_apply";
+    priv fn g_swiglu_mul(stream: u64, gate: u64, up: u64, out: u64, n_elems: u32) -> i32 = "q4_cuda_g_swiglu_mul";
+    priv fn g_gdn_state_replay(stream: u64, qkv: u64, a_proj: u64, b_proj: u64, conv_w: u64, a_log: u64, dt_bias: u64, conv_state: u64, ssm_state: u64, rows: u32, flags: u32) -> i32 = "q4_cuda_g_gdn_state_replay";
+    priv fn g_ple_conv_replay(stream: u64, gated_key: u64, conv_state: u64, rows: u32, ch: u32) -> i32 = "q4_cuda_g_ple_conv_replay";
+    priv fn g_embed_bf16(stream: u64, table_bf16: u64, ids_i32: u64, out_bf16: u64, m: u32, d: u32, vocab: u32) -> i32 = "q4_cuda_g_embed_bf16";
+    priv fn g_bf16_gemm(stream: u64, x_bf16: u64, w_bf16: u64, y_bf16: u64, m: u32, n: u32, k: u32) -> i32 = "q4_cuda_g_bf16_gemm";
+    priv fn g_dflash2_concat_taps(stream: u64, t0: u64, t1: u64, t2: u64, t3: u64, t4: u64, out: u64, m: u32, d: u32) -> i32 = "q4_cuda_g_dflash2_concat_taps";
+    priv fn g_dflash2_dyn_conv(stream: u64, x: u64, dyn: u64, base_kernel: u64, residual: u64, out: u64, rows: u32, d: u32, group: u32, branch: u32, block_rows: u32) -> i32 = "q4_cuda_g_dflash2_dyn_conv";
+    priv fn g_dflash2_qk_norm_rope(stream: u64, norm_w: u64, x_inout: u64, m: u32, n_heads: u32, hd: u32, start_pos: u32, rope_theta: f32, eps: f32) -> i32 = "q4_cuda_g_dflash2_qk_norm_rope";
+    priv fn g_dflash2_ring_scatter(stream: u64, k_in: u64, v_in: u64, ring_k: u64, ring_v: u64, m: u32, kv_width: u32, start_pos: u32, ring_rows: u32) -> i32 = "q4_cuda_g_dflash2_ring_scatter";
+    priv fn g_dflash2_block_attn(stream: u64, q: u64, kb: u64, vb: u64, ring_k: u64, ring_v: u64, out: u64, block_rows: u32, nq: u32, nkv: u32, hd: u32, ring_begin: u32, ring_end: u32, ring_rows: u32, window: u32, scale: f32) -> i32 = "q4_cuda_g_dflash2_block_attn";
+    priv fn g_dflash2_selector_walk(stream: u64, head: HeadScreenDesc, x_bf16: u64, gate_bf16: u64, pred_cb_bf16: u64, succ_cb_bf16: u64, head_scratch: u64, out_tokens_i32: u64, out_scores_f32: u64, anchor_token: u32, rows: u32, rank: u32, flags: u32) -> i32 = "q4_cuda_g_dflash2_selector_walk";
+    priv fn g_mxfp8_gemm(stream: u64, x_bf16: u64, w: Mxfp8MatDesc, y_bf16: u64, m: u32, flags: u32) -> i32 = "q4_cuda_g_mxfp8_gemm";
+    priv fn g_kl_row_stats(stream: u64, logits_f32: u64, ref_top_ix: u64, ref_top_lp: u64, ref_residual: u64, out_kl: u64, out_argmax: u64, m: u32, v: u32, k_ref: u32) -> i32 = "q4_cuda_g_kl_row_stats";
 }

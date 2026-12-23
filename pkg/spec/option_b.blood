@@ -153,6 +153,12 @@ pub fn PairState.should_park_lone(ps: PairState, plain_1r_ms: f64) -> bool {
 /// 1. Copy-first bypass when context suffix match >= `min_copy_bypass` AND copy rate beats plain/DF2.
 /// 2. If DFlash2 is parked, probe on doubling cadence (`4 -> 8 -> 16`), otherwise pick best of MTP vs Plain.
 /// 3. Otherwise compare renewal-reward rates of DFlash2 vs MTP with `switch_margin = 1.05` hysteresis.
+@derive(Copy, std.Eq, std.Show)
+pub struct ModeFlags {
+    pub draft_enabled: bool
+    pub enable_mtp: bool
+}
+
 pub fn PairState.choose_mode(
     mut ps: PairState,
     copy_avail: u32,
@@ -161,13 +167,28 @@ pub fn PairState.choose_mode(
     mtp_2r_ms: f64,
     draft_enabled: bool,
 ) -> DraftMode {
+    ps.choose_mode_with_flags(copy_avail, min_copy_bypass, plain_1r_ms, mtp_2r_ms, ModeFlags { draft_enabled, enable_mtp: true })
+}
+
+/// Extended `choose_mode` with explicit `ModeFlags` (`enable_mtp: false` when no native MTP head is loaded,
+/// avoiding routing to DFlash2-emulated 1-token MTP rounds on low-accept chat prompts).
+pub fn PairState.choose_mode_with_flags(
+    mut ps: PairState,
+    copy_avail: u32,
+    min_copy_bypass: u32,
+    plain_1r_ms: f64,
+    mtp_2r_ms: f64,
+    flags: ModeFlags,
+) -> DraftMode {
+    let draft_enabled = flags.draft_enabled
+    let enable_mtp = flags.enable_mtp
     if !draft_enabled { return .Plain }
     // Lever 1: Copy-first bypass (0 ms GPU draft cost!)
     if copy_avail >= min_copy_bypass && ps.copy_acc_rate >= 0.45 {
         return .Copy
     }
     let rate_df2: f64 = (1.0 + ps.df2_acc_ema) / ps.df2_ms_ema
-    let rate_mtp: f64 = (1.0 + ps.mtp_acc_ema) / mtp_2r_ms
+    let rate_mtp: f64 = if enable_mtp { (1.0 + ps.mtp_acc_ema) / mtp_2r_ms } else { 0.0 }
     let rate_plain: f64 = 1.0 / plain_1r_ms
 
     if ps.df2_parked {
@@ -176,7 +197,7 @@ pub fn PairState.choose_mode(
             ps.rounds_since_probe = 0u64
             return .DFlash2
         }
-        if rate_mtp > rate_plain * PAIR_SWITCH_MARGIN {
+        if enable_mtp && rate_mtp > rate_plain * PAIR_SWITCH_MARGIN {
             return .Mtp
         }
         return .Plain
@@ -185,7 +206,7 @@ pub fn PairState.choose_mode(
     if ps.should_park_lone(plain_1r_ms) {
         ps.df2_parked = true
         ps.rounds_since_probe = 0u64
-        if rate_mtp > rate_plain * PAIR_SWITCH_MARGIN {
+        if enable_mtp && rate_mtp > rate_plain * PAIR_SWITCH_MARGIN {
             ps.active = .Mtp
             return .Mtp
         }
@@ -195,7 +216,7 @@ pub fn PairState.choose_mode(
 
     match ps.active {
         .DFlash2 => {
-            if rate_mtp > rate_df2 * PAIR_SWITCH_MARGIN {
+            if enable_mtp && rate_mtp > rate_df2 * PAIR_SWITCH_MARGIN {
                 ps.active = .Mtp
                 .Mtp
             } else {
@@ -203,7 +224,7 @@ pub fn PairState.choose_mode(
             }
         }
         .Mtp => {
-            if rate_df2 > rate_mtp * PAIR_SWITCH_MARGIN {
+            if !enable_mtp || rate_df2 > rate_mtp * PAIR_SWITCH_MARGIN {
                 ps.active = .DFlash2
                 .DFlash2
             } else if rate_mtp * PAIR_SWITCH_MARGIN < rate_plain {
@@ -217,7 +238,7 @@ pub fn PairState.choose_mode(
             if rate_df2 >= rate_mtp && rate_df2 > rate_plain * PAIR_SWITCH_MARGIN {
                 ps.active = .DFlash2
                 .DFlash2
-            } else if rate_mtp > rate_plain * PAIR_SWITCH_MARGIN {
+            } else if enable_mtp && rate_mtp > rate_plain * PAIR_SWITCH_MARGIN {
                 ps.active = .Mtp
                 .Mtp
             } else {

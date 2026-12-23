@@ -282,6 +282,7 @@ pub struct GdnStatePool {
     pub conv_live: cuda_ffi.DevPtr
     pub conv_snap: cuda_ffi.DevPtr
     pub ple_conv: cuda_ffi.DevPtr
+    pub ple_conv_snap: cuda_ffi.DevPtr
     pub total_vram_bytes: u64
 }
 
@@ -296,7 +297,9 @@ pub fn GdnStatePool.alloc(model_config: weights.Qwen4Config, max_slots: u32) -> 
 
     let ssm_per_layer = nv * dv * dk * 4u64 // FP32: 2,097,152 B
     let conv_per_layer = (conv_k - 1u64) * qkv_ch * 2u64 // BF16: 49,152 B
-    let ple_conv_per_slot = (model_config.ple_conv_kernel_size.to_u64() - 1u64) * model_config.hidden_size.to_u64() * 2u64
+    // Qwen4 PLE dilated causal conv1d: kernel=4, dilation=ngram_size(3), state_len=(4-1)*3=9, channels=hc_count*hidden_size=8192 (BF16: 147,456 B)
+    let ple_dil = if model_config.ngram_size > 0u32 { model_config.ngram_size.to_u64() } else { 3u64 }
+    let ple_conv_per_slot = (model_config.ple_conv_kernel_size.to_u64() - 1u64) * ple_dil * model_config.hc_count.to_u64() * model_config.hidden_size.to_u64() * 2u64
 
     let ssm_total = max_slots.to_u64() * num_gdn.to_u64() * ssm_per_layer
     let conv_total = max_slots.to_u64() * num_gdn.to_u64() * conv_per_layer
@@ -307,6 +310,7 @@ pub fn GdnStatePool.alloc(model_config: weights.Qwen4Config, max_slots: u32) -> 
     let conv_live = try { cuda_ffi.Cuda.mem_alloc(conv_total)? } catch { e => fail from_cuda(move e) }
     let conv_snap = try { cuda_ffi.Cuda.mem_alloc(conv_total)? } catch { e => fail from_cuda(move e) }
     let ple_conv = try { cuda_ffi.Cuda.mem_alloc(ple_total)? } catch { e => fail from_cuda(move e) }
+    let ple_conv_snap = try { cuda_ffi.Cuda.mem_alloc(ple_total)? } catch { e => fail from_cuda(move e) }
 
     GdnStatePool {
         num_gdn_layers: num_gdn,
@@ -319,8 +323,13 @@ pub fn GdnStatePool.alloc(model_config: weights.Qwen4Config, max_slots: u32) -> 
         conv_live,
         conv_snap,
         ple_conv,
-        total_vram_bytes: ssm_total * 2u64 + conv_total * 2u64 + ple_total,
+        ple_conv_snap,
+        total_vram_bytes: ssm_total * 2u64 + conv_total * 2u64 + ple_total * 2u64,
     }
+}
+
+pub fn GdnStatePool.ple_conv_ptr(pool: GdnStatePool, slot: u32) -> cuda_ffi.DevPtr {
+    pool.ple_conv.offset(slot.to_u64() * pool.ple_conv_bytes_per_slot)
 }
 
 pub fn GdnStatePool.ssm_ptr(pool: GdnStatePool, slot: u32, gdn_layer: u32) -> cuda_ffi.DevPtr {
@@ -366,9 +375,11 @@ pub fn GdnStatePool.snapshot_slot(pool: GdnStatePool, slot: u32, stream: cuda_ff
     let conv_slot_bytes = pool.num_gdn_layers.to_u64() * pool.conv_bytes_per_layer
     let ssm_off = slot.to_u64() * ssm_slot_bytes
     let conv_off = slot.to_u64() * conv_slot_bytes
+    let ple_off = slot.to_u64() * pool.ple_conv_bytes_per_slot
     try {
         cuda_ffi.Cuda.memcpy_dtod_async(pool.ssm_snap.offset(ssm_off), pool.ssm_live.offset(ssm_off), ssm_slot_bytes, stream)?
         cuda_ffi.Cuda.memcpy_dtod_async(pool.conv_snap.offset(conv_off), pool.conv_live.offset(conv_off), conv_slot_bytes, stream)?
+        cuda_ffi.Cuda.memcpy_dtod_async(pool.ple_conv_snap.offset(ple_off), pool.ple_conv.offset(ple_off), pool.ple_conv_bytes_per_slot, stream)?
     } catch {
         e => fail from_cuda(move e)
     }
@@ -386,16 +397,18 @@ pub fn GdnStatePool.commit_slot(pool: GdnStatePool, slot: u32, stream: cuda_ffi.
     }
 }
 
-/// Restores `slot`'s pre-verify GDN state snapshot on full rollback.
+/// Restores `slot`'s pre-verify GDN + PLE conv state snapshot on full rollback.
 pub fn GdnStatePool.rollback_slot(pool: GdnStatePool, slot: u32, stream: cuda_ffi.StreamHandle) -> () needs { cuda_ffi.Cuda } fails { Error } {
     if slot >= pool.max_slots { fail Error.InvalidSlot { slot } }
     let ssm_slot_bytes = pool.num_gdn_layers.to_u64() * pool.ssm_bytes_per_layer
     let conv_slot_bytes = pool.num_gdn_layers.to_u64() * pool.conv_bytes_per_layer
     let ssm_off = slot.to_u64() * ssm_slot_bytes
     let conv_off = slot.to_u64() * conv_slot_bytes
+    let ple_off = slot.to_u64() * pool.ple_conv_bytes_per_slot
     try {
         cuda_ffi.Cuda.memcpy_dtod_async(pool.ssm_live.offset(ssm_off), pool.ssm_snap.offset(ssm_off), ssm_slot_bytes, stream)?
         cuda_ffi.Cuda.memcpy_dtod_async(pool.conv_live.offset(conv_off), pool.conv_snap.offset(conv_off), conv_slot_bytes, stream)?
+        cuda_ffi.Cuda.memcpy_dtod_async(pool.ple_conv.offset(ple_off), pool.ple_conv_snap.offset(ple_off), pool.ple_conv_bytes_per_slot, stream)?
     } catch {
         e => fail from_cuda(move e)
     }
@@ -408,6 +421,7 @@ pub fn GdnStatePool.free_all(move pool: GdnStatePool) -> () needs { cuda_ffi.Cud
         cuda_ffi.Cuda.mem_free(pool.conv_live)?
         cuda_ffi.Cuda.mem_free(pool.conv_snap)?
         cuda_ffi.Cuda.mem_free(pool.ple_conv)?
+        cuda_ffi.Cuda.mem_free(pool.ple_conv_snap)?
     } catch {
         e => fail from_cuda(move e)
     }

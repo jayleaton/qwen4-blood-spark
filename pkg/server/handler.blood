@@ -244,16 +244,38 @@ pub fn run_tokens_via_scheduler(
     model_name: str,
     starts_in_thinking: bool,
 ) -> GenerationOutcome needs { spec.TargetModel, spec.DrafterModel } fails { Error } {
+    run_tokens_via_scheduler_with_config(tok, prompt_ids, params, model_name, starts_in_thinking, spec.SchedulerConfig {})?
+}
+
+/// Same as `run_tokens_via_scheduler` with explicit `spec.SchedulerConfig` and clean
+/// `prefill_ms` vs `decode_ms` timing split per scheduler step.
+pub fn run_tokens_via_scheduler_with_config(
+    tok: tokenizer.Tokenizer,
+    prompt_ids: [u32],
+    params: spec.SamplingParams,
+    model_name: str,
+    starts_in_thinking: bool,
+    sched_cfg: spec.SchedulerConfig,
+) -> GenerationOutcome needs { spec.TargetModel, spec.DrafterModel } fails { Error } {
     let prec: spec.DrafterPrecision = spec.DrafterModel.precision()
-    let sched: spec.Scheduler = spec.Scheduler.new(spec.SchedulerConfig {}, prec)
+    let sched: spec.Scheduler = spec.Scheduler.new(sched_cfg, prec)
     let (slot_id, req_id): (u32, u64) = sched.enqueue(prompt_ids, params) catch {
         spec.Error.InvalidArgument | spec.Error.SlotOutOfRange | spec.Error.SlotNotActive | spec.Error.BatchFull | spec.Error.BackendFailure | spec.Error.ReplayMismatch => fail .EngineFailure,
     }
+    let prefill_ns: u64 = 0u64
+    let decode_ns: u64 = 0u64
     let max_steps: u64 = params.max_tokens + prompt_ids.len() / 512u64 + 32u64
     loop (steps: u64 = 0u64) {
         if sched.active_count() == 0u64 || steps >= max_steps { break }
-        let _ = sched.step_once() catch {
+        let t_step0: u64 = std.perf.now_ns()
+        let summary: spec.StepSummary = sched.step_once() catch {
             spec.Error.InvalidArgument | spec.Error.SlotOutOfRange | spec.Error.SlotNotActive | spec.Error.BatchFull | spec.Error.BackendFailure | spec.Error.ReplayMismatch => fail .EngineFailure,
+        }
+        let dt_ns: u64 = std.perf.now_ns() - t_step0
+        if summary.did_prefill {
+            prefill_ns += dt_ns
+        } else {
+            decode_ns += dt_ns
         }
         continue(steps + 1u64)
     }
@@ -300,8 +322,8 @@ pub fn run_tokens_via_scheduler(
         content: content_buf.to_str() ?? "",
         reasoning_content: reason_buf.to_str() ?? "",
         finish_reason: fr,
-        prefill_ms: 0.0,
-        decode_ms: 0.0,
+        prefill_ms: prefill_ns.to_f64() / 1_000_000.0,
+        decode_ms: decode_ns.to_f64() / 1_000_000.0,
         draft_enabled: params.draft_enabled,
         spec_stats: stats_copy,
     }

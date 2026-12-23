@@ -150,6 +150,7 @@ pub struct SchedulerConfig {
     pub chunk_interleaved: u64 = CHUNK_INTERLEAVED,
     pub enable_copy_draft: bool = true,
     pub enable_vl3: bool = true,
+    pub enable_mtp: bool = true,
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -405,12 +406,15 @@ pub fn Scheduler.step_once(
         let chosen_mode: DraftMode = if cap_by_max == 0u32 {
             .Plain
         } else {
-            sched.slots[sidx].pair.choose_mode(
+            sched.slots[sidx].pair.choose_mode_with_flags(
                 copy_avail,
                 sched.config.min_copy_bypass,
                 plain_1r_ms,
                 mtp_2r_ms,
-                sched.slots[sidx].params.draft_enabled,
+                ModeFlags {
+                    draft_enabled: sched.slots[sidx].params.draft_enabled,
+                    enable_mtp: sched.config.enable_mtp,
+                },
             )
         }
 
