@@ -66,10 +66,12 @@ pub struct PagedKvPool {
     pub nkv: u32
     pub head_dim: u32
     pub config: KvTierConfig
+    pub total_slots: u32
     pub page_bytes_per_layer: u64
     pub k_layers: Vec<cuda_ffi.DevPtr>
     pub v_layers: Vec<cuda_ffi.DevPtr>
     pub dev_page_tables: Vec<cuda_ffi.DevPtr>
+    pub dev_page_table_ptrs: cuda_ffi.DevPtr
     pub max_pages_per_slot: u32
     pub free_pages: Vec<i32>
     pub slot_pages: Vec<Vec<PageEntry>>
@@ -98,18 +100,26 @@ pub fn PagedKvPool.alloc(model_config: weights.Qwen4Config, tier: KvTierConfig) 
         total_vram += layer_bytes * 2u64
     }
 
+    // Reserve 1 extra internal slot (`tier.max_slots`) for the exact GPU prompt snapshot cache.
+    let total_slots = tier.max_slots + 1u32
     let max_pages_per_slot = (tier.max_seq_len + tier.page_size - 1u32) / tier.page_size
-    let dev_page_tables: Vec<cuda_ffi.DevPtr> = Vec.with_capacity<cuda_ffi.DevPtr>(tier.max_slots.to_u64())
-    let slot_pages: Vec<Vec<PageEntry>> = Vec.with_capacity<Vec<PageEntry>>(tier.max_slots.to_u64())
-    let slot_seq_lens: Vec<u32> = Vec.filled(tier.max_slots.to_u64(), 0u32)
+    let dev_page_tables: Vec<cuda_ffi.DevPtr> = Vec.with_capacity<cuda_ffi.DevPtr>(total_slots.to_u64())
+    let slot_pages: Vec<Vec<PageEntry>> = Vec.with_capacity<Vec<PageEntry>>(total_slots.to_u64())
+    let slot_seq_lens: Vec<u32> = Vec.filled(total_slots.to_u64(), 0u32)
     let pt_bytes = max_pages_per_slot.to_u64() * 4u64
+    let pt_ptrs_host = std.bytes.Bytes.with_capacity(total_slots.to_u64() * 8u64)
 
-    for _ in 0u32..tier.max_slots {
+    for _ in 0u32..total_slots {
         let pt = try { cuda_ffi.Cuda.mem_alloc(pt_bytes)? } catch { e => fail from_cuda(move e) }
         dev_page_tables.push(pt)
+        pt_ptrs_host.push_u64_le(pt.raw)
         total_vram += pt_bytes
         slot_pages.push([])
     }
+    let pt_ptrs_bytes = total_slots.to_u64() * 8u64
+    let dev_page_table_ptrs = try { cuda_ffi.Cuda.mem_alloc(pt_ptrs_bytes)? } catch { e => fail from_cuda(move e) }
+    try { cuda_ffi.Cuda.memcpy_htod_sync(dev_page_table_ptrs, pt_ptrs_host.view_of())? } catch { e => fail from_cuda(move e) }
+    total_vram += pt_ptrs_bytes
 
     let free_pages: Vec<i32> = Vec.with_capacity<i32>(tier.max_gpu_pages.to_u64())
     for p in 0u32..tier.max_gpu_pages {
@@ -122,10 +132,12 @@ pub fn PagedKvPool.alloc(model_config: weights.Qwen4Config, tier: KvTierConfig) 
         nkv,
         head_dim: hd,
         config: tier.clone(),
+        total_slots,
         page_bytes_per_layer: page_bytes,
         k_layers,
         v_layers,
         dev_page_tables,
+        dev_page_table_ptrs,
         max_pages_per_slot,
         free_pages,
         slot_pages,
@@ -152,7 +164,7 @@ priv fn PagedKvPool.sync_slot_page_table(pool: PagedKvPool, slot: u32, stream: c
 
 /// Ensures `slot` has enough allocated GPU pages to hold `target_seq_len` tokens.
 pub fn PagedKvPool.ensure_capacity(mut pool: PagedKvPool, slot: u32, target_seq_len: u32, stream: cuda_ffi.StreamHandle) -> () needs { cuda_ffi.Cuda } fails { Error } {
-    if slot >= pool.config.max_slots { fail Error.InvalidSlot { slot } }
+    if slot >= pool.total_slots { fail Error.InvalidSlot { slot } }
     let needed = (target_seq_len + pool.config.page_size - 1u32) / pool.config.page_size
     if needed > pool.max_pages_per_slot {
         fail Error.InvalidArgument { msg: "sequence exceeds configured max_seq_len" }
@@ -247,7 +259,7 @@ pub fn PagedKvPool.restore_page_from_nvme(mut pool: PagedKvPool, slot: u32, logi
 }
 
 pub fn PagedKvPool.free_slot(mut pool: PagedKvPool, slot: u32) -> () fails { Error } {
-    if slot >= pool.config.max_slots { fail Error.InvalidSlot { slot } }
+    if slot >= pool.total_slots { fail Error.InvalidSlot { slot } }
     for ent in pool.slot_pages[slot.to_u64()].view_of() {
         if !ent.spilled && ent.phys_page >= 0i32 {
             pool.free_pages.push(ent.phys_page)
@@ -255,6 +267,34 @@ pub fn PagedKvPool.free_slot(mut pool: PagedKvPool, slot: u32) -> () fails { Err
     }
     pool.slot_pages[slot.to_u64()].clear()
     pool.slot_seq_lens[slot.to_u64()] = 0u32
+}
+
+/// Bit-exact GPU-to-GPU clone of all allocated full-attention KV pages from `src_slot` into `dst_slot`.
+pub fn PagedKvPool.clone_slot(mut pool: PagedKvPool, src_slot: u32, dst_slot: u32, stream: cuda_ffi.StreamHandle) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    if src_slot >= pool.total_slots { fail Error.InvalidSlot { slot: src_slot } }
+    if dst_slot >= pool.total_slots { fail Error.InvalidSlot { slot: dst_slot } }
+    if src_slot == dst_slot { return }
+    let seq_len = pool.slot_seq_lens[src_slot.to_u64()]
+    pool.free_slot(dst_slot)?
+    if seq_len == 0u32 { return }
+    pool.ensure_capacity(dst_slot, seq_len, stream)?
+    let n_pages = pool.slot_pages[src_slot.to_u64()].len()
+    for p in 0u64..n_pages {
+        let sp = pool.slot_pages[src_slot.to_u64()][p].phys_page
+        let dp = pool.slot_pages[dst_slot.to_u64()][p].phys_page
+        if sp < 0i32 || dp < 0i32 { continue }
+        let src_off = sp.to_u64() * pool.page_bytes_per_layer
+        let dst_off = dp.to_u64() * pool.page_bytes_per_layer
+        for l in 0u64..pool.num_attn_layers.to_u64() {
+            try {
+                cuda_ffi.Cuda.memcpy_dtod_async(pool.k_layers[l].offset(dst_off), pool.k_layers[l].offset(src_off), pool.page_bytes_per_layer, stream)?
+                cuda_ffi.Cuda.memcpy_dtod_async(pool.v_layers[l].offset(dst_off), pool.v_layers[l].offset(src_off), pool.page_bytes_per_layer, stream)?
+            } catch {
+                e => fail from_cuda(move e)
+            }
+        }
+    }
+    pool.slot_seq_lens[dst_slot.to_u64()] = seq_len
 }
 
 pub fn PagedKvPool.free_all(move pool: PagedKvPool) -> () needs { cuda_ffi.Cuda } fails { Error } {
@@ -267,6 +307,7 @@ pub fn PagedKvPool.free_all(move pool: PagedKvPool) -> () needs { cuda_ffi.Cuda 
     for pt in pool.dev_page_tables {
         try { cuda_ffi.Cuda.mem_free(pt)? } catch { e => fail from_cuda(move e) }
     }
+    try { cuda_ffi.Cuda.mem_free(pool.dev_page_table_ptrs)? } catch { e => fail from_cuda(move e) }
 }
 
 /// 30-layer GDN recurrent state (`S: FP32 [32, 128, 128]` = 2 MiB/layer) + conv state (`BF16 [3, 8192]`)
@@ -409,6 +450,28 @@ pub fn GdnStatePool.rollback_slot(pool: GdnStatePool, slot: u32, stream: cuda_ff
         cuda_ffi.Cuda.memcpy_dtod_async(pool.ssm_live.offset(ssm_off), pool.ssm_snap.offset(ssm_off), ssm_slot_bytes, stream)?
         cuda_ffi.Cuda.memcpy_dtod_async(pool.conv_live.offset(conv_off), pool.conv_snap.offset(conv_off), conv_slot_bytes, stream)?
         cuda_ffi.Cuda.memcpy_dtod_async(pool.ple_conv.offset(ple_off), pool.ple_conv_snap.offset(ple_off), pool.ple_conv_bytes_per_slot, stream)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+}
+
+/// Bit-exact GPU-to-GPU clone of 30-layer GDN SSM + conv + PLE conv state from `src_slot` into `dst_slot`.
+pub fn GdnStatePool.clone_slot(pool: GdnStatePool, src_slot: u32, dst_slot: u32, stream: cuda_ffi.StreamHandle) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    if src_slot >= pool.max_slots { fail Error.InvalidSlot { slot: src_slot } }
+    if dst_slot >= pool.max_slots { fail Error.InvalidSlot { slot: dst_slot } }
+    if src_slot == dst_slot { return }
+    let ssm_slot_bytes = pool.num_gdn_layers.to_u64() * pool.ssm_bytes_per_layer
+    let conv_slot_bytes = pool.num_gdn_layers.to_u64() * pool.conv_bytes_per_layer
+    let src_ssm = src_slot.to_u64() * ssm_slot_bytes
+    let dst_ssm = dst_slot.to_u64() * ssm_slot_bytes
+    let src_conv = src_slot.to_u64() * conv_slot_bytes
+    let dst_conv = dst_slot.to_u64() * conv_slot_bytes
+    let src_ple = src_slot.to_u64() * pool.ple_conv_bytes_per_slot
+    let dst_ple = dst_slot.to_u64() * pool.ple_conv_bytes_per_slot
+    try {
+        cuda_ffi.Cuda.memcpy_dtod_async(pool.ssm_live.offset(dst_ssm), pool.ssm_live.offset(src_ssm), ssm_slot_bytes, stream)?
+        cuda_ffi.Cuda.memcpy_dtod_async(pool.conv_live.offset(dst_conv), pool.conv_live.offset(src_conv), conv_slot_bytes, stream)?
+        cuda_ffi.Cuda.memcpy_dtod_async(pool.ple_conv.offset(dst_ple), pool.ple_conv.offset(src_ple), pool.ple_conv_bytes_per_slot, stream)?
     } catch {
         e => fail from_cuda(move e)
     }

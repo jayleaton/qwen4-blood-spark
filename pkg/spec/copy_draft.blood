@@ -133,6 +133,40 @@ pub fn CopyIndex.probe(
     0u32
 }
 
+/// Strict zero-allocation 4-gram-only probe for high-confidence Copy-first bypass.
+/// Unlike `probe`, never falls back to noisy 2-grams that can steal rounds from DFlash2.
+pub fn CopyIndex.probe_exact4(
+    idx: CopyIndex,
+    tokens: [u32],
+    max_drafts: u32,
+    mut out: [u32],
+) -> u32 {
+    let n: u64 = tokens.len()
+    if n < 5u64 || max_drafts == 0u32 { return 0u32 }
+    let limit: u64 = if max_drafts.to_u64() < out.len() { max_drafts.to_u64() } else { out.len() }
+    if limit == 0u64 { return 0u32 }
+    let h4: u64 = hash_ngram4(tokens[n - 4u64], tokens[n - 3u64], tokens[n - 2u64], tokens[n - 1u64])
+    let hit: u32 = idx.table4[h4]
+    if hit != COPY_NO_ENTRY {
+        let hp: u64 = hit.to_u64()
+        if hp >= 3u64 && hp + 1u64 < n {
+            if tokens[hp - 3u64] == tokens[n - 4u64]
+                && tokens[hp - 2u64] == tokens[n - 3u64]
+                && tokens[hp - 1u64] == tokens[n - 2u64]
+                && tokens[hp] == tokens[n - 1u64]
+            {
+                let avail: u64 = n - 1u64 - hp
+                let take: u64 = if avail < limit { avail } else { limit }
+                for j in 0u64..take {
+                    out[j] = tokens[hp + 1u64 + j]
+                }
+                return take.to_u32()
+            }
+        }
+    }
+    0u32
+}
+
 /// Grafts copy-indexed continuation tokens onto the tail of an existing DFlash2 draft
 /// when DFlash2/VL3 produced fewer than `target_drafts` tokens. Zero-alloc.
 pub fn CopyIndex.graft_tail(

@@ -245,7 +245,7 @@ priv fn read_u32_le(buf: [u8], idx: u64) -> u32 {
 
 /// Evaluates the full 16,384-row (8 x 2048) exact EXL3-8b KL divergence + argmax match gate
 /// against `hf_ref_top128_8x2048.safetensors` directly on GPU (~25s on GB10).
-pub fn run_kl_eval(model_dir: str, kernels_so: str, ref_path: str) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs, std.sys.Stdio } {
+pub fn run_kl_eval(model_dir: str, kernels_so: str, ref_path: str, prefill_mode: bool) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs, std.sys.Stdio } {
     let sf = try { weights.SafetensorsFile.open(ref_path)? } catch {
         e => {
             print_line("ERROR: failed opening ref safetensors: ${e}")
@@ -284,7 +284,8 @@ pub fn run_kl_eval(model_dir: str, kernels_so: str, ref_path: str) -> u8 needs {
     let n_seq = ids_meta.shape[0]
     let seq_len = ids_meta.shape[1]
     let k_ref = ix_meta.shape[2].to_u32()
-    print_line("kl_eval_ref: seqs=${n_seq} seq_len=${seq_len} total_rows=${n_seq * seq_len} k_ref=${k_ref}")
+    let mode_tag: str = if prefill_mode { "prefill" } else { "decode16" }
+    print_line("kl_eval_ref: mode=${mode_tag} seqs=${n_seq} seq_len=${seq_len} total_rows=${n_seq * seq_len} k_ref=${k_ref}")
 
     let eng_cfg = model.EngineConfig.default()
     let load_opts = weights.LoadOptions.default()
@@ -299,14 +300,14 @@ pub fn run_kl_eval(model_dir: str, kernels_so: str, ref_path: str) -> u8 needs {
     }
 
     let t0 = std.perf.now_ns()
-    let chunk: u64 = 16u64
+    let chunk: u64 = if prefill_mode { seq_len } else { 16u64 }
     let ids_buf: Vec<u8> = Vec.filled(chunk * 4u64, 0u8)
     let ix_buf: Vec<u8> = Vec.filled(chunk * k_ref.to_u64() * 4u64, 0u8)
     let lp_buf: Vec<u8> = Vec.filled(chunk * k_ref.to_u64() * 4u64, 0u8)
     let res_buf: Vec<u8> = Vec.filled(chunk * 4u64, 0u8)
-    let tok_arr: [u32; 16] = [0u32; 16]
-    let kl_arr: [f32; 16] = [0.0f32; 16]
-    let arg_arr: [u32; 16] = [0u32; 16]
+    let tok_vec: Vec<u32> = Vec.filled(chunk, 0u32)
+    let kl_vec: Vec<f32> = Vec.filled(chunk, 0.0f32)
+    let arg_vec: Vec<u32> = Vec.filled(chunk, 0u32)
 
     let total_kl: f64 = 0.0
     let max_kl: f64 = 0.0
@@ -344,19 +345,32 @@ pub fn run_kl_eval(model_dir: str, kernels_so: str, ref_path: str) -> u8 needs {
                 }
             }
             for i in 0u64..m {
-                tok_arr[i] = read_u32_le(ids_buf.view_of(), i)
+                tok_vec[i] = read_u32_le(ids_buf.view_of(), i)
             }
             try {
-                engine.eval_kl_ref_chunk(
-                    0u32,
-                    tok_arr[0u64..m],
-                    ix_buf.view_of()[0u64..mk4],
-                    lp_buf.view_of()[0u64..mk4],
-                    res_buf.view_of()[0u64..m4],
-                    k_ref,
-                    mut kl_arr[0u64..m],
-                    mut arg_arr[0u64..m],
-                )?
+                if prefill_mode {
+                    engine.eval_kl_ref_prefill_chunk(
+                        0u32,
+                        tok_vec.view_of()[0u64..m],
+                        ix_buf.view_of()[0u64..mk4],
+                        lp_buf.view_of()[0u64..mk4],
+                        res_buf.view_of()[0u64..m4],
+                        k_ref,
+                        mut kl_vec.items.slice_mut(0u64, m),
+                        mut arg_vec.items.slice_mut(0u64, m),
+                    )?
+                } else {
+                    engine.eval_kl_ref_chunk(
+                        0u32,
+                        tok_vec.view_of()[0u64..m],
+                        ix_buf.view_of()[0u64..mk4],
+                        lp_buf.view_of()[0u64..mk4],
+                        res_buf.view_of()[0u64..m4],
+                        k_ref,
+                        mut kl_vec.items.slice_mut(0u64, m),
+                        mut arg_vec.items.slice_mut(0u64, m),
+                    )?
+                }
             } catch {
                 e => {
                     print_line("ERROR: eval_kl_ref_chunk failed at seq=${s} pos=${pos}: ${e}")
@@ -366,12 +380,12 @@ pub fn run_kl_eval(model_dir: str, kernels_so: str, ref_path: str) -> u8 needs {
                 }
             }
             for i in 0u64..m {
-                let kl = kl_arr[i].to_f64()
+                let kl = kl_vec[i].to_f64()
                 seq_kl += kl
                 total_kl += kl
                 if kl > max_kl { max_kl = kl }
                 let ref_arg = read_u32_le(ix_buf.view_of(), i * k_ref.to_u64())
-                if arg_arr[i] != ref_arg {
+                if arg_vec[i] != ref_arg {
                     seq_misses += 1u64
                     argmax_misses += 1u64
                 }
@@ -487,7 +501,8 @@ pub fn dispatch_cli() -> u8 needs { cuda_ffi.Cuda, std.sys.Env, std.sys.Fs, std.
             print_line("usage: qwen4-blood kl-eval <model_dir> <kernels_so> <ref_safetensors>")
             return 2u8
         }
-        return run_kl_eval(mdir, so_p, ref_p)
+        let prefill_mode = (std.sys.Env.arg(4u64) ?? "") == "prefill"
+        return run_kl_eval(mdir, so_p, ref_p, prefill_mode)
     }
     if cmd == "serve" {
         let opts = parse_serve_options()

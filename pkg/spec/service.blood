@@ -75,6 +75,14 @@ pub service DrafterModel {
         mut draft_out: [u32],
         mut conf_out: [f32],
     ) -> u32 fails { Error }
+    fn draft_dflash2_batch(
+        slot_ids: [u32],
+        seq_pos: [u64],
+        anchor_tokens: [u32],
+        k_drafts: u32,
+        mut draft_out: [u32],
+        mut conf_out: [f32],
+    ) -> () fails { Error }
     fn draft_mtp(slot_id: u32, seq_pos: u64, anchor_token: u32, mut draft_out: [u32]) -> u32 fails { Error }
     fn precision() -> DrafterPrecision
 }

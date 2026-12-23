@@ -165,6 +165,7 @@ pub struct StepSummary {
 pub struct Scheduler {
     pub config: SchedulerConfig,
     pub live_window: LiveWindow,
+    pub draft_ms: f64,
     pub prefix_cache: PrefixCache,
     pub slots: Vec<RequestSlot>,
     pub next_req_id: u64,
@@ -182,6 +183,7 @@ pub fn Scheduler.new(config: SchedulerConfig, draft_precision: DrafterPrecision)
     Scheduler {
         config,
         live_window: lw,
+        draft_ms,
         prefix_cache: PrefixCache.new(32u64),
         slots,
         next_req_id: 1u64,
@@ -230,13 +232,18 @@ pub fn Scheduler.enqueue(
         sched.slots[free_idx].prompt_tokens.push(t)
         sched.slots[free_idx].full_history.push(t)
     }
-    sched.slots[free_idx].prefill_pos = hit
+    sched.slots[free_idx].prefill_pos = 0u64
     sched.slots[free_idx].generated = Vec.with_capacity<u32>(params.max_tokens)
     sched.slots[free_idx].anchor_token = 0u32
     sched.slots[free_idx].has_anchor = false
-    sched.slots[free_idx].gdn_committed_len = hit
+    sched.slots[free_idx].gdn_committed_len = 0u64
     sched.slots[free_idx].copy_index.reset()
     sched.slots[free_idx].copy_index.ingest_all(prompt_tokens)
+    sched.slots[free_idx].pair = PairState.new(
+        sched.draft_ms,
+        sched.live_window.verify_ms(8u32),
+        sched.live_window.verify_ms(2u32),
+    )
     sched.slots[free_idx].vl3 = Vl3Calibrator.new()
     sched.slots[free_idx].stats = Stats { prefix_cache_hits: hit }
     sched.global_stats.prefix_cache_hits += hit
@@ -272,6 +279,17 @@ pub fn Scheduler.reclaim_slot(mut sched: Scheduler, slot_id: u32) -> () needs { 
 priv fn is_stop_token(cfg: SchedulerConfig, params: SamplingParams, tok: u32) -> bool {
     if params.ignore_eos { return false }
     tok == cfg.eos_token_id || tok == cfg.eot_token_id
+}
+
+priv fn slots_share_exact_prefix(a: RequestSlot, b: RequestSlot) -> bool {
+    if a.gdn_committed_len != b.gdn_committed_len || a.anchor_token != b.anchor_token { return false }
+    let ha: [u32] = a.full_history.view_of()
+    let hb: [u32] = b.full_history.view_of()
+    if ha.len() != hb.len() { return false }
+    for i in 0u64..ha.len() {
+        if ha[i] != hb[i] { return false }
+    }
+    true
 }
 
 /// Advances one scheduler tick:
@@ -366,6 +384,7 @@ pub fn Scheduler.step_once(
     }
 
     let plain_1r_ms: f64 = sched.live_window.verify_ms(1u32)
+    let plain_batch_ms: f64 = if n_dec > 1u64 { sched.live_window.verify_ms(n_dec.to_u32()) } else { plain_1r_ms }
     let mtp_2r_ms: f64 = sched.live_window.verify_ms(2u32)
     let draft_ms: f64 = DrafterModel.precision().default_draft_ms()
     let prefix_ms: [f64; 16] = [0.0; 16]
@@ -377,10 +396,20 @@ pub fn Scheduler.step_once(
     let slot_probs: Vec<f64> = Vec.with_capacity<f64>(n_dec)
     let all_drafts: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n_dec)
     let all_confs: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_dec)
+    let t_draft0_ns: u64 = std.perf.now_ns()
+
+    // Stage A.1: Classify all active decode slots, probe CopyIndex, and detect shared-prefix peers
+    let cap_arr: [u32; 32] = [0u32; 32]
+    let copy_avail_arr: [u32; 32] = [0u32; 32]
+    let copy_buf_flat: [u32; 512] = [0u32; 512]
+    let mode_arr: [DraftMode; 32] = [.Plain; 32]
+    let reuse_arr: [u64; 32] = [n_dec; 32]
+    let rep_idx_arr: [u64; 32] = [n_dec; 32]
+    let df2_rep_dis: Vec<u64> = Vec.with_capacity<u64>(n_dec)
+    let df2_rep_max_cap: u32 = 0u32
 
     for di in 0u64..n_dec {
         let sidx: u64 = decode_indices[di]
-        let slot_id: u32 = sched.slots[sidx].slot_id
         let rem_tokens: u64 = sched.slots[sidx].params.max_tokens - sched.slots[sidx].generated.len()
         // Never propose more drafts than `rem_tokens - 1` (since bonus token adds +1)
         let cap_by_max: u32 = if rem_tokens <= 1u64 {
@@ -390,18 +419,20 @@ pub fn Scheduler.step_once(
         } else {
             (rem_tokens - 1u64).to_u32()
         }
+        cap_arr[di] = cap_by_max
 
-        let buf: [u32; 16] = [0u32; 16]
-        let conf_buf: [f32; 16] = [0.85f32; 16]
+        // Use strict 4-gram probe for Copy-first bypass (prevents 2-gram false positives from hurting DFlash2).
+        let cbase: u64 = di * 16u64
         let copy_avail: u32 = if sched.config.enable_copy_draft && cap_by_max > 0u32 {
-            sched.slots[sidx].copy_index.probe(
+            sched.slots[sidx].copy_index.probe_exact4(
                 sched.slots[sidx].full_history.view_of(),
                 cap_by_max,
-                mut buf,
+                mut copy_buf_flat[cbase..(cbase + 16u64)],
             )
         } else {
             0u32
         }
+        copy_avail_arr[di] = copy_avail
 
         let chosen_mode: DraftMode = if cap_by_max == 0u32 {
             .Plain
@@ -409,13 +440,99 @@ pub fn Scheduler.step_once(
             sched.slots[sidx].pair.choose_mode_with_flags(
                 copy_avail,
                 sched.config.min_copy_bypass,
-                plain_1r_ms,
+                plain_batch_ms,
                 mtp_2r_ms,
                 ModeFlags {
                     draft_enabled: sched.slots[sidx].params.draft_enabled,
                     enable_mtp: sched.config.enable_mtp,
                 },
             )
+        }
+        mode_arr[di] = chosen_mode
+
+        if chosen_mode == .DFlash2 {
+            let reused_from: u64 = n_dec
+            if n_dec > 2u64 {
+                for dj in 0u64..di {
+                    if mode_arr[dj] == .DFlash2 && cap_arr[dj] > 0u32 {
+                        if slots_share_exact_prefix(sched.slots[decode_indices[dj]], sched.slots[sidx]) {
+                            reused_from = dj
+                            break
+                        }
+                    }
+                }
+            }
+            reuse_arr[di] = reused_from
+            if reused_from >= n_dec {
+                rep_idx_arr[di] = df2_rep_dis.len()
+                df2_rep_dis.push(di)
+                let dc: u32 = if cap_by_max > 7u32 { 7u32 } else { cap_by_max }
+                if dc > df2_rep_max_cap { df2_rep_max_cap = dc }
+            }
+        }
+    }
+
+    // Stage A.2: When multiple distinct DFlash2 slots run concurrently (n_dec > 2, e.g. distinct.n32),
+    // draft ALL distinct representatives in ONE single batched 5-layer GPU pass instead of N serial calls
+    // or falling back to Plain! Shared-prefix groups (1 representative) stay on the graphed 1-slot path.
+    let used_batch_df2: bool = false
+    let batch_k: u32 = 0u32
+    let batch_d_out: [u32; 256] = [0u32; 256]
+    let batch_c_out: [f32; 256] = [0.85f32; 256]
+    let n_reps: u64 = df2_rep_dis.len()
+    if n_dec > 2u64 && n_reps >= 2u64 {
+        let per_slot_budget: u32 = sched.config.max_batch_rows / n_dec.to_u32()
+        let max_k_rows: u32 = if per_slot_budget > 1u32 { per_slot_budget - 1u32 } else { 0u32 }
+        let k_cand: u32 = if max_k_rows > 7u32 { 7u32 } else { max_k_rows }
+        let k_clamped: u32 = if k_cand > df2_rep_max_cap { df2_rep_max_cap } else { k_cand }
+        // Ensure n_reps * (k_clamped + 1) <= max_batch_rows and n_reps * k_clamped <= 256
+        let k_fit: u32 = k_clamped
+        while k_fit > 0u32 && (n_reps.to_u32() * (k_fit + 1u32) > sched.config.max_batch_rows || n_reps.to_u32() * k_fit > 256u32) {
+            k_fit -= 1u32
+        }
+        if k_fit >= 1u32 {
+            let rep_sids: Vec<u32> = Vec.with_capacity<u32>(n_reps)
+            let rep_pos: Vec<u64> = Vec.with_capacity<u64>(n_reps)
+            let rep_anc: Vec<u32> = Vec.with_capacity<u32>(n_reps)
+            for ri in 0u64..n_reps {
+                let sidx: u64 = decode_indices[df2_rep_dis[ri]]
+                rep_sids.push(sched.slots[sidx].slot_id)
+                rep_pos.push(sched.slots[sidx].gdn_committed_len)
+                rep_anc.push(sched.slots[sidx].anchor_token)
+            }
+            let tot_d: u64 = n_reps * k_fit.to_u64()
+            DrafterModel.draft_dflash2_batch(
+                rep_sids.view_of(),
+                rep_pos.view_of(),
+                rep_anc.view_of(),
+                k_fit,
+                mut batch_d_out[0u64..tot_d],
+                mut batch_c_out[0u64..tot_d],
+            )?
+            used_batch_df2 = true
+            batch_k = k_fit
+        } else {
+            // No batch-row headroom for speculative drafts -> fall back to Plain
+            for di in 0u64..n_dec {
+                if mode_arr[di] == .DFlash2 { mode_arr[di] = .Plain }
+            }
+        }
+    }
+
+    // Stage A.3: Assemble per-slot drafts, VL3 width selection, and copy-graft tail extension
+    for di in 0u64..n_dec {
+        let sidx: u64 = decode_indices[di]
+        let slot_id: u32 = sched.slots[sidx].slot_id
+        let cap_by_max: u32 = cap_arr[di]
+        let copy_avail: u32 = copy_avail_arr[di]
+        let chosen_mode: DraftMode = mode_arr[di]
+        let reused_from: u64 = reuse_arr[di]
+
+        let buf: [u32; 16] = [0u32; 16]
+        let conf_buf: [f32; 16] = [0.85f32; 16]
+        let cbase: u64 = di * 16u64
+        for j in 0u32..copy_avail {
+            buf[j.to_u64()] = copy_buf_flat[cbase + j.to_u64()]
         }
 
         let proposed: u32 = 0u32
@@ -444,14 +561,33 @@ pub fn Scheduler.step_once(
             }
             .DFlash2 => {
                 let df2_cap: u32 = if cap_by_max > 7u32 { 7u32 } else { cap_by_max }
-                let df2_k: u32 = DrafterModel.draft_dflash2(
-                    slot_id,
-                    sched.slots[sidx].gdn_committed_len,
-                    sched.slots[sidx].anchor_token,
-                    df2_cap,
-                    mut buf,
-                    mut conf_buf,
-                )?
+                let df2_k: u32 = if reused_from < n_dec {
+                    let src_k: u32 = raw_counts[reused_from]
+                    let take_k: u32 = if src_k < df2_cap { src_k } else { df2_cap }
+                    for j in 0u32..take_k {
+                        buf[j.to_u64()] = all_drafts[reused_from][j.to_u64()]
+                        conf_buf[j.to_u64()] = all_confs[reused_from][j.to_u64()]
+                    }
+                    take_k
+                } else if used_batch_df2 && rep_idx_arr[di] < n_reps {
+                    let ri: u64 = rep_idx_arr[di]
+                    let take_k: u32 = if batch_k < df2_cap { batch_k } else { df2_cap }
+                    let boff: u64 = ri * batch_k.to_u64()
+                    for j in 0u32..take_k {
+                        buf[j.to_u64()] = batch_d_out[boff + j.to_u64()]
+                        conf_buf[j.to_u64()] = batch_c_out[boff + j.to_u64()]
+                    }
+                    take_k
+                } else {
+                    DrafterModel.draft_dflash2(
+                        slot_id,
+                        sched.slots[sidx].gdn_committed_len,
+                        sched.slots[sidx].anchor_token,
+                        df2_cap,
+                        mut buf,
+                        mut conf_buf,
+                    )?
+                }
                 // Apply VL3 adaptive width narrowing on lone stream (n_dec == 1)
                 let after_vl3: u32 = if n_dec == 1u64 && sched.config.enable_vl3 && df2_k > 1u32 {
                     choose_drafts(sched.slots[sidx].vl3, conf_buf, df2_k, prefix_ms, draft_ms)
@@ -493,18 +629,21 @@ pub fn Scheduler.step_once(
         all_drafts.push(move d_vec)
         all_confs.push(move c_vec)
     }
+    let measured_draft_ms: f64 = (std.perf.now_ns() - t_draft0_ns).to_f64() / 1_000_000.0
 
     // Stage B: Water-filling batch width allocation (respects `max_batch_rows` without 64-row cliff)
     let assigned: [u32; 32] = [0u32; 32]
     for di in 0u64..n_dec {
         assigned[di] = raw_counts[di]
     }
+    let eff_batch_draft_ms: f64 = if measured_draft_ms > 0.2 { measured_draft_ms } else if n_reps > 0u64 { draft_ms } else { 0.0 }
     let total_rows: u32 = if n_dec > 1u64 {
-        allocate_batch_widths(
+        allocate_batch_widths_with_draft(
             sched.live_window,
             raw_counts.view_of(),
             slot_probs.view_of(),
             sched.config.max_batch_rows,
+            eff_batch_draft_ms,
             mut assigned[0u64..n_dec],
         )
     } else {
@@ -531,6 +670,7 @@ pub fn Scheduler.step_once(
     let argmax_arr: [u32; 512] = [0u32; 512]
     let total_rows_u64: u64 = total_rows.to_u64()
     if total_rows_u64 > 512u64 { fail .InvalidArgument }
+    let t_ver0_ns: u64 = std.perf.now_ns()
     TargetModel.verify_batch(
         batch_slot_ids.view_of(),
         batch_kv_offsets.view_of(),
@@ -539,11 +679,17 @@ pub fn Scheduler.step_once(
         true,
         mut argmax_arr[0u64..total_rows_u64],
     )?
+    let measured_verify_ms: f64 = (std.perf.now_ns() - t_ver0_ns).to_f64() / 1_000_000.0
+    // Feed real GPU verify timings into online LiveWindow EMA (skip sub-ms mock calls).
+    if measured_verify_ms > 1.0 {
+        sched.live_window.observe(total_rows, measured_verify_ms)
+    }
 
     // Stage D: Exact verification, ReplaySSM commit at exact verified boundary, and controller updates
     let cursor: u64 = 0u64
     let step_emitted: u32 = 0u32
-    let round_verify_ms: f64 = sched.live_window.verify_ms(total_rows)
+    let round_verify_ms: f64 = if measured_verify_ms > 1.0 { measured_verify_ms } else { sched.live_window.verify_ms(total_rows) }
+    let eff_draft_ms: f64 = if measured_draft_ms > 0.2 { measured_draft_ms } else { draft_ms }
 
     for di in 0u64..n_dec {
         let sidx: u64 = decode_indices[di]
@@ -587,11 +733,12 @@ pub fn Scheduler.step_once(
         sched.slots[sidx].gdn_committed_len += actual_emitted.to_u64()
 
         // Update VL3 + PairState + telemetry
-        let eff_round_ms: f64 = if mode_i == .DFlash2 { draft_ms + round_verify_ms } else { round_verify_ms }
+        let eff_round_ms: f64 = if mode_i == .DFlash2 && k > 0u32 { eff_draft_ms + round_verify_ms } else { round_verify_ms }
         if mode_i == .DFlash2 && k > 0u32 {
             sched.slots[sidx].vl3.observe(all_confs[di].view_of(), k.to_u64(), accepted_drafts.to_u64())
         }
-        sched.slots[sidx].pair.observe(mode_i, k, accepted_drafts, eff_round_ms, plain_1r_ms)
+        let obs_mode: DraftMode = if mode_i == .DFlash2 && k == 0u32 { .Plain } else { mode_i }
+        sched.slots[sidx].pair.observe(obs_mode, k, accepted_drafts, eff_round_ms, plain_batch_ms)
 
         sched.slots[sidx].stats.total_rounds += 1u64
         sched.slots[sidx].stats.drafted_tokens += k.to_u64()

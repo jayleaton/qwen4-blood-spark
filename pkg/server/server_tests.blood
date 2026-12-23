@@ -87,6 +87,32 @@ priv layer MockServerDrafter(think_close_slot: u32): spec.DrafterModel {
         1u32
     }
 
+    fn draft_dflash2_batch(
+        slot_ids: [u32],
+        _seq_pos: [u64],
+        anchor_tokens: [u32],
+        k_drafts: u32,
+        mut draft_out: [u32],
+        mut conf_out: [f32],
+    ) -> () fails { spec.Error } {
+        let k: u64 = k_drafts.to_u64()
+        for b in 0u64..slot_ids.len() {
+            let off: u64 = b * k
+            let anc: u32 = anchor_tokens[b]
+            for j in 0u64..k {
+                let tok: u32 = if anc == 258u32 && j == 0u64 {
+                    think_close_slot
+                } else if anc == 258u32 && j == 2u64 {
+                    257u32
+                } else {
+                    256u32
+                }
+                draft_out[off + j] = tok
+                conf_out[off + j] = 0.90f32
+            }
+        }
+    }
+
     fn draft_mtp(_slot_id: u32, _seq_pos: u64, _anchor_token: u32, mut draft_out: [u32]) -> u32 fails { spec.Error } {
         if draft_out.len() == 0u64 { return 0u32 }
         draft_out[0] = 256u32

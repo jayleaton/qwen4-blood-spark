@@ -184,6 +184,36 @@ priv layer LiveTargetAndDrafter(
         }
     }
 
+    fn draft_dflash2_batch(
+        slot_ids: [u32],
+        seq_pos: [u64],
+        anchor_tokens: [u32],
+        k_drafts: u32,
+        mut draft_out: [u32],
+        mut conf_out: [f32],
+    ) -> () fails { spec.Error } {
+        let n_out = slot_ids.len() * k_drafts.to_u64()
+        if n_out == 0u64 { return }
+        let res = std.sync.Shared.with_mutex<EngineBundle, Result<(Vec<u32>, Vec<f32>), model.Error>>(bundle, |mut b: EngineBundle| -> Result<(Vec<u32>, Vec<f32>), model.Error> {
+            let td: Vec<u32> = Vec.filled(n_out, 0u32)
+            let tc: Vec<f32> = Vec.filled(n_out, 0.0f32)
+            let r = try b.drafter.draft_dflash2_batch(mut b.engine, slot_ids, seq_pos, anchor_tokens, k_drafts, mut td.items.slice_mut(0u64, n_out), mut tc.items.slice_mut(0u64, n_out))
+            match r {
+                .Ok(_) => Result.Ok((move td, move tc)),
+                .Err(e) => Result.Err(move e),
+            }
+        })
+        match res {
+            .Ok((td, tc)) => {
+                for i in 0u64..n_out {
+                    draft_out[i] = td[i]
+                    conf_out[i] = tc[i]
+                }
+            }
+            .Err(e) => fail log_and_map_model_err("draft_dflash2_batch", e),
+        }
+    }
+
     fn draft_mtp(slot_id: u32, seq_pos: u64, anchor_token: u32, mut draft_out: [u32]) -> u32 fails { spec.Error } {
         if draft_out.len() == 0u64 { return 0u32 }
         let res = std.sync.Shared.with_mutex<EngineBundle, Result<(u32, u32), model.Error>>(bundle, |mut b: EngineBundle| -> Result<(u32, u32), model.Error> {
@@ -333,7 +363,622 @@ pub fn run_serve_inprocess_smoke() -> bool needs { cuda_ffi.Cuda, std.sys.Fs, st
     ok_all
 }
 
-/// Launches the real TCP HTTP/1.1 + SSE OpenAI server (`server.serve_loop`).
+@derive(Copy, std.Eq, std.Show)
+priv enum ConnState {
+    Reading,
+    ReadyGen,
+    ReadyTeacherForce,
+    Running,
+    Closed,
+}
+
+priv struct ClientConn {
+    pub fd: i32
+    pub state: ConnState
+    pub read_buf: Vec<u8>
+    pub hdr_end_found: bool
+    pub hdr_end: u64
+    pub expected_len: u64
+    pub is_chat: bool
+    pub stream: bool
+    pub return_token_ids: bool
+    pub starts_in_thinking: bool
+    pub draft_enabled: bool
+    pub prompt_ids: Vec<u32>
+    pub params: spec.SamplingParams
+    pub tf_req: server.TeacherForceRequest
+    pub slot_id: u32
+    pub req_id: u64
+    pub prefill_ns: u64
+    pub decode_ns: u64
+}
+
+priv fn ClientConn.new(fd: i32) -> ClientConn {
+    ClientConn {
+        fd,
+        state: .Reading,
+        read_buf: Vec.with_capacity<u8>(4096u64),
+        hdr_end_found: false,
+        hdr_end: 0u64,
+        expected_len: 0u64,
+        is_chat: true,
+        stream: false,
+        return_token_ids: false,
+        starts_in_thinking: false,
+        draft_enabled: true,
+        prompt_ids: [],
+        params: spec.SamplingParams {},
+        tf_req: server.TeacherForceRequest { token_ids: [], top_k: 32u32 },
+        slot_id: 0u32,
+        req_id: 0u64,
+        prefill_ns: 0u64,
+        decode_ns: 0u64,
+    }
+}
+
+priv fn find_crlfcrlf_u8(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let limit: u64 = buf.len() - 3u64
+    for i in 0u64..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn make_json_resp(status: u16, body: str) -> server.HttpResponse {
+    server.HttpResponse {
+        status,
+        content_type: "application/json",
+        body: body.clone(),
+        is_sse: false,
+    }
+}
+
+priv fn make_sse_resp(body: str) -> server.HttpResponse {
+    server.HttpResponse {
+        status: 200u16,
+        content_type: "text/event-stream",
+        body: body.clone(),
+        is_sse: true,
+    }
+}
+
+priv fn send_resp_and_close(fd: i32, resp: server.HttpResponse) needs { cuda_ffi.Cuda } {
+    let wire: Vec<u8> = server.encode_http_response(resp)
+    let _ = (try cuda_ffi.Cuda.net_send_all(fd, wire.view_of())).ok()
+    let _ = (try cuda_ffi.Cuda.net_close(fd)).ok()
+}
+
+priv fn finish_reason_label(fr: spec.FinishReason) -> str {
+    match fr {
+        .Stop => "stop",
+        .Length => "length",
+        .Cancelled => "cancelled",
+        .None => "stop",
+    }
+}
+
+priv fn build_generation_outcome(
+    tok: tokenizer.Tokenizer,
+    model_name: str,
+    conn: ClientConn,
+    slot: spec.RequestSlot,
+) -> server.GenerationOutcome {
+    let gen_ids: Vec<u32> = slot.generated.clone()
+    let fr: str = finish_reason_label(slot.finish_reason)
+    let stats_copy: spec.Stats = spec.Stats {
+        total_rounds: slot.stats.total_rounds,
+        copy_rounds: slot.stats.copy_rounds,
+        dflash2_rounds: slot.stats.dflash2_rounds,
+        mtp_rounds: slot.stats.mtp_rounds,
+        plain_rounds: slot.stats.plain_rounds,
+        drafted_tokens: slot.stats.drafted_tokens,
+        accepted_draft_tokens: slot.stats.accepted_draft_tokens,
+        emitted_tokens: slot.stats.emitted_tokens,
+        prefill_chunks: slot.stats.prefill_chunks,
+        prefix_cache_hits: slot.stats.prefix_cache_hits,
+    }
+    let splitter: tokenizer.ResponseSplitter = tokenizer.ResponseSplitter.new(tok, conn.starts_in_thinking)
+    let reason_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let content_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..gen_ids.len() {
+        let delta: tokenizer.ChannelDelta = splitter.push_token(tok, gen_ids[i])
+        match delta.channel {
+            .Reasoning => reason_buf.push_str(delta.text),
+            .Content => content_buf.push_str(delta.text),
+            .None => {}
+        }
+    }
+    let tail: tokenizer.ChannelDelta = splitter.flush()
+    match tail.channel {
+        .Reasoning => reason_buf.push_str(tail.text),
+        .Content => content_buf.push_str(tail.text),
+        .None => {}
+    }
+    server.GenerationOutcome {
+        request_id: "cmpl-blood-${conn.req_id}",
+        model: model_name.clone(),
+        prompt_tokens: conn.prompt_ids.len(),
+        generated_tokens: gen_ids,
+        content: content_buf.to_str() ?? "",
+        reasoning_content: reason_buf.to_str() ?? "",
+        finish_reason: fr,
+        prefill_ms: conn.prefill_ns.to_f64() / 1_000_000.0,
+        decode_ms: conn.decode_ns.to_f64() / 1_000_000.0,
+        draft_enabled: conn.draft_enabled,
+        spec_stats: stats_copy,
+    }
+}
+
+priv fn dispatch_completed_read(
+    mut conn: ClientConn,
+    tok: tokenizer.Tokenizer,
+    model_name: str,
+) -> bool needs { cuda_ffi.Cuda } {
+    // Returns true if request was immediately answered and counted as served.
+    let req_opt: Option<server.HttpRequest> = try {
+        .Some(server.parse_http_request(conn.read_buf.view_of())?)
+    } catch {
+        server.Error.BadRequest | server.Error.JsonError | server.Error.NotFound | server.Error.MethodNotAllowed | server.Error.EngineFailure | server.Error.IoFailure => .None,
+    }
+    let .Some(req) = req_opt else {
+        send_resp_and_close(conn.fd, make_json_resp(400u16, server.format_error_json("Malformed HTTP request", "invalid_request_error")))
+        conn.state = .Closed
+        return true
+    }
+
+    if req.path == "/health" {
+        if req.method != "GET" {
+            send_resp_and_close(conn.fd, make_json_resp(405u16, server.format_error_json("Method not allowed", "invalid_request_error")))
+        } else {
+            send_resp_and_close(conn.fd, make_json_resp(200u16, server.format_health_json(true, model_name)))
+        }
+        conn.state = .Closed
+        return true
+    }
+
+    if req.path == "/v1/models" {
+        if req.method != "GET" {
+            send_resp_and_close(conn.fd, make_json_resp(405u16, server.format_error_json("Method not allowed", "invalid_request_error")))
+        } else {
+            send_resp_and_close(conn.fd, make_json_resp(200u16, server.format_models_json(model_name)))
+        }
+        conn.state = .Closed
+        return true
+    }
+
+    if req.path == "/v1/internal/teacher_force" {
+        if req.method != "POST" {
+            send_resp_and_close(conn.fd, make_json_resp(405u16, server.format_error_json("POST required", "invalid_request_error")))
+            conn.state = .Closed
+            return true
+        }
+        let parsed_opt: Option<server.TeacherForceRequest> = try {
+            .Some(server.parse_teacher_force_request(req.body)?)
+        } catch {
+            server.Error.BadRequest | server.Error.JsonError | server.Error.NotFound | server.Error.MethodNotAllowed | server.Error.EngineFailure | server.Error.IoFailure => .None,
+        }
+        let .Some(tf_req) = parsed_opt else {
+            send_resp_and_close(conn.fd, make_json_resp(400u16, server.format_error_json("Invalid teacher_force JSON", "invalid_request_error")))
+            conn.state = .Closed
+            return true
+        }
+        conn.tf_req = move tf_req
+        conn.read_buf = []
+        conn.state = .ReadyTeacherForce
+        return false
+    }
+
+    if req.path == "/v1/chat/completions" {
+        if req.method != "POST" {
+            send_resp_and_close(conn.fd, make_json_resp(405u16, server.format_error_json("POST required", "invalid_request_error")))
+            conn.state = .Closed
+            return true
+        }
+        let parsed_opt: Option<server.ChatRequest> = try {
+            .Some(server.parse_chat_request(req.body)?)
+        } catch {
+            server.Error.BadRequest | server.Error.JsonError | server.Error.NotFound | server.Error.MethodNotAllowed | server.Error.EngineFailure | server.Error.IoFailure => .None,
+        }
+        let .Some(chat_req) = parsed_opt else {
+            send_resp_and_close(conn.fd, make_json_resp(400u16, server.format_error_json("Invalid chat completion JSON", "invalid_request_error")))
+            conn.state = .Closed
+            return true
+        }
+        let enc_opt: Option<(Vec<u32>, bool)> = try {
+            let pids: Vec<u32> = tokenizer.encode_chat(tok, chat_req.messages.view_of(), [], chat_req.chat_options)?
+            let effort: tokenizer.ReasoningEffort = tokenizer.resolve_effort(chat_req.chat_options)?
+            .Some((move pids, effort != .Off))
+        } catch {
+            tokenizer.TemplateError.ConflictingThinkingSettings | tokenizer.TemplateError.EmptyToolName => .None,
+            tokenizer.Error.BadModelLine | tokenizer.Error.BadBase64 | tokenizer.Error.BadRank | tokenizer.Error.MissingByteToken | tokenizer.Error.UnknownPiece | tokenizer.Error.IoFailure => .None,
+        }
+        let .Some((pids, starts_thinking)) = enc_opt else {
+            send_resp_and_close(conn.fd, make_json_resp(400u16, server.format_error_json("Invalid chat template options", "invalid_request_error")))
+            conn.state = .Closed
+            return true
+        }
+        conn.is_chat = true
+        conn.stream = chat_req.stream
+        conn.return_token_ids = chat_req.return_token_ids
+        conn.starts_in_thinking = starts_thinking
+        conn.draft_enabled = chat_req.draft
+        conn.prompt_ids = move pids
+        conn.params = spec.SamplingParams {
+            temperature: chat_req.temperature,
+            top_p: chat_req.top_p,
+            top_k: chat_req.top_k,
+            seed: chat_req.seed,
+            max_tokens: chat_req.max_tokens,
+            ignore_eos: chat_req.ignore_eos,
+            draft_enabled: chat_req.draft,
+        }
+        conn.read_buf = []
+        conn.state = .ReadyGen
+        return false
+    }
+
+    if req.path == "/v1/completions" {
+        if req.method != "POST" {
+            send_resp_and_close(conn.fd, make_json_resp(405u16, server.format_error_json("POST required", "invalid_request_error")))
+            conn.state = .Closed
+            return true
+        }
+        let parsed_opt: Option<server.CompletionRequest> = try {
+            .Some(server.parse_completion_request(req.body)?)
+        } catch {
+            server.Error.BadRequest | server.Error.JsonError | server.Error.NotFound | server.Error.MethodNotAllowed | server.Error.EngineFailure | server.Error.IoFailure => .None,
+        }
+        let .Some(cmpl_req) = parsed_opt else {
+            send_resp_and_close(conn.fd, make_json_resp(400u16, server.format_error_json("Invalid completion JSON", "invalid_request_error")))
+            conn.state = .Closed
+            return true
+        }
+        let enc_opt: Option<Vec<u32>> = try {
+            .Some(tok.encode(cmpl_req.prompt, true)?)
+        } catch {
+            tokenizer.Error.BadModelLine | tokenizer.Error.BadBase64 | tokenizer.Error.BadRank | tokenizer.Error.MissingByteToken | tokenizer.Error.UnknownPiece | tokenizer.Error.IoFailure => .None,
+        }
+        let .Some(pids) = enc_opt else {
+            send_resp_and_close(conn.fd, make_json_resp(500u16, server.format_error_json("Tokenization failed", "server_error")))
+            conn.state = .Closed
+            return true
+        }
+        conn.is_chat = false
+        conn.stream = cmpl_req.stream
+        conn.return_token_ids = cmpl_req.return_token_ids
+        conn.starts_in_thinking = false
+        conn.draft_enabled = cmpl_req.draft
+        conn.prompt_ids = move pids
+        conn.params = spec.SamplingParams {
+            temperature: cmpl_req.temperature,
+            top_p: cmpl_req.top_p,
+            top_k: cmpl_req.top_k,
+            seed: cmpl_req.seed,
+            max_tokens: cmpl_req.max_tokens,
+            ignore_eos: cmpl_req.ignore_eos,
+            draft_enabled: cmpl_req.draft,
+        }
+        conn.read_buf = []
+        conn.state = .ReadyGen
+        return false
+    }
+
+    send_resp_and_close(conn.fd, make_json_resp(404u16, server.format_error_json("Route not found", "not_found_error")))
+    conn.state = .Closed
+    true
+}
+
+/// Non-blocking multi-client continuous-batching HTTP/1.1 + SSE server driving ONE persistent
+/// `spec.Scheduler` (`max_slots=32`, `max_batch_rows=128`) over `cuda_ffi.Cuda.net_*`.
+priv fn run_serve_batched(
+    options: ServeOptions,
+    model_name: str,
+    tok: tokenizer.Tokenizer,
+    bundle: std.sync.Shared<std.sync.Mutex<EngineBundle>>,
+    prec: spec.DrafterPrecision,
+) -> u8 needs { cuda_ffi.Cuda, std.sys.Stdio } {
+    let listen_fd: i32 = try {
+        cuda_ffi.Cuda.net_listen(options.host, options.port)?
+    } catch {
+        e => {
+            print_line("ERROR: net_listen failed: ${e}")
+            return 1u8
+        }
+    }
+
+    let sched_cfg = spec.SchedulerConfig {
+        max_slots: 32u64,
+        max_batch_rows: 256u32,
+        enable_mtp: false,
+    }
+    let sched: spec.Scheduler = spec.Scheduler.new(sched_cfg, prec)
+    let conns: Vec<ClientConn> = Vec.with_capacity<ClientConn>(64u64)
+    let recv_buf: Vec<u8> = Vec.filled(16384u64, 0u8)
+    let poll_fds: Vec<i32> = Vec.with_capacity<i32>(128u64)
+
+    let served: u64 = 0u64
+    let prev_active: u64 = 0u64
+    let burst_start_ns: u64 = 0u64
+
+    provide { LiveTargetAndDrafter(bundle, prec) } {
+        loop {
+            if options.max_requests > 0u64 && served >= options.max_requests && sched.active_count() == 0u64 {
+                break
+            }
+
+            // 1. Accept all pending non-blocking TCP connections
+            loop {
+                if conns.len() >= 120u64 { break }
+                let cfd: i32 = (try cuda_ffi.Cuda.net_accept_nb(listen_fd)).ok() ?? -1i32
+                if cfd < 0i32 { break }
+                conns.push(ClientConn.new(cfd))
+            }
+
+            // 2. Non-blocking read across all Reading connections
+            for i in 0u64..conns.len() {
+                if conns[i].state != .Reading { continue }
+                let got_eof: bool = false
+                let got_err: bool = false
+                loop (r_iter: u64 = 0u64) {
+                    if r_iter >= 64u64 { break }
+                    let n_res = try cuda_ffi.Cuda.net_recv_nb(conns[i].fd, mut recv_buf.items.slice_mut(0u64, 16384u64))
+                    match n_res {
+                        .Ok(n) => {
+                            if n > 0i32 {
+                                let nu: u64 = n.to_u64()
+                                for k in 0u64..nu {
+                                    conns[i].read_buf.push(recv_buf[k])
+                                }
+                                if !conns[i].hdr_end_found {
+                                    if find_crlfcrlf_u8(conns[i].read_buf.view_of()) is .Some(he) {
+                                        let h_opt: Option<server.HttpRequest> = try {
+                                            .Some(server.parse_http_request(conns[i].read_buf.view_of()[0u64..(he + 4u64)])?)
+                                        } catch {
+                                            server.Error.BadRequest | server.Error.JsonError | server.Error.NotFound | server.Error.MethodNotAllowed | server.Error.EngineFailure | server.Error.IoFailure => .None,
+                                        }
+                                        if h_opt is .Some(h_req) {
+                                            let cl: u64 = server.content_length_header(h_req)
+                                            conns[i].hdr_end_found = true
+                                            conns[i].hdr_end = he
+                                            conns[i].expected_len = he + 4u64 + cl
+                                        } else {
+                                            send_resp_and_close(conns[i].fd, make_json_resp(400u16, server.format_error_json("Malformed HTTP headers", "invalid_request_error")))
+                                            conns[i].state = .Closed
+                                            served += 1u64
+                                            break
+                                        }
+                                    }
+                                }
+                                if conns[i].hdr_end_found && conns[i].read_buf.len() >= conns[i].expected_len {
+                                    break
+                                }
+                                continue(r_iter + 1u64)
+                            } else if n == -2i32 {
+                                got_eof = true
+                                break
+                            } else {
+                                // -1 = EAGAIN (no more bytes right now)
+                                break
+                            }
+                        }
+                        .Err(_) => {
+                            got_err = true
+                            break
+                        }
+                    }
+                }
+                if conns[i].state != .Reading { continue }
+                if got_err {
+                    let _ = (try cuda_ffi.Cuda.net_close(conns[i].fd)).ok()
+                    conns[i].state = .Closed
+                    continue
+                }
+                let complete: bool = (conns[i].hdr_end_found && conns[i].read_buf.len() >= conns[i].expected_len)
+                    || (got_eof && conns[i].read_buf.len() > 0u64)
+                if complete {
+                    if dispatch_completed_read(mut conns[i], tok, model_name) {
+                        served += 1u64
+                    }
+                } else if got_eof {
+                    let _ = (try cuda_ffi.Cuda.net_close(conns[i].fd)).ok()
+                    conns[i].state = .Closed
+                }
+            }
+
+            // 3. Handle /v1/internal/teacher_force when scheduler is idle
+            if sched.active_count() == 0u64 {
+                for i in 0u64..conns.len() {
+                    if conns[i].state != .ReadyTeacherForce { continue }
+                    let tf_res = std.sync.Shared.with_mutex<EngineBundle, Result<Vec<model.TeacherForceEntry>, model.Error>>(
+                        bundle,
+                        |mut b: EngineBundle| -> Result<Vec<model.TeacherForceEntry>, model.Error> {
+                            try b.engine.teacher_force_top_k(conns[i].tf_req.token_ids.view_of(), conns[i].tf_req.top_k)
+                        },
+                    )
+                    match tf_res {
+                        .Ok(entries) => {
+                            let rows: Vec<server.TeacherForceRow> = Vec.with_capacity<server.TeacherForceRow>(entries.len())
+                            for j in 0u64..entries.len() {
+                                let e = entries[j]
+                                rows.push(server.TeacherForceRow {
+                                    argmax_id: e.argmax_id,
+                                    top_ids: e.top_ids.clone(),
+                                    top_logits: e.top_logits.clone(),
+                                })
+                            }
+                            send_resp_and_close(conns[i].fd, make_json_resp(200u16, server.format_teacher_force_json(rows.view_of())))
+                        }
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("serve_err[teacher_force]: ${e}")
+                            send_resp_and_close(conns[i].fd, make_json_resp(500u16, server.format_error_json("Teacher force failed", "server_error")))
+                        }
+                    }
+                    conns[i].state = .Closed
+                    served += 1u64
+                }
+            }
+
+            // 4. Burst arrival coalescing when waking from idle so concurrent multi-client batches
+            //    (copies.x4/x16, distinct.n32, sparkdash.c32) enter the GPU batch together.
+            let reading_n: u64 = 0u64
+            let ready_gen_n: u64 = 0u64
+            let ready_tf_n: u64 = 0u64
+            for i in 0u64..conns.len() {
+                if conns[i].state == .Reading { reading_n += 1u64 }
+                else if conns[i].state == .ReadyGen { ready_gen_n += 1u64 }
+                else if conns[i].state == .ReadyTeacherForce { ready_tf_n += 1u64 }
+            }
+            if prev_active == 0u64 && sched.active_count() == 0u64 && (reading_n > 0u64 || ready_gen_n > 0u64) {
+                if burst_start_ns == 0u64 {
+                    burst_start_ns = std.perf.now_ns()
+                }
+                let elapsed_ns: u64 = std.perf.now_ns() - burst_start_ns
+                if elapsed_ns < 3_000_000u64 && (reading_n > 0u64 || elapsed_ns < 1_500_000u64) {
+                    poll_fds = []
+                    poll_fds.push(listen_fd)
+                    for i in 0u64..conns.len() {
+                        if conns[i].state == .Reading && poll_fds.len() < 128u64 {
+                            poll_fds.push(conns[i].fd)
+                        }
+                    }
+                    let _ = (try cuda_ffi.Cuda.net_poll(poll_fds.view_of(), 1i32)).ok()
+                    continue
+                }
+            }
+
+            // 5. Enqueue ReadyGen connections into available scheduler slots (up to 32)
+            for i in 0u64..conns.len() {
+                if conns[i].state != .ReadyGen { continue }
+                if sched.active_count() >= 32u64 { break }
+                let enq_res = try sched.enqueue(conns[i].prompt_ids.view_of(), conns[i].params)
+                match enq_res {
+                    .Ok((sid, rid)) => {
+                        conns[i].slot_id = sid
+                        conns[i].req_id = rid
+                        conns[i].prefill_ns = 0u64
+                        conns[i].decode_ns = 0u64
+                        conns[i].state = .Running
+                        burst_start_ns = 0u64
+                    }
+                    .Err(_) => {
+                        send_resp_and_close(conns[i].fd, make_json_resp(500u16, server.format_error_json("Failed to enqueue request", "server_error")))
+                        conns[i].state = .Closed
+                        served += 1u64
+                    }
+                }
+            }
+
+            // 6. Execute one continuous-batching GPU scheduler step
+            let act: u64 = sched.active_count()
+            prev_active = act
+            if act > 0u64 {
+                let pre_chunks: [u64; 32] = [0u64; 32]
+                let was_decoding: [bool; 32] = [false; 32]
+                for s in 0u64..sched.slots.len() {
+                    pre_chunks[s] = sched.slots[s].stats.prefill_chunks
+                    was_decoding[s] = sched.slots[s].state == .Decoding
+                }
+
+                let t_step0: u64 = std.perf.now_ns()
+                let step_res = try sched.step_once()
+                let dt_ns: u64 = std.perf.now_ns() - t_step0
+
+                match step_res {
+                    .Ok(summary) => {
+                        for i in 0u64..conns.len() {
+                            if conns[i].state != .Running { continue }
+                            let sidx: u64 = conns[i].slot_id.to_u64()
+                            if summary.did_prefill {
+                                if sched.slots[sidx].stats.prefill_chunks > pre_chunks[sidx] {
+                                    conns[i].prefill_ns += dt_ns
+                                }
+                            } else if was_decoding[sidx] {
+                                conns[i].decode_ns += dt_ns
+                            }
+                            let st: spec.SlotState = sched.slots[sidx].state
+                            if st == .Finished || st == .Cancelled {
+                                let outcome = build_generation_outcome(tok, model_name, conns[i], sched.slots[sidx])
+                                let resp: server.HttpResponse = if conns[i].is_chat {
+                                    if conns[i].stream {
+                                        make_sse_resp(server.format_chat_sse_stream(outcome, conns[i].return_token_ids))
+                                    } else {
+                                        make_json_resp(200u16, server.format_chat_response_json(outcome, conns[i].return_token_ids))
+                                    }
+                                } else {
+                                    if conns[i].stream {
+                                        make_sse_resp(server.format_completion_sse_stream(outcome, conns[i].return_token_ids))
+                                    } else {
+                                        make_json_resp(200u16, server.format_completion_response_json(outcome, conns[i].return_token_ids))
+                                    }
+                                }
+                                send_resp_and_close(conns[i].fd, resp)
+                                let _ = (try sched.reclaim_slot(conns[i].slot_id)).ok()
+                                conns[i].state = .Closed
+                                served += 1u64
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("serve_err[step_once]: ${e}")
+                        for i in 0u64..conns.len() {
+                            if conns[i].state != .Running { continue }
+                            let _ = (try sched.cancel_slot(conns[i].slot_id)).ok()
+                            let _ = (try sched.reclaim_slot(conns[i].slot_id)).ok()
+                            send_resp_and_close(conns[i].fd, make_json_resp(500u16, server.format_error_json("Inference engine failure", "server_error")))
+                            conns[i].state = .Closed
+                            served += 1u64
+                        }
+                    }
+                }
+            }
+
+            // 7. Compact closed connections
+            let has_closed: bool = for i in 0u64..conns.len() {
+                if conns[i].state == .Closed { break true }
+            } else {
+                false
+            }
+            if has_closed {
+                let alive: Vec<ClientConn> = Vec.with_capacity<ClientConn>(conns.len())
+                for i in 0u64..conns.len() {
+                    if conns[i].state != .Closed {
+                        alive.push(conns[i].clone())
+                    }
+                }
+                conns = move alive
+            }
+
+            // 8. Sleep briefly in poll() only when completely idle
+            if sched.active_count() == 0u64 && ready_gen_n == 0u64 && ready_tf_n == 0u64 {
+                burst_start_ns = 0u64
+                poll_fds = []
+                poll_fds.push(listen_fd)
+                for i in 0u64..conns.len() {
+                    if conns[i].state == .Reading && poll_fds.len() < 128u64 {
+                        poll_fds.push(conns[i].fd)
+                    }
+                }
+                let _ = (try cuda_ffi.Cuda.net_poll(poll_fds.view_of(), 50i32)).ok()
+            }
+        }
+    }
+
+    for i in 0u64..conns.len() {
+        if conns[i].state != .Closed {
+            let _ = (try cuda_ffi.Cuda.net_close(conns[i].fd)).ok()
+        }
+    }
+    let _ = (try cuda_ffi.Cuda.net_close(listen_fd)).ok()
+    print_line("serve_done: port=${options.port}")
+    0u8
+}
+
+/// Launches the real TCP HTTP/1.1 + SSE OpenAI server.
+/// Uses the non-blocking continuous-batching event loop (`run_serve_batched`) in live GPU mode,
+/// and falls back to `server.serve_loop` in `--mock` mode.
 pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let tok = try {
         load_tokenizer_for_serve(options.model_dir)?
@@ -396,11 +1041,27 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
         }
     }
 
+    if !options.mock_mode {
+        // Warm up M=1 CUDA Graph on slot 0 before announcing ready so first request pays zero capture overhead.
+        let _ = (try engine.decode_step(0u32, 1u32)).ok()
+        let _ = (try engine.reset_slot(0u32)).ok()
+    }
+
     let mode_str = if options.mock_mode { "mock" } else { "live" }
     let vocab_sz = tok.tokens.len() + tok.special_names.len()
     print_line("serve_ready: mode=${mode_str} model=${model_name} host=${options.host} port=${options.port} drafter_bits=${options.drafter_bits} vocab=${vocab_sz} max_requests=${options.max_requests}")
 
     let bundle = std.sync.Shared.new_mutex<EngineBundle>(EngineBundle { engine, drafter, precision: prec })
+
+    if !options.mock_mode {
+        let rc = run_serve_batched(options, model_name, tok, bundle, prec)
+        std.sync.Shared.release_mutex_with<EngineBundle>(move bundle, |move b: EngineBundle| {
+            let _ = (try model.Dflash2Drafter.free_all(move b.drafter)).ok()
+            let _ = (try model.Qwen4Engine.free_all(move b.engine)).ok()
+        })
+        return rc
+    }
+
     let cfg = server.Config {
         host: options.host.clone(),
         port: options.port,

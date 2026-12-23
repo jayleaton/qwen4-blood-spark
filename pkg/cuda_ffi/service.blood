@@ -111,8 +111,31 @@ pub service Cuda {
     fn g_dflash2_ring_scatter(stream: StreamHandle, k_in: DevPtr, v_in: DevPtr, ring_k: DevPtr, ring_v: DevPtr, m: u32, kv_width: u32, start_pos: u32, ring_rows: u32) -> () fails { CudaError }
     fn g_dflash2_block_attn(stream: StreamHandle, q: DevPtr, kb: DevPtr, vb: DevPtr, ring_k: DevPtr, ring_v: DevPtr, out: DevPtr, block_rows: u32, nq: u32, nkv: u32, hd: u32, ring_begin: u32, ring_end: u32, ring_rows: u32, window: u32, scale: f32) -> () fails { CudaError }
     fn g_dflash2_selector_walk(stream: StreamHandle, head: HeadScreenDesc, x_bf16: DevPtr, gate_bf16: DevPtr, pred_cb_bf16: DevPtr, succ_cb_bf16: DevPtr, head_scratch: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, anchor_token: u32, rows: u32, rank: u32, flags: u32) -> () fails { CudaError }
+    fn g_dflash2_qk_norm_rope_dev(stream: StreamHandle, norm_w: DevPtr, x_inout: DevPtr, meta_dev: DevPtr, m: u32, n_heads: u32, hd: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
+    fn g_dflash2_block_attn_dev(stream: StreamHandle, q: DevPtr, kb: DevPtr, vb: DevPtr, ring_k: DevPtr, ring_v: DevPtr, meta_dev: DevPtr, out: DevPtr, block_rows: u32, nq: u32, nkv: u32, hd: u32, ring_rows: u32, window: u32, scale: f32) -> () fails { CudaError }
+    fn g_dflash2_selector_walk_dev(stream: StreamHandle, head: HeadScreenDesc, x_bf16: DevPtr, gate_bf16: DevPtr, pred_cb_bf16: DevPtr, succ_cb_bf16: DevPtr, meta_dev: DevPtr, head_scratch: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, rows: u32, rank: u32, flags: u32) -> () fails { CudaError }
+    fn g_ple_apply_batched(stream: StreamHandle, h_inout: DevPtr, key_raw: DevPtr, val_in: DevPtr, norm_key: DevPtr, norm_query: DevPtr, norm_conv: DevPtr, conv_w_f16: DevPtr, conv_state_base: DevPtr, tmp_gated: DevPtr, tmp_normed: DevPtr, slot_ids: DevPtr, slot_row_off: DevPtr, slot_row_cnt: DevPtr, n_slots: u32, m: u32, d: u32, eps: f32) -> () fails { CudaError }
+    fn g_ple_apply_ro(stream: StreamHandle, h_inout: DevPtr, key_raw: DevPtr, val_in: DevPtr, norm_key: DevPtr, norm_query: DevPtr, norm_conv: DevPtr, conv_w_f16: DevPtr, conv_state: DevPtr, tmp_gated: DevPtr, tmp_normed: DevPtr, m: u32, d: u32, eps: f32) -> () fails { CudaError }
+    fn g_ple_apply_batched_ro(stream: StreamHandle, h_inout: DevPtr, key_raw: DevPtr, val_in: DevPtr, norm_key: DevPtr, norm_query: DevPtr, norm_conv: DevPtr, conv_w_f16: DevPtr, conv_state_base: DevPtr, tmp_gated: DevPtr, tmp_normed: DevPtr, slot_ids: DevPtr, slot_row_off: DevPtr, slot_row_cnt: DevPtr, n_slots: u32, m: u32, d: u32, eps: f32) -> () fails { CudaError }
+    fn g_gdn_state_replay_batched(stream: StreamHandle, qkv: DevPtr, a_proj: DevPtr, b_proj: DevPtr, conv_w: DevPtr, a_log: DevPtr, dt_bias: DevPtr, conv_base: DevPtr, ssm_base: DevPtr, slot_ids: DevPtr, slot_row_off: DevPtr, slot_acc_len: DevPtr, n_slots: u32, num_gdn_layers: u32, gdn_layer: u32, flags: u32) -> () fails { CudaError }
+    fn g_ple_conv_replay_batched(stream: StreamHandle, gated_key: DevPtr, conv_state_base: DevPtr, slot_ids: DevPtr, slot_row_off: DevPtr, slot_acc_len: DevPtr, n_slots: u32, ch: u32) -> () fails { CudaError }
+    fn g_dflash2_qk_norm_rope_batched(stream: StreamHandle, norm_w: DevPtr, x_inout: DevPtr, pos_ids: DevPtr, m: u32, n_heads: u32, hd: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
+    fn g_dflash2_ring_scatter_batched(stream: StreamHandle, k_in: DevPtr, v_in: DevPtr, ring_k_base: DevPtr, ring_v_base: DevPtr, row_slot: DevPtr, pos_ids: DevPtr, m: u32, kv_width: u32, ring_slots: u32, num_layers: u32, layer: u32, ring_rows: u32) -> () fails { CudaError }
+    fn g_dflash2_block_attn_batched(stream: StreamHandle, q: DevPtr, kb: DevPtr, vb: DevPtr, ring_k_base: DevPtr, ring_v_base: DevPtr, slot_ids: DevPtr, ring_begins: DevPtr, ring_ends: DevPtr, out: DevPtr, n_slots: u32, block_rows: u32, nq: u32, nkv: u32, hd: u32, ring_slots: u32, num_layers: u32, layer: u32, ring_rows: u32, window: u32, scale: f32) -> () fails { CudaError }
+    fn g_dflash2_gather_masks(stream: StreamHandle, src: DevPtr, dst: DevPtr, n_slots: u32, block_rows: u32, k_drafts: u32, d: u32) -> () fails { CudaError }
+    fn g_dflash2_selector_walk_batched(stream: StreamHandle, head: HeadScreenDesc, x_bf16: DevPtr, gate_bf16: DevPtr, pred_cb_bf16: DevPtr, succ_cb_bf16: DevPtr, anchor_tokens: DevPtr, head_scratch: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, n_slots: u32, k_drafts: u32, rank: u32, flags: u32) -> () fails { CudaError }
+    fn g_gdn_decode_sigmoid_batched(stream: StreamHandle, qkv: DevPtr, z: DevPtr, a_proj: DevPtr, b_proj: DevPtr, conv_w: DevPtr, a_log: DevPtr, dt_bias: DevPtr, norm_w: DevPtr, conv_base: DevPtr, ssm_base: DevPtr, y_out: DevPtr, slot_ids: DevPtr, slot_row_off: DevPtr, slot_row_cnt: DevPtr, n_slots: u32, m: u32, num_gdn_layers: u32, gdn_layer: u32, eps: f32, flags: u32) -> () fails { CudaError }
+    fn g_full_attn_qkv_prep_batched(stream: StreamHandle, q_raw: DevPtr, k_in: DevPtr, v_in: DevPtr, q_nw: DevPtr, k_nw: DevPtr, positions: DevPtr, row_slot: DevPtr, page_table_ptrs: DevPtr, k_cache: DevPtr, v_cache: DevPtr, q_out: DevPtr, q_gate_out: DevPtr, m: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, rope_dim: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
+    fn g_attn_decode_gqa_batched(stream: StreamHandle, q: DevPtr, q_gate: DevPtr, k_cache: DevPtr, v_cache: DevPtr, row_slot: DevPtr, page_table_ptrs: DevPtr, positions: DevPtr, y_out: DevPtr, m: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, scale: f32) -> () fails { CudaError }
     fn g_mxfp8_gemm(stream: StreamHandle, x_bf16: DevPtr, w: Mxfp8MatDesc, y_bf16: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
     fn g_kl_row_stats(stream: StreamHandle, logits_f32: DevPtr, ref_top_ix: DevPtr, ref_top_lp: DevPtr, ref_residual: DevPtr, out_kl: DevPtr, out_argmax: DevPtr, m: u32, v: u32, k_ref: u32) -> () fails { CudaError }
+
+    fn net_listen(host: str, port: u16) -> i32 fails { CudaError }
+    fn net_accept_nb(listen_fd: i32) -> i32 fails { CudaError }
+    fn net_recv_nb(fd: i32, mut buf: [u8]) -> i32 fails { CudaError }
+    fn net_send_all(fd: i32, buf: [u8]) -> () fails { CudaError }
+    fn net_poll(fds: [i32], timeout_ms: i32) -> i32 fails { CudaError }
+    fn net_close(fd: i32) -> () fails { CudaError }
 }
 
 priv fn check_drv(rc: i32, op: str) -> () fails { CudaError } {
@@ -518,12 +541,109 @@ pub layer Live: Cuda needs { Sys } {
         check_kern(Sys.g_dflash2_selector_walk(stream.raw, head, x_bf16.raw, gate_bf16.raw, pred_cb_bf16.raw, succ_cb_bf16.raw, head_scratch.raw, out_tokens_i32.raw, out_scores_f32.raw, anchor_token, rows, rank, flags), "q4g_dflash2_selector_walk")?
     }
 
+    fn g_dflash2_qk_norm_rope_dev(stream: StreamHandle, norm_w: DevPtr, x_inout: DevPtr, meta_dev: DevPtr, m: u32, n_heads: u32, hd: u32, rope_theta: f32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_qk_norm_rope_dev(stream.raw, norm_w.raw, x_inout.raw, meta_dev.raw, m, n_heads, hd, rope_theta, eps), "q4g_dflash2_qk_norm_rope_dev")?
+    }
+
+    fn g_dflash2_block_attn_dev(stream: StreamHandle, q: DevPtr, kb: DevPtr, vb: DevPtr, ring_k: DevPtr, ring_v: DevPtr, meta_dev: DevPtr, out: DevPtr, block_rows: u32, nq: u32, nkv: u32, hd: u32, ring_rows: u32, window: u32, scale: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_block_attn_dev(stream.raw, q.raw, kb.raw, vb.raw, ring_k.raw, ring_v.raw, meta_dev.raw, out.raw, block_rows, nq, nkv, hd, ring_rows, window, scale), "q4g_dflash2_block_attn_dev")?
+    }
+
+    fn g_dflash2_selector_walk_dev(stream: StreamHandle, head: HeadScreenDesc, x_bf16: DevPtr, gate_bf16: DevPtr, pred_cb_bf16: DevPtr, succ_cb_bf16: DevPtr, meta_dev: DevPtr, head_scratch: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, rows: u32, rank: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_selector_walk_dev(stream.raw, head, x_bf16.raw, gate_bf16.raw, pred_cb_bf16.raw, succ_cb_bf16.raw, meta_dev.raw, head_scratch.raw, out_tokens_i32.raw, out_scores_f32.raw, rows, rank, flags), "q4g_dflash2_selector_walk_dev")?
+    }
+
+    fn g_ple_apply_batched(stream: StreamHandle, h_inout: DevPtr, key_raw: DevPtr, val_in: DevPtr, norm_key: DevPtr, norm_query: DevPtr, norm_conv: DevPtr, conv_w_f16: DevPtr, conv_state_base: DevPtr, tmp_gated: DevPtr, tmp_normed: DevPtr, slot_ids: DevPtr, slot_row_off: DevPtr, slot_row_cnt: DevPtr, n_slots: u32, m: u32, d: u32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_ple_apply_batched(stream.raw, h_inout.raw, key_raw.raw, val_in.raw, norm_key.raw, norm_query.raw, norm_conv.raw, conv_w_f16.raw, conv_state_base.raw, tmp_gated.raw, tmp_normed.raw, slot_ids.raw, slot_row_off.raw, slot_row_cnt.raw, n_slots, m, d, eps), "q4g_ple_apply_batched")?
+    }
+
+    fn g_ple_apply_ro(stream: StreamHandle, h_inout: DevPtr, key_raw: DevPtr, val_in: DevPtr, norm_key: DevPtr, norm_query: DevPtr, norm_conv: DevPtr, conv_w_f16: DevPtr, conv_state: DevPtr, tmp_gated: DevPtr, tmp_normed: DevPtr, m: u32, d: u32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_ple_apply_ro(stream.raw, h_inout.raw, key_raw.raw, val_in.raw, norm_key.raw, norm_query.raw, norm_conv.raw, conv_w_f16.raw, conv_state.raw, tmp_gated.raw, tmp_normed.raw, m, d, eps), "q4g_ple_apply_ro")?
+    }
+
+    fn g_ple_apply_batched_ro(stream: StreamHandle, h_inout: DevPtr, key_raw: DevPtr, val_in: DevPtr, norm_key: DevPtr, norm_query: DevPtr, norm_conv: DevPtr, conv_w_f16: DevPtr, conv_state_base: DevPtr, tmp_gated: DevPtr, tmp_normed: DevPtr, slot_ids: DevPtr, slot_row_off: DevPtr, slot_row_cnt: DevPtr, n_slots: u32, m: u32, d: u32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_ple_apply_batched_ro(stream.raw, h_inout.raw, key_raw.raw, val_in.raw, norm_key.raw, norm_query.raw, norm_conv.raw, conv_w_f16.raw, conv_state_base.raw, tmp_gated.raw, tmp_normed.raw, slot_ids.raw, slot_row_off.raw, slot_row_cnt.raw, n_slots, m, d, eps), "q4g_ple_apply_batched_ro")?
+    }
+
+    fn g_gdn_state_replay_batched(stream: StreamHandle, qkv: DevPtr, a_proj: DevPtr, b_proj: DevPtr, conv_w: DevPtr, a_log: DevPtr, dt_bias: DevPtr, conv_base: DevPtr, ssm_base: DevPtr, slot_ids: DevPtr, slot_row_off: DevPtr, slot_acc_len: DevPtr, n_slots: u32, num_gdn_layers: u32, gdn_layer: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_gdn_state_replay_batched(stream.raw, qkv.raw, a_proj.raw, b_proj.raw, conv_w.raw, a_log.raw, dt_bias.raw, conv_base.raw, ssm_base.raw, slot_ids.raw, slot_row_off.raw, slot_acc_len.raw, n_slots, num_gdn_layers, gdn_layer, flags), "q4g_gdn_state_replay_batched")?
+    }
+
+    fn g_ple_conv_replay_batched(stream: StreamHandle, gated_key: DevPtr, conv_state_base: DevPtr, slot_ids: DevPtr, slot_row_off: DevPtr, slot_acc_len: DevPtr, n_slots: u32, ch: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_ple_conv_replay_batched(stream.raw, gated_key.raw, conv_state_base.raw, slot_ids.raw, slot_row_off.raw, slot_acc_len.raw, n_slots, ch), "q4g_ple_conv_replay_batched")?
+    }
+
+    fn g_dflash2_qk_norm_rope_batched(stream: StreamHandle, norm_w: DevPtr, x_inout: DevPtr, pos_ids: DevPtr, m: u32, n_heads: u32, hd: u32, rope_theta: f32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_qk_norm_rope_batched(stream.raw, norm_w.raw, x_inout.raw, pos_ids.raw, m, n_heads, hd, rope_theta, eps), "q4g_dflash2_qk_norm_rope_batched")?
+    }
+
+    fn g_dflash2_ring_scatter_batched(stream: StreamHandle, k_in: DevPtr, v_in: DevPtr, ring_k_base: DevPtr, ring_v_base: DevPtr, row_slot: DevPtr, pos_ids: DevPtr, m: u32, kv_width: u32, ring_slots: u32, num_layers: u32, layer: u32, ring_rows: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_ring_scatter_batched(stream.raw, k_in.raw, v_in.raw, ring_k_base.raw, ring_v_base.raw, row_slot.raw, pos_ids.raw, m, kv_width, ring_slots, num_layers, layer, ring_rows), "q4g_dflash2_ring_scatter_batched")?
+    }
+
+    fn g_dflash2_block_attn_batched(stream: StreamHandle, q: DevPtr, kb: DevPtr, vb: DevPtr, ring_k_base: DevPtr, ring_v_base: DevPtr, slot_ids: DevPtr, ring_begins: DevPtr, ring_ends: DevPtr, out: DevPtr, n_slots: u32, block_rows: u32, nq: u32, nkv: u32, hd: u32, ring_slots: u32, num_layers: u32, layer: u32, ring_rows: u32, window: u32, scale: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_block_attn_batched(stream.raw, q.raw, kb.raw, vb.raw, ring_k_base.raw, ring_v_base.raw, slot_ids.raw, ring_begins.raw, ring_ends.raw, out.raw, n_slots, block_rows, nq, nkv, hd, ring_slots, num_layers, layer, ring_rows, window, scale), "q4g_dflash2_block_attn_batched")?
+    }
+
+    fn g_dflash2_gather_masks(stream: StreamHandle, src: DevPtr, dst: DevPtr, n_slots: u32, block_rows: u32, k_drafts: u32, d: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_gather_masks(stream.raw, src.raw, dst.raw, n_slots, block_rows, k_drafts, d), "q4g_dflash2_gather_masks")?
+    }
+
+    fn g_dflash2_selector_walk_batched(stream: StreamHandle, head: HeadScreenDesc, x_bf16: DevPtr, gate_bf16: DevPtr, pred_cb_bf16: DevPtr, succ_cb_bf16: DevPtr, anchor_tokens: DevPtr, head_scratch: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, n_slots: u32, k_drafts: u32, rank: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_selector_walk_batched(stream.raw, head, x_bf16.raw, gate_bf16.raw, pred_cb_bf16.raw, succ_cb_bf16.raw, anchor_tokens.raw, head_scratch.raw, out_tokens_i32.raw, out_scores_f32.raw, n_slots, k_drafts, rank, flags), "q4g_dflash2_selector_walk_batched")?
+    }
+
+    fn g_gdn_decode_sigmoid_batched(stream: StreamHandle, qkv: DevPtr, z: DevPtr, a_proj: DevPtr, b_proj: DevPtr, conv_w: DevPtr, a_log: DevPtr, dt_bias: DevPtr, norm_w: DevPtr, conv_base: DevPtr, ssm_base: DevPtr, y_out: DevPtr, slot_ids: DevPtr, slot_row_off: DevPtr, slot_row_cnt: DevPtr, n_slots: u32, m: u32, num_gdn_layers: u32, gdn_layer: u32, eps: f32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_gdn_decode_sigmoid_batched(stream.raw, qkv.raw, z.raw, a_proj.raw, b_proj.raw, conv_w.raw, a_log.raw, dt_bias.raw, norm_w.raw, conv_base.raw, ssm_base.raw, y_out.raw, slot_ids.raw, slot_row_off.raw, slot_row_cnt.raw, n_slots, m, num_gdn_layers, gdn_layer, eps, flags), "q4g_gdn_decode_sigmoid_batched")?
+    }
+
+    fn g_full_attn_qkv_prep_batched(stream: StreamHandle, q_raw: DevPtr, k_in: DevPtr, v_in: DevPtr, q_nw: DevPtr, k_nw: DevPtr, positions: DevPtr, row_slot: DevPtr, page_table_ptrs: DevPtr, k_cache: DevPtr, v_cache: DevPtr, q_out: DevPtr, q_gate_out: DevPtr, m: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, rope_dim: u32, rope_theta: f32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_full_attn_qkv_prep_batched(stream.raw, q_raw.raw, k_in.raw, v_in.raw, q_nw.raw, k_nw.raw, positions.raw, row_slot.raw, page_table_ptrs.raw, k_cache.raw, v_cache.raw, q_out.raw, q_gate_out.raw, m, page_size, nq, nkv, hd, rope_dim, rope_theta, eps), "q4g_full_attn_qkv_prep_batched")?
+    }
+
+    fn g_attn_decode_gqa_batched(stream: StreamHandle, q: DevPtr, q_gate: DevPtr, k_cache: DevPtr, v_cache: DevPtr, row_slot: DevPtr, page_table_ptrs: DevPtr, positions: DevPtr, y_out: DevPtr, m: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, scale: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_attn_decode_gqa_batched(stream.raw, q.raw, q_gate.raw, k_cache.raw, v_cache.raw, row_slot.raw, page_table_ptrs.raw, positions.raw, y_out.raw, m, page_size, nq, nkv, hd, scale), "q4g_attn_decode_gqa_batched")?
+    }
+
     fn g_mxfp8_gemm(stream: StreamHandle, x_bf16: DevPtr, w: Mxfp8MatDesc, y_bf16: DevPtr, m: u32, flags: u32) -> () fails { CudaError } {
         check_kern(Sys.g_mxfp8_gemm(stream.raw, x_bf16.raw, w, y_bf16.raw, m, flags), "q4g_mxfp8_gemm_small_m")?
     }
 
     fn g_kl_row_stats(stream: StreamHandle, logits_f32: DevPtr, ref_top_ix: DevPtr, ref_top_lp: DevPtr, ref_residual: DevPtr, out_kl: DevPtr, out_argmax: DevPtr, m: u32, v: u32, k_ref: u32) -> () fails { CudaError } {
         check_kern(Sys.g_kl_row_stats(stream.raw, logits_f32.raw, ref_top_ix.raw, ref_top_lp.raw, ref_residual.raw, out_kl.raw, out_argmax.raw, m, v, k_ref), "q4g_kl_row_stats")?
+    }
+
+    fn net_listen(host: str, port: u16) -> i32 fails { CudaError } {
+        let fd: i32 = -1i32
+        check_drv(Sys.net_listen(std.bytes.of_str(host), port, mut fd), "net_listen")?
+        fd
+    }
+
+    fn net_accept_nb(listen_fd: i32) -> i32 fails { CudaError } {
+        let cfd: i32 = -1i32
+        check_drv(Sys.net_accept_nb(listen_fd, mut cfd), "net_accept_nb")?
+        cfd
+    }
+
+    fn net_recv_nb(fd: i32, mut buf: [u8]) -> i32 fails { CudaError } {
+        let n: i32 = 0i32
+        let rc = Sys.net_recv_nb(fd, mut buf, mut n)
+        if rc != 0i32 { return -3i32 }
+        n
+    }
+
+    fn net_send_all(fd: i32, buf: [u8]) -> () fails { CudaError } {
+        check_drv(Sys.net_send_all(fd, buf), "net_send_all")?
+    }
+
+    fn net_poll(fds: [i32], timeout_ms: i32) -> i32 fails { CudaError } {
+        let r: i32 = 0i32
+        check_drv(Sys.net_poll(fds, timeout_ms, mut r), "net_poll")?
+        r
+    }
+
+    fn net_close(fd: i32) -> () fails { CudaError } {
+        let _ = Sys.net_close(fd)
     }
 }
 
@@ -655,8 +775,31 @@ pub layer Mock: Cuda {
     fn g_dflash2_ring_scatter(_s: StreamHandle, _ki: DevPtr, _vi: DevPtr, _rk: DevPtr, _rv: DevPtr, _m: u32, _kw: u32, _sp: u32, _rr: u32) -> () fails { CudaError } {}
     fn g_dflash2_block_attn(_s: StreamHandle, _q: DevPtr, _kb: DevPtr, _vb: DevPtr, _rk: DevPtr, _rv: DevPtr, _o: DevPtr, _bl: u32, _nq: u32, _nkv: u32, _hd: u32, _rb: u32, _re: u32, _rr: u32, _w: u32, _sc: f32) -> () fails { CudaError } {}
     fn g_dflash2_selector_walk(_s: StreamHandle, _h: HeadScreenDesc, _x: DevPtr, _g: DevPtr, _pc: DevPtr, _sc: DevPtr, _hs: DevPtr, _ot: DevPtr, _os: DevPtr, _at: u32, _r: u32, _rk: u32, _fl: u32) -> () fails { CudaError } {}
+    fn g_dflash2_qk_norm_rope_dev(_s: StreamHandle, _nw: DevPtr, _x: DevPtr, _md: DevPtr, _m: u32, _nh: u32, _hd: u32, _th: f32, _ep: f32) -> () fails { CudaError } {}
+    fn g_dflash2_block_attn_dev(_s: StreamHandle, _q: DevPtr, _kb: DevPtr, _vb: DevPtr, _rk: DevPtr, _rv: DevPtr, _md: DevPtr, _o: DevPtr, _bl: u32, _nq: u32, _nkv: u32, _hd: u32, _rr: u32, _w: u32, _sc: f32) -> () fails { CudaError } {}
+    fn g_dflash2_selector_walk_dev(_s: StreamHandle, _h: HeadScreenDesc, _x: DevPtr, _g: DevPtr, _pc: DevPtr, _sc: DevPtr, _md: DevPtr, _hs: DevPtr, _ot: DevPtr, _os: DevPtr, _r: u32, _rk: u32, _fl: u32) -> () fails { CudaError } {}
+    fn g_ple_apply_batched(_s: StreamHandle, _h: DevPtr, _kr: DevPtr, _v: DevPtr, _nk: DevPtr, _nq: DevPtr, _nc: DevPtr, _cw: DevPtr, _cs: DevPtr, _tg: DevPtr, _tn: DevPtr, _si: DevPtr, _so: DevPtr, _sc: DevPtr, _ns: u32, _m: u32, _d: u32, _ep: f32) -> () fails { CudaError } {}
+    fn g_ple_apply_ro(_s: StreamHandle, _h: DevPtr, _kr: DevPtr, _v: DevPtr, _nk: DevPtr, _nq: DevPtr, _nc: DevPtr, _cw: DevPtr, _cs: DevPtr, _tg: DevPtr, _tn: DevPtr, _m: u32, _d: u32, _ep: f32) -> () fails { CudaError } {}
+    fn g_ple_apply_batched_ro(_s: StreamHandle, _h: DevPtr, _kr: DevPtr, _v: DevPtr, _nk: DevPtr, _nq: DevPtr, _nc: DevPtr, _cw: DevPtr, _cs: DevPtr, _tg: DevPtr, _tn: DevPtr, _si: DevPtr, _so: DevPtr, _sc: DevPtr, _ns: u32, _m: u32, _d: u32, _ep: f32) -> () fails { CudaError } {}
+    fn g_gdn_state_replay_batched(_s: StreamHandle, _q: DevPtr, _a: DevPtr, _b: DevPtr, _cw: DevPtr, _al: DevPtr, _db: DevPtr, _cb: DevPtr, _sb: DevPtr, _si: DevPtr, _so: DevPtr, _sa: DevPtr, _ns: u32, _ng: u32, _gl: u32, _fl: u32) -> () fails { CudaError } {}
+    fn g_ple_conv_replay_batched(_s: StreamHandle, _gk: DevPtr, _cs: DevPtr, _si: DevPtr, _so: DevPtr, _sa: DevPtr, _ns: u32, _ch: u32) -> () fails { CudaError } {}
+    fn g_dflash2_qk_norm_rope_batched(_s: StreamHandle, _nw: DevPtr, _x: DevPtr, _p: DevPtr, _m: u32, _nh: u32, _hd: u32, _th: f32, _ep: f32) -> () fails { CudaError } {}
+    fn g_dflash2_ring_scatter_batched(_s: StreamHandle, _ki: DevPtr, _vi: DevPtr, _rk: DevPtr, _rv: DevPtr, _rs: DevPtr, _p: DevPtr, _m: u32, _kw: u32, _rsl: u32, _nl: u32, _l: u32, _rr: u32) -> () fails { CudaError } {}
+    fn g_dflash2_block_attn_batched(_s: StreamHandle, _q: DevPtr, _kb: DevPtr, _vb: DevPtr, _rk: DevPtr, _rv: DevPtr, _si: DevPtr, _rb: DevPtr, _re: DevPtr, _o: DevPtr, _ns: u32, _bl: u32, _nq: u32, _nkv: u32, _hd: u32, _rsl: u32, _nl: u32, _l: u32, _rr: u32, _w: u32, _sc: f32) -> () fails { CudaError } {}
+    fn g_dflash2_gather_masks(_s: StreamHandle, _src: DevPtr, _dst: DevPtr, _ns: u32, _bl: u32, _kd: u32, _d: u32) -> () fails { CudaError } {}
+    fn g_dflash2_selector_walk_batched(_s: StreamHandle, _h: HeadScreenDesc, _x: DevPtr, _g: DevPtr, _pc: DevPtr, _sc: DevPtr, _at: DevPtr, _hs: DevPtr, _ot: DevPtr, _os: DevPtr, _ns: u32, _kd: u32, _rk: u32, _fl: u32) -> () fails { CudaError } {}
+    fn g_gdn_decode_sigmoid_batched(_s: StreamHandle, _q: DevPtr, _z: DevPtr, _a: DevPtr, _b: DevPtr, _cw: DevPtr, _al: DevPtr, _db: DevPtr, _nw: DevPtr, _cb: DevPtr, _sb: DevPtr, _y: DevPtr, _si: DevPtr, _so: DevPtr, _sc: DevPtr, _ns: u32, _m: u32, _ng: u32, _gl: u32, _ep: f32, _fl: u32) -> () fails { CudaError } {}
+    fn g_full_attn_qkv_prep_batched(_s: StreamHandle, _qr: DevPtr, _ki: DevPtr, _vi: DevPtr, _qn: DevPtr, _kn: DevPtr, _p: DevPtr, _rs: DevPtr, _pt: DevPtr, _kc: DevPtr, _vc: DevPtr, _qo: DevPtr, _qg: DevPtr, _m: u32, _ps: u32, _nq: u32, _nkv: u32, _hd: u32, _rd: u32, _rt: f32, _ep: f32) -> () fails { CudaError } {}
+    fn g_attn_decode_gqa_batched(_s: StreamHandle, _q: DevPtr, _qg: DevPtr, _kc: DevPtr, _vc: DevPtr, _rs: DevPtr, _pt: DevPtr, _p: DevPtr, _y: DevPtr, _m: u32, _ps: u32, _nq: u32, _nkv: u32, _hd: u32, _sc: f32) -> () fails { CudaError } {}
     fn g_mxfp8_gemm(_s: StreamHandle, _x: DevPtr, _w: Mxfp8MatDesc, _y: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
     fn g_kl_row_stats(_s: StreamHandle, _l: DevPtr, _ix: DevPtr, _lp: DevPtr, _res: DevPtr, _ok: DevPtr, _oa: DevPtr, _m: u32, _v: u32, _kr: u32) -> () fails { CudaError } {}
+
+    fn net_listen(_host: str, _port: u16) -> i32 fails { CudaError } { -1i32 }
+    fn net_accept_nb(_listen_fd: i32) -> i32 fails { CudaError } { -1i32 }
+    fn net_recv_nb(_fd: i32, mut _buf: [u8]) -> i32 fails { CudaError } { -1i32 }
+    fn net_send_all(_fd: i32, _buf: [u8]) -> () fails { CudaError } {}
+    fn net_poll(_fds: [i32], _timeout_ms: i32) -> i32 fails { CudaError } { 0i32 }
+    fn net_close(_fd: i32) -> () fails { CudaError } {}
 }
 
 // ---------- Linear RAII Resource Handles ----------

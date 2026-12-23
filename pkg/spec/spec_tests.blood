@@ -83,6 +83,34 @@ priv layer MockDrafter(seed: u64, prec: DrafterPrecision, match_mod: u64): Draft
         k.to_u32()
     }
 
+    fn draft_dflash2_batch(
+        slot_ids: [u32],
+        seq_pos: [u64],
+        anchor_tokens: [u32],
+        k_drafts: u32,
+        mut draft_out: [u32],
+        mut conf_out: [f32],
+    ) -> () fails { Error } {
+        let k: u64 = k_drafts.to_u64()
+        for b in 0u64..slot_ids.len() {
+            let sid: u32 = slot_ids[b]
+            let sp: u64 = seq_pos[b]
+            let prev: u32 = anchor_tokens[b]
+            let off: u64 = b * k
+            for j in 0u64..k {
+                let h: u64 = splitmix64(seed ^ sid.to_u64() ^ sp ^ j)
+                let proposed_tok: u32 = if (h % match_mod) == 0u64 {
+                    9999u32
+                } else {
+                    oracle_next_token(4242u64 ^ sid.to_u64(), sp + j + 1u64, prev)
+                }
+                draft_out[off + j] = proposed_tok
+                conf_out[off + j] = if j < 3u64 { 0.92f32 } else { 0.45f32 }
+                prev = proposed_tok
+            }
+        }
+    }
+
     fn draft_mtp(slot_id: u32, seq_pos: u64, anchor_token: u32, mut draft_out: [u32]) -> u32 fails { Error } {
         if draft_out.len() == 0u64 { return 0u32 }
         draft_out[0] = oracle_next_token(4242u64 ^ slot_id.to_u64(), seq_pos + 1u64, anchor_token)

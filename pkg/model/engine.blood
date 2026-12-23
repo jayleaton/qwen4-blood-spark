@@ -4,7 +4,7 @@
 namespace model
 
 pub const DFLASH_TAP_COUNT: u32 = 5u32
-pub const GRAPH_BUCKET_COUNT: u64 = 7u64
+pub const GRAPH_BUCKET_COUNT: u64 = 16u64
 pub const PLE_SLAB_ROWS: u32 = 256u32
 
 @derive(Eq, Show)
@@ -18,7 +18,7 @@ pub struct EngineConfig {
 
 pub fn EngineConfig.default() -> EngineConfig {
     EngineConfig {
-        max_decode_rows: 16u32,
+        max_decode_rows: 256u32,
         max_prefill_chunk: 4096u32,
         enable_pdl: true,
         enable_cuda_graph: true,
@@ -86,6 +86,10 @@ pub struct ScratchArena {
     pub replay_b: cuda_ffi.DevPtr
     pub replay_b_stride: u64
     pub replay_ple_key: cuda_ffi.DevPtr
+    pub batch_row_slot_dev: cuda_ffi.DevPtr
+    pub batch_slot_ids_dev: cuda_ffi.DevPtr
+    pub batch_slot_row_off_dev: cuda_ffi.DevPtr
+    pub batch_slot_row_cnt_dev: cuda_ffi.DevPtr
 }
 
 priv fn align256(x: u64) -> u64 {
@@ -139,13 +143,17 @@ pub fn ScratchArena.alloc(model_config: weights.Qwen4Config, engine_config: Engi
     let ple_emb_sz = align256(max_m * ple_dim * 2u64)
     let ple_val_sz = align256(ple_slab * d * 2u64)
     let ple_tmp_sz = align256(ple_slab * hc_w * 2u64)
-    let split_z_sz = align256(ws_req.scratch_bytes)
+    let split_z_min: u64 = if dec_m > 16u64 { 24_000_000u64 } else { ws_req.scratch_bytes }
+    let split_z_sz = align256(if ws_req.scratch_bytes > split_z_min { ws_req.scratch_bytes } else { split_z_min })
     let cnt_sz = align256(65536u64)
-    let moe_sc_sz = align256(16_777_216u64)
+    let moe_sc_sz = align256(24_000_000u64)
     let mxfp8_sz = align256(mxfp8_ws_sz)
     let kv_cont_sz = align256(kv_cont_max * nkv * hd * 2u64)
-    let exact_head_sc_min = dec_m * model_config.vocab_size.to_u64() * 4u64 + 65536u64
-    let head_sc_req = if ws_req.head_screen_bytes > exact_head_sc_min { ws_req.head_screen_bytes } else { exact_head_sc_min }
+    let head_sc_rows = if dec_m > 16u64 { 16u64 } else { dec_m }
+    let exact_head_sc_min = head_sc_rows * model_config.vocab_size.to_u64() * 4u64 + 65536u64
+    let batch_dflash_head_min: u64 = if dec_m > 16u64 { 36_000_000u64 } else { 0u64 }
+    let head_sc_base = if ws_req.head_screen_bytes > exact_head_sc_min { ws_req.head_screen_bytes } else { exact_head_sc_min }
+    let head_sc_req = if head_sc_base > batch_dflash_head_min { head_sc_base } else { batch_dflash_head_min }
     let head_sc_sz = align256(head_sc_req)
     let gdn_ws_sz = align256(ws_req.gdn_wy_bytes)
     let logits_f32_sz = align256(model_config.vocab_size.to_u64() * 4u64)
@@ -162,6 +170,8 @@ pub fn ScratchArena.alloc(model_config: weights.Qwen4Config, engine_config: Engi
     let rqkv_sz = rqkv_stride * num_gdn
     let rab_sz = rab_stride * num_gdn
     let rple_sz = align256(dec_m * hc_w * 2u64)
+    let b_rslot_sz = align256(dec_m * 4u64)
+    let b_slot_meta_sz = align256(64u64 * 4u64)
 
     let total = h_sz + x_sz + act_sz + inj_sz + rinv_sz + qkv_sz + z_sz + v_sz + q_sz + qg_sz
         + ab_sz * 2u64 + attn_out_sz + moe_out_sz
@@ -170,6 +180,7 @@ pub fn ScratchArena.alloc(model_config: weights.Qwen4Config, engine_config: Engi
         + head_sc_sz + gdn_ws_sz + logits_f32_sz
         + tok_sz + pos_sz + out_tok_sz + out_sc_sz + tap_sz * 5u64 + pf_tap_sz * 5u64
         + rqkv_sz + rab_sz * 2u64 + rple_sz
+        + b_rslot_sz + b_slot_meta_sz * 3u64
 
     let base = try { cuda_ffi.Cuda.mem_alloc(total)? } catch { e => fail from_cuda(move e) }
     let off: u64 = 0u64
@@ -217,7 +228,11 @@ pub fn ScratchArena.alloc(model_config: weights.Qwen4Config, engine_config: Engi
     let replay_qkv = base.offset(off); off += rqkv_sz
     let replay_a = base.offset(off); off += rab_sz
     let replay_b = base.offset(off); off += rab_sz
-    let replay_ple_key = base.offset(off)
+    let replay_ple_key = base.offset(off); off += rple_sz
+    let batch_row_slot_dev = base.offset(off); off += b_rslot_sz
+    let batch_slot_ids_dev = base.offset(off); off += b_slot_meta_sz
+    let batch_slot_row_off_dev = base.offset(off); off += b_slot_meta_sz
+    let batch_slot_row_cnt_dev = base.offset(off)
 
     ScratchArena {
         base,
@@ -267,6 +282,10 @@ pub fn ScratchArena.alloc(model_config: weights.Qwen4Config, engine_config: Engi
         replay_b,
         replay_b_stride: rab_stride,
         replay_ple_key,
+        batch_row_slot_dev,
+        batch_slot_ids_dev,
+        batch_slot_row_off_dev,
+        batch_slot_row_cnt_dev,
     }
 }
 
@@ -274,18 +293,18 @@ pub fn ScratchArena.free_all(move arena: ScratchArena) -> () needs { cuda_ffi.Cu
     try { cuda_ffi.Cuda.mem_free(arena.base)? } catch { e => fail from_cuda(move e) }
 }
 
-/// Cached instantiated CUDA Graphs keyed by decode/verify width `M in {1, 2, 4, 6, 8, 12, 16}`.
+/// Cached instantiated CUDA Graphs keyed by every single-slot decode/verify width `M in 1..=16`.
 pub struct DecodeGraphCache {
-    pub widths: [u32; 7]
-    pub handles: [u64; 7]
+    pub widths: [u32; 16]
+    pub handles: [u64; 16]
     pub captured_count: u64
     pub replay_count: u64
 }
 
 pub fn DecodeGraphCache.new() -> DecodeGraphCache {
     DecodeGraphCache {
-        widths: [1u32, 2u32, 4u32, 6u32, 8u32, 12u32, 16u32],
-        handles: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        widths: [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32],
+        handles: [0u64; 16],
         captured_count: 0u64,
         replay_count: 0u64,
     }
@@ -339,10 +358,30 @@ pub struct Qwen4Engine {
     pub ple_emb_host: Vec<u8>
     pub last_verify_m: Vec<u32>
     pub last_verify_base_pos: Vec<u32>
-    pub last_verify_tokens: Vec<[u32; 16]>
+    pub last_verify_row_off: Vec<u32>
+    pub last_verify_tokens: Vec<[u32; 17]>
     pub tap_pending_pos: Vec<u32>
     pub tap_pending_count: Vec<u32>
     pub tap_pending_from_prefill: Vec<bool>
+    pub tap_pending_row_off: Vec<u32>
+    pub host_batch_tok: Vec<u8>
+    pub host_batch_pos: Vec<u8>
+    pub host_batch_row_slot: Vec<u8>
+    pub host_batch_out: Vec<u8>
+    pub host_slot_ids: Vec<u8>
+    pub host_slot_row_off: Vec<u8>
+    pub host_slot_row_cnt: Vec<u8>
+    pub pending_commit_slots: Vec<u32>
+    pub pending_commit_row_off: Vec<u32>
+    pub pending_commit_acc_len: Vec<u32>
+    pub cache_slot: u32
+    pub cached_prompt_valid: bool
+    pub cached_prompt_tokens: Vec<u32>
+    pub cached_first_tok: u32
+    pub cached_ple_hist: [u32; 2]
+    pub cached_tap_pos: u32
+    pub cached_tap_count: u32
+    pub prefill_taps_owner: u32
     pub mock_mode: bool
 }
 
@@ -377,10 +416,10 @@ priv fn init_ple_hist(max_slots: u32, eos_id: u32) -> Vec<[u32; 2]> {
     v
 }
 
-priv fn init_verify_toks(max_slots: u32) -> Vec<[u32; 16]> {
-    let v: Vec<[u32; 16]> = Vec.with_capacity<[u32; 16]>(max_slots.to_u64())
+priv fn init_verify_toks(max_slots: u32) -> Vec<[u32; 17]> {
+    let v: Vec<[u32; 17]> = Vec.with_capacity<[u32; 17]>(max_slots.to_u64())
     for _ in 0u32..max_slots {
-        v.push([0u32; 16])
+        v.push([0u32; 17])
     }
     v
 }
@@ -411,7 +450,7 @@ pub fn Qwen4Engine.load_from_dir(
     }
 
     let kv_pool = PagedKvPool.alloc(model_config, engine_config.kv_tier)?
-    let gdn_pool = GdnStatePool.alloc(model_config, engine_config.kv_tier.max_slots)?
+    let gdn_pool = GdnStatePool.alloc(model_config, engine_config.kv_tier.max_slots + 1u32)?
     let arena = ScratchArena.alloc(model_config, engine_config)?
     try { cuda_ffi.Cuda.memset_async(arena.counters, 0u8, 65536u64, stream)? } catch { e => fail from_cuda(move e) }
     try { cuda_ffi.Cuda.memset_async(arena.moe_scratch.offset(arena.moe_scratch_bytes - 8192u64), 0u8, 8192u64, stream)? } catch { e => fail from_cuda(move e) }
@@ -419,6 +458,7 @@ pub fn Qwen4Engine.load_from_dir(
     try { cuda_ffi.Cuda.stream_sync(stream)? } catch { e => fail from_cuda(move e) }
 
     let ple_host_cap = engine_config.max_decode_rows.to_u64() * model_config.ple_embed_dim.to_u64() * 2u64
+    let batch_i32_cap = engine_config.max_decode_rows.to_u64() * 4u64
     let ms = engine_config.kv_tier.max_slots
     let ple_id_hist = init_ple_hist(ms, model_config.eos_token_id)
     let ple_id_hist_snap = init_ple_hist(ms, model_config.eos_token_id)
@@ -442,10 +482,30 @@ pub fn Qwen4Engine.load_from_dir(
         ple_emb_host: Vec.filled(ple_host_cap, 0u8),
         last_verify_m: Vec.filled(ms.to_u64(), 0u32),
         last_verify_base_pos: Vec.filled(ms.to_u64(), 0u32),
+        last_verify_row_off: Vec.filled(ms.to_u64(), 0u32),
         last_verify_tokens: init_verify_toks(ms),
         tap_pending_pos: Vec.filled(ms.to_u64(), 0u32),
         tap_pending_count: Vec.filled(ms.to_u64(), 0u32),
         tap_pending_from_prefill: Vec.filled(ms.to_u64(), false),
+        tap_pending_row_off: Vec.filled(ms.to_u64(), 0u32),
+        host_batch_tok: Vec.filled(batch_i32_cap, 0u8),
+        host_batch_pos: Vec.filled(batch_i32_cap, 0u8),
+        host_batch_row_slot: Vec.filled(batch_i32_cap, 0u8),
+        host_batch_out: Vec.filled(batch_i32_cap, 0u8),
+        host_slot_ids: Vec.filled(256u64, 0u8),
+        host_slot_row_off: Vec.filled(256u64, 0u8),
+        host_slot_row_cnt: Vec.filled(256u64, 0u8),
+        pending_commit_slots: Vec.with_capacity<u32>(64u64),
+        pending_commit_row_off: Vec.with_capacity<u32>(64u64),
+        pending_commit_acc_len: Vec.with_capacity<u32>(64u64),
+        cache_slot: ms,
+        cached_prompt_valid: false,
+        cached_prompt_tokens: [],
+        cached_first_tok: 0u32,
+        cached_ple_hist: [model_config.eos_token_id, model_config.eos_token_id],
+        cached_tap_pos: 0u32,
+        cached_tap_count: 0u32,
+        prefill_taps_owner: 0u32,
         mock_mode: false,
     }
 }
@@ -456,9 +516,10 @@ pub fn Qwen4Engine.load_synthetic(model_config: weights.Qwen4Config, engine_conf
     let stream = try { cuda_ffi.Cuda.stream_create()? } catch { e => fail from_cuda(move e) }
     let model_weights = try { weights.Qwen4Weights.alloc_synthetic(model_config)? } catch { e => fail from_weights(move e) }
     let kv_pool = PagedKvPool.alloc(model_config, engine_config.kv_tier)?
-    let gdn_pool = GdnStatePool.alloc(model_config, engine_config.kv_tier.max_slots)?
+    let gdn_pool = GdnStatePool.alloc(model_config, engine_config.kv_tier.max_slots + 1u32)?
     let arena = ScratchArena.alloc(model_config, engine_config)?
     let ple_host_cap = engine_config.max_decode_rows.to_u64() * model_config.ple_embed_dim.to_u64() * 2u64
+    let batch_i32_cap = engine_config.max_decode_rows.to_u64() * 4u64
     let ms = engine_config.kv_tier.max_slots
     let ple_id_hist = init_ple_hist(ms, model_config.eos_token_id)
     let ple_id_hist_snap = init_ple_hist(ms, model_config.eos_token_id)
@@ -482,10 +543,30 @@ pub fn Qwen4Engine.load_synthetic(model_config: weights.Qwen4Config, engine_conf
         ple_emb_host: Vec.filled(ple_host_cap, 0u8),
         last_verify_m: Vec.filled(ms.to_u64(), 0u32),
         last_verify_base_pos: Vec.filled(ms.to_u64(), 0u32),
+        last_verify_row_off: Vec.filled(ms.to_u64(), 0u32),
         last_verify_tokens: init_verify_toks(ms),
         tap_pending_pos: Vec.filled(ms.to_u64(), 0u32),
         tap_pending_count: Vec.filled(ms.to_u64(), 0u32),
         tap_pending_from_prefill: Vec.filled(ms.to_u64(), false),
+        tap_pending_row_off: Vec.filled(ms.to_u64(), 0u32),
+        host_batch_tok: Vec.filled(batch_i32_cap, 0u8),
+        host_batch_pos: Vec.filled(batch_i32_cap, 0u8),
+        host_batch_row_slot: Vec.filled(batch_i32_cap, 0u8),
+        host_batch_out: Vec.filled(batch_i32_cap, 0u8),
+        host_slot_ids: Vec.filled(256u64, 0u8),
+        host_slot_row_off: Vec.filled(256u64, 0u8),
+        host_slot_row_cnt: Vec.filled(256u64, 0u8),
+        pending_commit_slots: Vec.with_capacity<u32>(64u64),
+        pending_commit_row_off: Vec.with_capacity<u32>(64u64),
+        pending_commit_acc_len: Vec.with_capacity<u32>(64u64),
+        cache_slot: ms,
+        cached_prompt_valid: false,
+        cached_prompt_tokens: [],
+        cached_first_tok: 0u32,
+        cached_ple_hist: [model_config.eos_token_id, model_config.eos_token_id],
+        cached_tap_pos: 0u32,
+        cached_tap_count: 0u32,
+        prefill_taps_owner: 0u32,
         mock_mode: true,
     }
 }
@@ -604,9 +685,11 @@ priv fn Qwen4Engine.enqueue_forward_decode(
                 if lw.ple is .Some(ple) {
                     cuda_ffi.Cuda.g_f16_matvec_bf16(s, engine.arena.ple_emb_buf, ple.key_proj, engine.arena.qkv_buf, m, d * 4u32, ple_dim)?
                     cuda_ffi.Cuda.g_f16_matvec_bf16(s, engine.arena.ple_emb_buf, ple.value_proj, engine.arena.ple_val_buf, m, d, ple_dim)?
-                    cuda_ffi.Cuda.g_ple_apply(s, engine.arena.h_buf, engine.arena.qkv_buf, engine.arena.ple_val_buf, ple.norm_key, ple.norm_query, ple.norm_conv, ple.conv1d, engine.gdn_pool.ple_conv_ptr(slot), engine.arena.ple_tmp_a, engine.arena.ple_tmp_b, m, d, eps)?
                     if replay_ssm {
+                        cuda_ffi.Cuda.g_ple_apply_ro(s, engine.arena.h_buf, engine.arena.qkv_buf, engine.arena.ple_val_buf, ple.norm_key, ple.norm_query, ple.norm_conv, ple.conv1d, engine.gdn_pool.ple_conv_ptr(slot), engine.arena.ple_tmp_a, engine.arena.ple_tmp_b, m, d, eps)?
                         cuda_ffi.Cuda.memcpy_dtod_async(engine.arena.replay_ple_key, engine.arena.ple_tmp_b, m.to_u64() * d.to_u64() * 8u64, s)?
+                    } else {
+                        cuda_ffi.Cuda.g_ple_apply(s, engine.arena.h_buf, engine.arena.qkv_buf, engine.arena.ple_val_buf, ple.norm_key, ple.norm_query, ple.norm_conv, ple.conv1d, engine.gdn_pool.ple_conv_ptr(slot), engine.arena.ple_tmp_a, engine.arena.ple_tmp_b, m, d, eps)?
                     }
                 }
             }
@@ -638,8 +721,9 @@ priv fn Qwen4Engine.enqueue_forward_decode(
                     }
                     let ssm_p = engine.gdn_pool.ssm_ptr(slot, gdn_idx)
                     let conv_p = engine.gdn_pool.conv_ptr(slot, gdn_idx)
-                    // Keep ssm_snap untouched as pre-verify snapshot; live advances to post-m and exact partial-accept replays from snapshot
-                    cuda_ffi.Cuda.g_gdn_decode_sigmoid(s, engine.arena.qkv_buf, engine.arena.z_buf, engine.arena.a_buf, engine.arena.b_buf, g.conv1d, g.a_log, g.dt_bias, g.norm, conv_p, ssm_p, cuda_ffi.DevPtr.null(), engine.arena.attn_out, m, commit_len, eps, flags)?
+                    // Zero-Copy ReplaySSM: when `replay_ssm`, run GDN read-only so live state stays untouched until exact accepted replay!
+                    let gdn_flags = if replay_ssm { flags | cuda_ffi.FLAG_REPLAY_SSM } else { flags }
+                    cuda_ffi.Cuda.g_gdn_decode_sigmoid(s, engine.arena.qkv_buf, engine.arena.z_buf, engine.arena.a_buf, engine.arena.b_buf, g.conv1d, g.a_log, g.dt_bias, g.norm, conv_p, ssm_p, cuda_ffi.DevPtr.null(), engine.arena.attn_out, m, commit_len, eps, gdn_flags)?
                     cuda_ffi.Cuda.k_exl3_dense_decode(s, g.out_proj, engine.arena.attn_out, engine.arena.x_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
                     gdn_idx += 1u32
                 }
@@ -682,12 +766,226 @@ priv fn Qwen4Engine.enqueue_forward_decode(
     }
 }
 
+/// True multi-slot continuous-batched 40-layer Qwen4 decode/verify forward pass (`N = 1..32` slots,
+/// `total_m = 1..128` rows in ONE single GPU pass per layer, sharing dense + grouped EXL3 MoE weights).
+priv fn Qwen4Engine.enqueue_forward_decode_batched(
+    engine: Qwen4Engine,
+    n_slots: u32,
+    m: u32,
+    replay_ssm: bool,
+    run_head: bool,
+) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    let s = engine.stream
+    let flags = engine.decode_flags()
+    let d = engine.model_config.hidden_size
+    let eps = engine.model_config.rms_norm_eps
+    let nv = engine.model_config.linear_num_value_heads
+    let nq = engine.model_config.num_attention_heads
+    let nkv = engine.model_config.num_key_value_heads
+    let hd = engine.model_config.head_dim
+    let ple_dim = engine.model_config.ple_embed_dim
+    let has_ple_table = engine.ple_table.is_some()
+    let num_gdn = engine.gdn_pool.num_gdn_layers
+
+    try {
+        cuda_ffi.Cuda.g_embed_expand4(s, engine.model_weights.embed_tokens, engine.arena.token_ids_dev, engine.arena.h_buf, m, d, engine.model_config.vocab_size)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+
+    let gdn_idx: u32 = 0u32
+    let attn_idx: u32 = 0u32
+    let attn_scale: f32 = 0.0625f32 // 1 / sqrt(256)
+
+    for l in 0u64..engine.model_weights.layers.len() {
+        let lw = engine.model_weights.layers[l]
+        try {
+            // 0. Batched multi-slot PLE n-gram injection at start of layer 1
+            if has_ple_table {
+                if lw.ple is .Some(ple) {
+                    cuda_ffi.Cuda.g_f16_matvec_bf16(s, engine.arena.ple_emb_buf, ple.key_proj, engine.arena.qkv_buf, m, d * 4u32, ple_dim)?
+                    cuda_ffi.Cuda.g_f16_matvec_bf16(s, engine.arena.ple_emb_buf, ple.value_proj, engine.arena.ple_val_buf, m, d, ple_dim)?
+                    if replay_ssm {
+                        cuda_ffi.Cuda.g_ple_apply_batched_ro(
+                            s,
+                            engine.arena.h_buf,
+                            engine.arena.qkv_buf,
+                            engine.arena.ple_val_buf,
+                            ple.norm_key,
+                            ple.norm_query,
+                            ple.norm_conv,
+                            ple.conv1d,
+                            engine.gdn_pool.ple_conv,
+                            engine.arena.ple_tmp_a,
+                            engine.arena.ple_tmp_b,
+                            engine.arena.batch_slot_ids_dev,
+                            engine.arena.batch_slot_row_off_dev,
+                            engine.arena.batch_slot_row_cnt_dev,
+                            n_slots,
+                            m,
+                            d,
+                            eps,
+                        )?
+                        cuda_ffi.Cuda.memcpy_dtod_async(engine.arena.replay_ple_key, engine.arena.ple_tmp_b, m.to_u64() * d.to_u64() * 8u64, s)?
+                    } else {
+                        cuda_ffi.Cuda.g_ple_apply_batched(
+                            s,
+                            engine.arena.h_buf,
+                            engine.arena.qkv_buf,
+                            engine.arena.ple_val_buf,
+                            ple.norm_key,
+                            ple.norm_query,
+                            ple.norm_conv,
+                            ple.conv1d,
+                            engine.gdn_pool.ple_conv,
+                            engine.arena.ple_tmp_a,
+                            engine.arena.ple_tmp_b,
+                            engine.arena.batch_slot_ids_dev,
+                            engine.arena.batch_slot_row_off_dev,
+                            engine.arena.batch_slot_row_cnt_dev,
+                            n_slots,
+                            m,
+                            d,
+                            eps,
+                        )?
+                    }
+                }
+            }
+
+            // 1. Attention HC pre-mix (all M rows in one launch)
+            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+            cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, m, flags)?
+
+            // 1b. Exact DFlash2 hidden-state taps for all M rows
+            if lw.layer_idx > 0u32 {
+                if dflash_tap_slot(engine.dflash_tap_layers, lw.layer_idx - 1u32) is .Some(ti) {
+                    cuda_ffi.Cuda.memcpy_dtod_async(engine.arena.dflash_taps[ti], engine.arena.x_buf, m.to_u64() * d.to_u64() * 2u64, s)?
+                }
+            }
+
+            // 2. Attention or GDN block (stateless linears batched across all M rows; stateful GDN/KV per slot)
+            match lw.attn {
+                .Gdn(g) => {
+                    cuda_ffi.Cuda.k_exl3_dense_decode(s, g.in_proj_qkv, engine.arena.x_buf, engine.arena.qkv_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                    cuda_ffi.Cuda.k_exl3_dense_decode(s, g.in_proj_z, engine.arena.x_buf, engine.arena.z_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                    cuda_ffi.Cuda.g_f16_matvec_bf16(s, engine.arena.x_buf, g.in_proj_a, engine.arena.a_buf, m, nv, d)?
+                    cuda_ffi.Cuda.g_f16_matvec_bf16(s, engine.arena.x_buf, g.in_proj_b, engine.arena.b_buf, m, nv, d)?
+                    if replay_ssm {
+                        let gi = gdn_idx.to_u64()
+                        cuda_ffi.Cuda.memcpy_dtod_async(engine.arena.replay_qkv.offset(gi * engine.arena.replay_qkv_stride), engine.arena.qkv_buf, m.to_u64() * 8192u64 * 2u64, s)?
+                        cuda_ffi.Cuda.memcpy_dtod_async(engine.arena.replay_a.offset(gi * engine.arena.replay_a_stride), engine.arena.a_buf, m.to_u64() * nv.to_u64() * 2u64, s)?
+                        cuda_ffi.Cuda.memcpy_dtod_async(engine.arena.replay_b.offset(gi * engine.arena.replay_b_stride), engine.arena.b_buf, m.to_u64() * nv.to_u64() * 2u64, s)?
+                    }
+                    let gdn_flags = if replay_ssm { flags | cuda_ffi.FLAG_REPLAY_SSM } else { flags }
+                    cuda_ffi.Cuda.g_gdn_decode_sigmoid_batched(
+                        s,
+                        engine.arena.qkv_buf,
+                        engine.arena.z_buf,
+                        engine.arena.a_buf,
+                        engine.arena.b_buf,
+                        g.conv1d,
+                        g.a_log,
+                        g.dt_bias,
+                        g.norm,
+                        engine.gdn_pool.conv_live,
+                        engine.gdn_pool.ssm_live,
+                        engine.arena.attn_out,
+                        engine.arena.batch_slot_ids_dev,
+                        engine.arena.batch_slot_row_off_dev,
+                        engine.arena.batch_slot_row_cnt_dev,
+                        n_slots,
+                        m,
+                        num_gdn,
+                        gdn_idx,
+                        eps,
+                        gdn_flags,
+                    )?
+                    cuda_ffi.Cuda.k_exl3_dense_decode(s, g.out_proj, engine.arena.attn_out, engine.arena.x_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                    gdn_idx += 1u32
+                }
+                .Full(fa) => {
+                    cuda_ffi.Cuda.k_exl3_dense_decode(s, fa.q_proj, engine.arena.x_buf, engine.arena.qkv_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                    cuda_ffi.Cuda.k_exl3_dense_decode(s, fa.k_proj, engine.arena.x_buf, engine.arena.z_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                    cuda_ffi.Cuda.k_exl3_dense_decode(s, fa.v_proj, engine.arena.x_buf, engine.arena.v_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                    let k_cache = engine.kv_pool.k_layers[attn_idx.to_u64()]
+                    let v_cache = engine.kv_pool.v_layers[attn_idx.to_u64()]
+                    cuda_ffi.Cuda.g_full_attn_qkv_prep_batched(
+                        s,
+                        engine.arena.qkv_buf,
+                        engine.arena.z_buf,
+                        engine.arena.v_buf,
+                        fa.q_norm,
+                        fa.k_norm,
+                        engine.arena.pos_ids_dev,
+                        engine.arena.batch_row_slot_dev,
+                        engine.kv_pool.dev_page_table_ptrs,
+                        k_cache,
+                        v_cache,
+                        engine.arena.q_buf,
+                        engine.arena.q_gate_buf,
+                        m,
+                        engine.kv_pool.config.page_size,
+                        nq,
+                        nkv,
+                        hd,
+                        engine.model_config.rotary_dim,
+                        engine.model_config.rope_theta,
+                        eps,
+                    )?
+                    cuda_ffi.Cuda.g_attn_decode_gqa_batched(
+                        s,
+                        engine.arena.q_buf,
+                        engine.arena.q_gate_buf,
+                        k_cache,
+                        v_cache,
+                        engine.arena.batch_row_slot_dev,
+                        engine.kv_pool.dev_page_table_ptrs,
+                        engine.arena.pos_ids_dev,
+                        engine.arena.attn_out,
+                        m,
+                        engine.kv_pool.config.page_size,
+                        nq,
+                        nkv,
+                        hd,
+                        attn_scale,
+                    )?
+                    cuda_ffi.Cuda.k_exl3_dense_decode(s, fa.o_proj, engine.arena.attn_out, engine.arena.x_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                    attn_idx += 1u32
+                }
+            }
+
+            // 2b. Attention HC inject
+            cuda_ffi.Cuda.g_hc_apply_inject(s, engine.arena.h_buf, engine.arena.x_buf, engine.arena.inj_buf, m, d)?
+
+            // 3. MLP HC + Grouped EXL3 MoE (M=1..128 in ONE pass!) + MLP HC inject
+            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+            cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, m, flags)?
+            cuda_ffi.Cuda.k_moe_decode(s, lw.moe, engine.arena.x_buf, engine.arena.moe_out, engine.arena.moe_scratch, engine.arena.moe_scratch_bytes, m, flags)?
+            cuda_ffi.Cuda.g_hc_apply_inject(s, engine.arena.h_buf, engine.arena.moe_out, engine.arena.inj_buf, m, d)?
+        } catch {
+            e => fail from_cuda(move e)
+        }
+    }
+
+    // 5. Final HC mixer + slabbed certified LM head across all M rows
+    try {
+        cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+        cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, m, flags)?
+        if run_head {
+            cuda_ffi.Cuda.k_head_screen_and_rescore(s, engine.model_weights.head_screen, engine.arena.x_buf, engine.arena.out_tokens_dev, engine.arena.out_scores_dev, cuda_ffi.DevPtr.null(), engine.arena.head_scratch, m, flags)?
+        }
+    } catch {
+        e => fail from_cuda(move e)
+    }
+}
+
 /// Chunked exact Qwen4 prefill for `tokens` into `slot`.
 /// Uses MXFP8 Tensor Core prefill GEMMs (`T >= 64`), exact sigmoid GDN, NeoX RoPE + paged KV scatter +
 /// `union4` causal attention, slabbed PLE, and scores the final token of the chunk.
 pub fn Qwen4Engine.prefill_chunk(mut engine: Qwen4Engine, slot: u32, tokens: [u32]) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
     if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
     if tokens.is_empty() { fail Error.InvalidArgument { msg: "empty prefill chunk" } }
+    engine.flush_pending_gdn_commits()?
     let t = tokens.len().to_u32()
     if t > engine.config.max_prefill_chunk {
         fail Error.InvalidArgument { msg: "chunk exceeds max_prefill_chunk" }
@@ -821,6 +1119,8 @@ pub fn Qwen4Engine.prefill_chunk(mut engine: Qwen4Engine, slot: u32, tokens: [u3
     engine.tap_pending_pos[si] = start_pos + (t - keep)
     engine.tap_pending_count[si] = keep
     engine.tap_pending_from_prefill[si] = true
+    engine.tap_pending_row_off[si] = 0u32
+    engine.prefill_taps_owner = slot
     if engine.mock_mode {
         return synthetic_next_token(tokens[tokens.len() - 1u64], end_pos - 1u32)
     }
@@ -830,10 +1130,40 @@ pub fn Qwen4Engine.prefill_chunk(mut engine: Qwen4Engine, slot: u32, tokens: [u3
 /// Cold 8K / 32K / 131K multi-chunk prefill: sub-chunks arbitrary `tokens` into `<= max_prefill_chunk`
 /// slices starting at `kv_offset` (resetting slot state when `kv_offset == 0`) and returns the
 /// target model's predicted token ID after the last prompt token.
+/// Includes a bit-exact GPU Prompt Snapshot Cache (KV pages + 30-layer GDN + PLE state) so
+/// identical prompts (`copies.x4/x16`, `sparkdash.c32.*`) clone in <0.3 ms without recomputing prefill.
 pub fn Qwen4Engine.prefill_range(mut engine: Qwen4Engine, slot: u32, tokens: [u32], kv_offset: u64) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
     if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
     if tokens.is_empty() { fail Error.InvalidArgument { msg: "empty prefill range" } }
+    engine.flush_pending_gdn_commits()?
     if kv_offset == 0u64 {
+        // Exact GPU prompt snapshot cache lookup
+        let cache_hit: bool = if engine.cached_prompt_valid && tokens.len() == engine.cached_prompt_tokens.len() {
+            for i in 0u64..tokens.len() {
+                if tokens[i] != engine.cached_prompt_tokens[i] {
+                    break false
+                }
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+        if cache_hit {
+            let si = slot.to_u64()
+            engine.kv_pool.clone_slot(engine.cache_slot, slot, engine.stream)?
+            engine.gdn_pool.clone_slot(engine.cache_slot, slot, engine.stream)?
+            engine.ple_id_hist[si] = engine.cached_ple_hist
+            engine.ple_id_hist_snap[si] = engine.cached_ple_hist
+            engine.last_verify_m[si] = 0u32
+            engine.last_verify_base_pos[si] = 0u32
+            engine.last_verify_row_off[si] = 0u32
+            engine.tap_pending_pos[si] = engine.cached_tap_pos
+            engine.tap_pending_count[si] = engine.cached_tap_count
+            engine.tap_pending_from_prefill[si] = true
+            engine.tap_pending_row_off[si] = 0u32
+            return engine.cached_first_tok
+        }
         engine.reset_slot(slot)?
     } else {
         engine.kv_pool.slot_seq_lens[slot.to_u64()] = kv_offset.to_u32()
@@ -847,21 +1177,133 @@ pub fn Qwen4Engine.prefill_range(mut engine: Qwen4Engine, slot: u32, tokens: [u3
         last_tok = engine.prefill_chunk(slot, tokens[off..(off + step)])?
         off += step
     }
+    // Save exact post-prefill GPU snapshot for prompts <= 2048 tokens (safe on OutOfPages: skip caching).
+    if kv_offset == 0u64 && tokens.len() <= 2048u64 {
+        let clone_ok: bool = try {
+            engine.kv_pool.clone_slot(slot, engine.cache_slot, engine.stream)?
+            engine.gdn_pool.clone_slot(slot, engine.cache_slot, engine.stream)?
+            true
+        } catch {
+            Error.OutOfPages | Error.InvalidSlot { .. } | Error.InvalidArgument { .. } | Error.Cuda { .. } | Error.Weights { .. } | Error.Io { .. } => false,
+        }
+        if clone_ok {
+            let si = slot.to_u64()
+            let saved: Vec<u32> = Vec.with_capacity<u32>(tokens.len())
+            for i in 0u64..tokens.len() { saved.push(tokens[i]) }
+            engine.cached_prompt_tokens = move saved
+            engine.cached_first_tok = last_tok
+            engine.cached_ple_hist = engine.ple_id_hist[si]
+            engine.cached_tap_pos = engine.tap_pending_pos[si]
+            engine.cached_tap_count = engine.tap_pending_count[si]
+            engine.cached_prompt_valid = true
+        }
+    }
     last_tok
+}
+
+priv fn Qwen4Engine.drop_pending_commit(mut engine: Qwen4Engine, slot: u32) -> () {
+    let n = engine.pending_commit_slots.len()
+    if n == 0u64 { return }
+    let w: u64 = 0u64
+    for i in 0u64..n {
+        if engine.pending_commit_slots[i] != slot {
+            if w != i {
+                engine.pending_commit_slots[w] = engine.pending_commit_slots[i]
+                engine.pending_commit_row_off[w] = engine.pending_commit_row_off[i]
+                engine.pending_commit_acc_len[w] = engine.pending_commit_acc_len[i]
+            }
+            w += 1u64
+        }
+    }
+    while engine.pending_commit_slots.len() > w {
+        let _ = (try engine.pending_commit_slots.pop()).ok()
+        let _ = (try engine.pending_commit_row_off.pop()).ok()
+        let _ = (try engine.pending_commit_acc_len.pop()).ok()
+    }
+}
+
+/// Flushes all queued speculative ReplaySSM commits in ONE batched GPU pass across all pending slots
+/// (1 PLE conv replay + 30 batched GDN state replays, zero 60 MB snapshot/rollback DtoD copies!).
+pub fn Qwen4Engine.flush_pending_gdn_commits(mut engine: Qwen4Engine) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    let n = engine.pending_commit_slots.len()
+    if n == 0u64 { return }
+    for i in 0u64..n {
+        pack_u32_le(mut engine.host_slot_ids.items.slice_mut(0u64, 256u64), i, engine.pending_commit_slots[i])
+        pack_u32_le(mut engine.host_slot_row_off.items.slice_mut(0u64, 256u64), i, engine.pending_commit_row_off[i])
+        pack_u32_le(mut engine.host_slot_row_cnt.items.slice_mut(0u64, 256u64), i, engine.pending_commit_acc_len[i])
+    }
+    let s = engine.stream
+    let flags = engine.decode_flags()
+    let d = engine.model_config.hidden_size
+    let num_gdn = engine.gdn_pool.num_gdn_layers
+    let meta_bytes = n * 4u64
+    let n_u32 = n.to_u32()
+
+    try {
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_slot_ids_dev, engine.host_slot_ids.view_of()[0u64..meta_bytes], s)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_slot_row_off_dev, engine.host_slot_row_off.view_of()[0u64..meta_bytes], s)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_slot_row_cnt_dev, engine.host_slot_row_cnt.view_of()[0u64..meta_bytes], s)?
+        if engine.ple_table.is_some() {
+            cuda_ffi.Cuda.g_ple_conv_replay_batched(
+                s,
+                engine.arena.replay_ple_key,
+                engine.gdn_pool.ple_conv,
+                engine.arena.batch_slot_ids_dev,
+                engine.arena.batch_slot_row_off_dev,
+                engine.arena.batch_slot_row_cnt_dev,
+                n_u32,
+                d * 4u32,
+            )?
+        }
+        let gdn_idx: u32 = 0u32
+        for l in 0u64..engine.model_weights.layers.len() {
+            let lw = engine.model_weights.layers[l]
+            if lw.attn is .Gdn(g) {
+                let gi = gdn_idx.to_u64()
+                cuda_ffi.Cuda.g_gdn_state_replay_batched(
+                    s,
+                    engine.arena.replay_qkv.offset(gi * engine.arena.replay_qkv_stride),
+                    engine.arena.replay_a.offset(gi * engine.arena.replay_a_stride),
+                    engine.arena.replay_b.offset(gi * engine.arena.replay_b_stride),
+                    g.conv1d,
+                    g.a_log,
+                    g.dt_bias,
+                    engine.gdn_pool.conv_live,
+                    engine.gdn_pool.ssm_live,
+                    engine.arena.batch_slot_ids_dev,
+                    engine.arena.batch_slot_row_off_dev,
+                    engine.arena.batch_slot_row_cnt_dev,
+                    n_u32,
+                    num_gdn,
+                    gdn_idx,
+                    flags,
+                )?
+                gdn_idx += 1u32
+            }
+        }
+    } catch {
+        e => fail from_cuda(move e)
+    }
+    engine.pending_commit_slots = Vec.with_capacity<u32>(64u64)
+    engine.pending_commit_row_off = Vec.with_capacity<u32>(64u64)
+    engine.pending_commit_acc_len = Vec.with_capacity<u32>(64u64)
 }
 
 /// Resets `slot`'s KV sequence cursor, PLE token history, and clears its 30-layer GDN + PLE conv state.
 pub fn Qwen4Engine.reset_slot(mut engine: Qwen4Engine, slot: u32) -> () needs { cuda_ffi.Cuda } fails { Error } {
     if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+    engine.drop_pending_commit(slot)
     let si = slot.to_u64()
-    engine.kv_pool.slot_seq_lens[si] = 0u32
+    engine.kv_pool.free_slot(slot)?
     engine.ple_id_hist[si] = [engine.model_config.eos_token_id, engine.model_config.eos_token_id]
     engine.ple_id_hist_snap[si] = [engine.model_config.eos_token_id, engine.model_config.eos_token_id]
     engine.last_verify_m[si] = 0u32
     engine.last_verify_base_pos[si] = 0u32
+    engine.last_verify_row_off[si] = 0u32
     engine.tap_pending_pos[si] = 0u32
     engine.tap_pending_count[si] = 0u32
     engine.tap_pending_from_prefill[si] = false
+    engine.tap_pending_row_off[si] = 0u32
     engine.gdn_pool.reset_slot(slot, engine.stream)?
 }
 
@@ -907,6 +1349,7 @@ pub fn Qwen4Engine.decode_step_graphed(mut engine: Qwen4Engine, slot: u32, token
     engine.tap_pending_pos[si] = pos
     engine.tap_pending_count[si] = 1u32
     engine.tap_pending_from_prefill[si] = false
+    engine.tap_pending_row_off[si] = 0u32
     if engine.mock_mode {
         return synthetic_next_token(token_id, pos)
     }
@@ -916,6 +1359,7 @@ pub fn Qwen4Engine.decode_step_graphed(mut engine: Qwen4Engine, slot: u32, token
 /// Full single-token decode step (ensures KV pages & graph capture, then runs the zero-alloc graphed replay).
 pub fn Qwen4Engine.decode_step(mut engine: Qwen4Engine, slot: u32, token_id: u32) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
     if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+    engine.flush_pending_gdn_commits()?
     let next_len = engine.kv_pool.slot_seq_lens[slot.to_u64()] + 1u32
     engine.kv_pool.ensure_capacity(slot, next_len, engine.stream)?
     // Only reuse cached M=1 CUDA graph on slot 0 (graph captures slot 0's state pointers)
@@ -946,6 +1390,7 @@ pub fn Qwen4Engine.decode_step(mut engine: Qwen4Engine, slot: u32, token_id: u32
     engine.tap_pending_pos[si] = pos
     engine.tap_pending_count[si] = 1u32
     engine.tap_pending_from_prefill[si] = false
+    engine.tap_pending_row_off[si] = 0u32
     if engine.mock_mode {
         return synthetic_next_token(token_id, pos)
     }
@@ -963,6 +1408,7 @@ pub fn Qwen4Engine.verify_drafts(
     mut out_argmax: [u32],
 ) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
     if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+    engine.flush_pending_gdn_commits()?
     let m = (1u64 + draft_tokens.len()).to_u32()
     if m > engine.config.max_decode_rows || out_argmax.len() < m.to_u64() {
         fail Error.InvalidArgument { msg: "verify window exceeds max_decode_rows or out_argmax capacity" }
@@ -971,7 +1417,6 @@ pub fn Qwen4Engine.verify_drafts(
     let base_pos = engine.kv_pool.slot_seq_lens[si]
     let end_pos = base_pos + m
     engine.kv_pool.ensure_capacity(slot, end_pos, engine.stream)?
-    engine.gdn_pool.snapshot_slot(slot, engine.stream)?
     engine.ple_id_hist_snap[si] = engine.ple_id_hist[si]
 
     let verify_toks: Vec<u32> = Vec.with_capacity<u32>(m.to_u64())
@@ -979,8 +1424,9 @@ pub fn Qwen4Engine.verify_drafts(
     for i in 0u64..draft_tokens.len() { verify_toks.push(draft_tokens[i]) }
     engine.last_verify_m[si] = m
     engine.last_verify_base_pos[si] = base_pos
+    engine.last_verify_row_off[si] = 0u32
     for i in 0u64..m.to_u64() {
-        engine.last_verify_tokens[si][i] = verify_toks[i]
+        if i < 17u64 { engine.last_verify_tokens[si][i] = verify_toks[i] }
     }
     engine.stage_ple_tokens(slot, verify_toks.view_of())?
 
@@ -1030,7 +1476,11 @@ pub fn Qwen4Engine.verify_drafts(
 }
 
 /// Multi-slot batched verification directly matching `spec.TargetModel.verify_batch`.
-/// Executes each slot's exact `kv_offset` + `row_counts[i]` rows through `decode_step` or `verify_drafts`.
+/// For single-slot batches (`slot_ids.len() == 1`), dispatches to the CUDA-graphed `decode_step` /
+/// `verify_drafts` fast path (`M = 1..=16`).
+/// For multi-slot batches (`slot_ids.len() > 1`, `total_m <= max_decode_rows`), executes ALL slots
+/// in ONE continuous-batched GPU forward pass (`enqueue_forward_decode_batched`) so dense + grouped
+/// EXL3 MoE weights are streamed ONCE across all concurrent slots.
 pub fn Qwen4Engine.verify_batch_slots(
     mut engine: Qwen4Engine,
     slot_ids: [u32],
@@ -1043,27 +1493,163 @@ pub fn Qwen4Engine.verify_batch_slots(
     if slot_ids.len() != kv_offsets.len() || slot_ids.len() != row_counts.len() {
         fail Error.InvalidArgument { msg: "verify_batch_slots length mismatch" }
     }
+    let n_slots_u64 = slot_ids.len()
+    if n_slots_u64 == 0u64 { return }
+    engine.flush_pending_gdn_commits()?
+
+    let total_m: u32 = 0u32
+    for i in 0u64..n_slots_u64 {
+        total_m += row_counts[i]
+    }
+    let total_m_u64 = total_m.to_u64()
+    if total_m_u64 == 0u64 || total_m_u64 > tokens.len() || total_m_u64 > argmax_out.len() {
+        fail Error.InvalidArgument { msg: "verify_batch_slots token/output bounds exceeded" }
+    }
+
+    // Fast path 1: single slot -> CUDA-graphed `decode_step` / `verify_drafts` (M = 1..=16)
+    // Fallback when total_m > max_decode_rows (e.g. compact_test) or n_slots > 64: per-slot loop.
+    if n_slots_u64 == 1u64 || total_m > engine.config.max_decode_rows || n_slots_u64 > 64u64 {
+        let cursor: u64 = 0u64
+        for i in 0u64..n_slots_u64 {
+            let slot = slot_ids[i]
+            if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+            let rows = row_counts[i]
+            let rows_u64 = rows.to_u64()
+            if rows == 0u32 { fail Error.InvalidArgument { msg: "verify_batch_slots zero row_count" } }
+            engine.kv_pool.slot_seq_lens[slot.to_u64()] = kv_offsets[i].to_u32()
+            let _ = replay_ssm
+            if rows == 1u32 {
+                argmax_out[cursor] = engine.decode_step(slot, tokens[cursor])?
+            } else {
+                let anchor = tokens[cursor]
+                let drafts = tokens[(cursor + 1u64)..(cursor + rows_u64)]
+                let _ = engine.verify_drafts(slot, anchor, drafts, mut argmax_out[cursor..(cursor + rows_u64)])?
+            }
+            cursor += rows_u64
+        }
+        return
+    }
+
+    // Fast path 2: TRUE continuous-batched multi-slot GPU forward (N = 2..32 slots, M = 2..128 rows)
+    let any_speculative: bool = for i in 0u64..n_slots_u64 {
+        if row_counts[i] > 1u32 { break true }
+    } else {
+        false
+    }
+    let is_ro: bool = any_speculative && replay_ssm
     let cursor: u64 = 0u64
-    for i in 0u64..slot_ids.len() {
+    let ple_row_bytes: u64 = engine.model_config.ple_embed_dim.to_u64() * 2u64
+
+    for i in 0u64..n_slots_u64 {
         let slot = slot_ids[i]
         if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+        let si = slot.to_u64()
         let rows = row_counts[i]
         let rows_u64 = rows.to_u64()
-        if rows == 0u32 || cursor + rows_u64 > tokens.len() || cursor + rows_u64 > argmax_out.len() {
-            fail Error.InvalidArgument { msg: "verify_batch_slots token/output bounds exceeded" }
-        }
-        engine.kv_pool.slot_seq_lens[slot.to_u64()] = kv_offsets[i].to_u32()
-        // When `rows == 1` (plain decode or final 1-token step), `accepted_len` is always 1 —
-        // no speculative rollback is possible, so use the zero-alloc graphed M=1 `decode_step`.
-        let _ = replay_ssm
-        if rows == 1u32 {
-            argmax_out[cursor] = engine.decode_step(slot, tokens[cursor])?
+        if rows == 0u32 { fail Error.InvalidArgument { msg: "verify_batch_slots zero row_count" } }
+        let base_pos = kv_offsets[i].to_u32()
+        engine.kv_pool.slot_seq_lens[si] = base_pos
+        engine.kv_pool.ensure_capacity(slot, base_pos + rows, engine.stream)?
+
+        pack_u32_le(mut engine.host_slot_ids.items.slice_mut(0u64, 256u64), i, slot)
+        pack_u32_le(mut engine.host_slot_row_off.items.slice_mut(0u64, 256u64), i, cursor.to_u32())
+        pack_u32_le(mut engine.host_slot_row_cnt.items.slice_mut(0u64, 256u64), i, rows)
+
+        if is_ro {
+            engine.ple_id_hist_snap[si] = engine.ple_id_hist[si]
+            engine.last_verify_m[si] = rows
+            engine.last_verify_base_pos[si] = base_pos
+            engine.last_verify_row_off[si] = cursor.to_u32()
+            for r in 0u64..rows_u64 {
+                if r < 17u64 { engine.last_verify_tokens[si][r] = tokens[cursor + r] }
+            }
         } else {
-            let anchor = tokens[cursor]
-            let drafts = tokens[(cursor + 1u64)..(cursor + rows_u64)]
-            let _ = engine.verify_drafts(slot, anchor, drafts, mut argmax_out[cursor..(cursor + rows_u64)])?
+            engine.last_verify_m[si] = 0u32
+            engine.last_verify_base_pos[si] = base_pos
+            engine.last_verify_row_off[si] = cursor.to_u32()
         }
+
+        // Pack tokens, positions, row->slot map, and gather PLE embeddings for this slot
+        let prev2 = engine.ple_id_hist[si][0]
+        let prev1 = engine.ple_id_hist[si][1]
+        let tok_cap = engine.host_batch_tok.len()
+        for r in 0u64..rows_u64 {
+            let gr = cursor + r
+            let cur_tok = tokens[gr]
+            pack_u32_le(mut engine.host_batch_tok.items.slice_mut(0u64, tok_cap), gr, cur_tok)
+            pack_u32_le(mut engine.host_batch_pos.items.slice_mut(0u64, tok_cap), gr, base_pos + r.to_u32())
+            pack_u32_le(mut engine.host_batch_row_slot.items.slice_mut(0u64, tok_cap), gr, slot)
+            if engine.ple_table is .Some(tbl) {
+                let off = gr * ple_row_bytes
+                if off + ple_row_bytes <= engine.ple_emb_host.len() {
+                    let _ = try {
+                        tbl.gather_token_into(prev2, prev1, cur_tok, mut engine.ple_emb_host.items.slice_mut(off, off + ple_row_bytes))?
+                    } catch { e => fail from_weights(move e) }
+                }
+            }
+            prev2 = prev1
+            prev1 = cur_tok
+        }
+        engine.ple_id_hist[si][0] = prev2
+        engine.ple_id_hist[si][1] = prev1
         cursor += rows_u64
+    }
+
+    let s = engine.stream
+    let m_bytes = total_m_u64 * 4u64
+    let slot_meta_bytes = n_slots_u64 * 4u64
+    let ple_bytes = total_m_u64 * ple_row_bytes
+
+    try {
+        if engine.ple_table.is_some() && ple_bytes > 0u64 && ple_bytes <= engine.ple_emb_host.len() {
+            cuda_ffi.Cuda.memcpy_htod_async(engine.arena.ple_emb_buf, engine.ple_emb_host.view_of()[0u64..ple_bytes], s)?
+        }
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.token_ids_dev, engine.host_batch_tok.view_of()[0u64..m_bytes], s)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.pos_ids_dev, engine.host_batch_pos.view_of()[0u64..m_bytes], s)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_row_slot_dev, engine.host_batch_row_slot.view_of()[0u64..m_bytes], s)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_slot_ids_dev, engine.host_slot_ids.view_of()[0u64..slot_meta_bytes], s)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_slot_row_off_dev, engine.host_slot_row_off.view_of()[0u64..slot_meta_bytes], s)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_slot_row_cnt_dev, engine.host_slot_row_cnt.view_of()[0u64..slot_meta_bytes], s)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+
+    engine.enqueue_forward_decode_batched(n_slots_u64.to_u32(), total_m, is_ro, true)?
+
+    try {
+        cuda_ffi.Cuda.memcpy_dtoh_async(mut engine.host_batch_out.items.slice_mut(0u64, m_bytes), engine.arena.out_tokens_dev, s)?
+        cuda_ffi.Cuda.stream_sync(s)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+
+    // Advance in-place plain batches (!is_ro) immediately; read-only batches (is_ro) commit in `commit_gdn`.
+    let out_cursor: u64 = 0u64
+    for i in 0u64..n_slots_u64 {
+        let slot = slot_ids[i]
+        let si = slot.to_u64()
+        let rows = row_counts[i]
+        let rows_u64 = rows.to_u64()
+        let base_pos = kv_offsets[i].to_u32()
+        if !is_ro {
+            engine.kv_pool.slot_seq_lens[si] = base_pos + rows
+            engine.tap_pending_pos[si] = base_pos
+            engine.tap_pending_count[si] = rows
+            engine.tap_pending_from_prefill[si] = false
+            engine.tap_pending_row_off[si] = out_cursor.to_u32()
+        }
+        if engine.mock_mode {
+            for r in 0u64..rows_u64 {
+                argmax_out[out_cursor + r] = synthetic_next_token(tokens[out_cursor + r], base_pos + r.to_u32())
+            }
+        }
+        out_cursor += rows_u64
+    }
+    if !engine.mock_mode {
+        let out_v = engine.host_batch_out.view_of()
+        for r in 0u64..total_m_u64 {
+            argmax_out[r] = unpack_u32_le(out_v, r)
+        }
     }
 }
 
@@ -1080,6 +1666,7 @@ pub fn Qwen4Engine.teacher_force_top_k(
     if tokens.is_empty() { return out }
 
     let slot: u32 = 0u32
+    engine.flush_pending_gdn_commits()?
     engine.reset_slot(slot)?
     let flags = engine.decode_flags()
     let vocab = engine.model_config.vocab_size
@@ -1200,6 +1787,7 @@ pub fn Qwen4Engine.eval_kl_ref_chunk(
     if out_kl.len() < tokens.len() || out_argmax.len() < tokens.len() {
         fail Error.InvalidArgument { msg: "eval_kl_ref_chunk output buffer too small" }
     }
+    engine.flush_pending_gdn_commits()?
     let si = slot.to_u64()
     let base_pos = engine.kv_pool.slot_seq_lens[si]
     let end_pos = base_pos + m
@@ -1284,79 +1872,142 @@ pub fn Qwen4Engine.eval_kl_ref_chunk(
     }
 }
 
-/// Commits `accepted_len` verified tokens for `slot` after `verify_drafts`.
-/// When `accepted_len == last_verify_m` (full accept), live GDN + PLE state is already exact (0 extra work).
-/// When `accepted_len < last_verify_m` (partial accept), restores the pre-verify snapshot and replays ONLY
-/// the accepted prefix's state-only GDN + PLE conv transitions (~0.22 ms, 100% bit-exact with plain decode).
-pub fn Qwen4Engine.commit_gdn(mut engine: Qwen4Engine, slot: u32, accepted_len: u32) -> () needs { cuda_ffi.Cuda } fails { Error } {
+/// Evaluates exact 8-bit `lm_head` KL divergence on a full `M <= max_prefill_chunk` sequence
+/// processed through the live `prefill_chunk` path (MXFP8 Prefill MoE + Prefill Router + HC TC +
+/// `k_f16_gemm_bf16_tile` + `union4` attention).
+pub fn Qwen4Engine.eval_kl_ref_prefill_chunk(
+    mut engine: Qwen4Engine,
+    slot: u32,
+    tokens: [u32],
+    ref_top_ix_bytes: [u8],
+    ref_top_lp_bytes: [u8],
+    ref_res_bytes: [u8],
+    k_ref: u32,
+    mut out_kl: [f32],
+    mut out_argmax: [u32],
+) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    let t = tokens.len()
+    if t == 0u64 || t.to_u32() > engine.config.max_prefill_chunk {
+        fail Error.InvalidArgument { msg: "eval_kl_ref_prefill_chunk t out of range" }
+    }
+    if out_kl.len() < t || out_argmax.len() < t {
+        fail Error.InvalidArgument { msg: "eval_kl_ref_prefill_chunk output buffer too small" }
+    }
+    let _ = engine.prefill_chunk(slot, tokens)?
+    if engine.mock_mode {
+        for i in 0u64..t {
+            out_kl[i] = 0.0f32
+            out_argmax[i] = synthetic_next_token(tokens[i], i.to_u32())
+        }
+        return
+    }
+    let s = engine.stream
+    let flags = engine.decode_flags()
+    let d = engine.model_config.hidden_size
+    let vocab = engine.model_config.vocab_size
+    let slab: u64 = 16u64
+    let kl_host = [0u8; 64]
+
+    let r0: u64 = 0u64
+    while r0 < t {
+        let rm_u64 = if t - r0 < slab { t - r0 } else { slab }
+        let rm = rm_u64.to_u32()
+        let m_bytes = rm_u64 * 4u64
+        let k_row_bytes = k_ref.to_u64() * 4u64
+        let ix_off = r0 * k_row_bytes
+        let ix_len = rm_u64 * k_row_bytes
+        let res_off = r0 * 4u64
+        let ix_sz = align256(ix_len)
+        let lp_sz = align256(ix_len)
+        let res_sz = align256(m_bytes)
+        let d_ix = engine.arena.qkv_buf
+        let d_lp = d_ix.offset(ix_sz)
+        let d_res = d_lp.offset(lp_sz)
+        let d_kl = d_res.offset(res_sz)
+        let h_sl = engine.arena.h_buf.offset(r0 * d.to_u64() * 8u64)
+
+        try {
+            cuda_ffi.Cuda.k_hc_down_act(s, h_sl, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, rm, flags)?
+            cuda_ffi.Cuda.k_hc_up_mix(s, h_sl, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, rm, flags)?
+            cuda_ffi.Cuda.k_exl3_dense_decode_typed(
+                s,
+                engine.model_weights.head_screen.exact_head,
+                engine.arena.x_buf,
+                engine.arena.head_scratch,
+                cuda_ffi.DevPtr.null(),
+                cuda_ffi.DevPtr.null(),
+                rm,
+                cuda_ffi.DTYPE_F32,
+                flags,
+            )?
+            cuda_ffi.Cuda.memcpy_htod_async(d_ix, ref_top_ix_bytes[ix_off..(ix_off + ix_len)], s)?
+            cuda_ffi.Cuda.memcpy_htod_async(d_lp, ref_top_lp_bytes[ix_off..(ix_off + ix_len)], s)?
+            cuda_ffi.Cuda.memcpy_htod_async(d_res, ref_res_bytes[res_off..(res_off + m_bytes)], s)?
+            cuda_ffi.Cuda.g_kl_row_stats(
+                s,
+                engine.arena.head_scratch,
+                d_ix,
+                d_lp,
+                d_res,
+                d_kl,
+                engine.arena.out_tokens_dev,
+                rm,
+                vocab,
+                k_ref,
+            )?
+            cuda_ffi.Cuda.memcpy_dtoh_async(mut kl_host[0u64..m_bytes], d_kl, s)?
+            cuda_ffi.Cuda.memcpy_dtoh_async(mut engine.host_out_scratch[0u64..m_bytes], engine.arena.out_tokens_dev, s)?
+            cuda_ffi.Cuda.stream_sync(s)?
+        } catch {
+            e => fail from_cuda(move e)
+        }
+        for i in 0u64..rm_u64 {
+            out_kl[r0 + i] = std.f32.from_bits(unpack_u32_le(kl_host, i))
+            out_argmax[r0 + i] = unpack_u32_le(engine.host_out_scratch, i)
+        }
+        r0 += rm_u64
+    }
+}
+
+/// Commits `accepted_len` verified tokens for `slot` after `verify_drafts` / `verify_batch_slots`.
+/// Under Zero-Copy ReplaySSM, speculative verify leaves live GDN + PLE conv state untouched on GPU
+/// (0 MB snapshot/rollback copy!), and queues `(slot, row_off, accepted_len)` to be replayed in ONE
+/// batched GPU pass across all active slots before the next target step!
+pub fn Qwen4Engine.commit_gdn(mut engine: Qwen4Engine, slot: u32, accepted_len: u32) -> () fails { Error } {
     if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
     let si = slot.to_u64()
     let vm = engine.last_verify_m[si]
     let base_pos = engine.last_verify_base_pos[si]
+    let row_off = engine.last_verify_row_off[si]
 
-    if vm > 0u32 && accepted_len < vm {
-        // Restore exact pre-verify snapshot for GDN SSM, GDN conv, PLE conv, and PLE token history
-        engine.gdn_pool.rollback_slot(slot, engine.stream)?
+    if vm > 0u32 {
         let prev2 = engine.ple_id_hist_snap[si][0]
         let prev1 = engine.ple_id_hist_snap[si][1]
         for i in 0u64..accepted_len.to_u64() {
-            let cur = engine.last_verify_tokens[si][i]
+            let cur = if i < 17u64 { engine.last_verify_tokens[si][i] } else { 0u32 }
             prev2 = prev1
             prev1 = cur
         }
         engine.ple_id_hist[si] = [prev2, prev1]
-
-        if accepted_len > 0u32 {
-            let s = engine.stream
-            let flags = engine.decode_flags()
-            let d = engine.model_config.hidden_size
-            if engine.ple_table.is_some() {
-                try {
-                    cuda_ffi.Cuda.g_ple_conv_replay(s, engine.arena.replay_ple_key, engine.gdn_pool.ple_conv_ptr(slot), accepted_len, d * 4u32)?
-                } catch { e => fail from_cuda(move e) }
-            }
-            let gdn_idx: u32 = 0u32
-            for l in 0u64..engine.model_weights.layers.len() {
-                let lw = engine.model_weights.layers[l]
-                if lw.attn is .Gdn(g) {
-                    let gi = gdn_idx.to_u64()
-                    try {
-                        cuda_ffi.Cuda.g_gdn_state_replay(
-                            s,
-                            engine.arena.replay_qkv.offset(gi * engine.arena.replay_qkv_stride),
-                            engine.arena.replay_a.offset(gi * engine.arena.replay_a_stride),
-                            engine.arena.replay_b.offset(gi * engine.arena.replay_b_stride),
-                            g.conv1d,
-                            g.a_log,
-                            g.dt_bias,
-                            engine.gdn_pool.conv_ptr(slot, gdn_idx),
-                            engine.gdn_pool.ssm_ptr(slot, gdn_idx),
-                            accepted_len,
-                            flags,
-                        )?
-                    } catch { e => fail from_cuda(move e) }
-                    gdn_idx += 1u32
-                }
-            }
-        }
-    }
-
-    if vm > 0u32 {
         engine.kv_pool.slot_seq_lens[si] += accepted_len
         if accepted_len > 0u32 {
+            engine.pending_commit_slots.push(slot)
+            engine.pending_commit_row_off.push(row_off)
+            engine.pending_commit_acc_len.push(accepted_len)
             engine.tap_pending_pos[si] = base_pos
             engine.tap_pending_count[si] = accepted_len
             engine.tap_pending_from_prefill[si] = false
+            engine.tap_pending_row_off[si] = row_off
         }
     }
     engine.last_verify_m[si] = 0u32
 }
 
-/// Rolls back `slot`'s 30-layer GDN + PLE state to the pre-verify snapshot.
-pub fn Qwen4Engine.rollback_gdn(mut engine: Qwen4Engine, slot: u32) -> () needs { cuda_ffi.Cuda } fails { Error } {
+/// Rolls back `slot`'s uncommitted speculative verify state (zero GPU copies under Zero-Copy ReplaySSM!).
+pub fn Qwen4Engine.rollback_gdn(mut engine: Qwen4Engine, slot: u32) -> () fails { Error } {
     if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
     let si = slot.to_u64()
-    engine.gdn_pool.rollback_slot(slot, engine.stream)?
+    engine.drop_pending_commit(slot)
     engine.ple_id_hist[si] = engine.ple_id_hist_snap[si]
     engine.last_verify_m[si] = 0u32
 }

@@ -7,8 +7,8 @@
 ///   avoiding Wave 8's hard 64-row cliff.
 namespace spec
 
-pub const LIVE_BUCKETS: u64 = 10u64
-pub const DEFAULT_MAX_BATCH_ROWS: u32 = 128u32
+pub const LIVE_BUCKETS: u64 = 11u64
+pub const DEFAULT_MAX_BATCH_ROWS: u32 = 256u32
 pub const PAIR_DECAY: f64 = 0.90
 pub const PAIR_SWITCH_MARGIN: f64 = 1.05
 pub const PAIR_MIN_PROBE: u64 = 4u64
@@ -26,8 +26,8 @@ pub struct LiveWindow {
 
 pub fn LiveWindow.gb10_wave8_default() -> LiveWindow {
     LiveWindow {
-        bucket_rows: [1u32, 2u32, 4u32, 6u32, 8u32, 12u32, 16u32, 32u32, 64u32, 128u32],
-        bucket_ms: [13.72, 14.35, 15.65, 16.88, 18.10, 20.50, 22.90, 32.50, 51.80, 90.40],
+        bucket_rows: [1u32, 2u32, 4u32, 6u32, 8u32, 12u32, 16u32, 32u32, 64u32, 128u32, 256u32],
+        bucket_ms: [13.72, 14.35, 15.65, 16.88, 18.10, 20.50, 22.90, 32.50, 43.00, 64.00, 104.00],
         alpha: 0.20,
         observations: 0u64,
     }
@@ -183,8 +183,8 @@ pub fn PairState.choose_mode_with_flags(
     let draft_enabled = flags.draft_enabled
     let enable_mtp = flags.enable_mtp
     if !draft_enabled { return .Plain }
-    // Lever 1: Copy-first bypass (0 ms GPU draft cost!)
-    if copy_avail >= min_copy_bypass && ps.copy_acc_rate >= 0.45 {
+    // Lever 1: Copy-first bypass (0 ms GPU draft cost, requires strong copy acceptance)
+    if copy_avail >= min_copy_bypass && ps.copy_acc_rate >= 0.55 {
         return .Copy
     }
     let rate_df2: f64 = (1.0 + ps.df2_acc_ema) / ps.df2_ms_ema
@@ -307,6 +307,20 @@ pub fn allocate_batch_widths(
     max_batch_rows: u32,
     mut assigned_drafts: [u32],
 ) -> u32 {
+    allocate_batch_widths_with_draft(lw, max_drafts, slot_p, max_batch_rows, 0.0, mut assigned_drafts)
+}
+
+/// Variant of `allocate_batch_widths` that accounts for sunk batch `draft_ms` in the denominator
+/// (`total_exp / (draft_ms + lw.verify_ms(total_rows))`) so concurrent multi-slot batches amortize
+/// batched DFlash2 drafting overhead across speculative verify rows. Zero heap allocations!
+pub fn allocate_batch_widths_with_draft(
+    lw: LiveWindow,
+    max_drafts: [u32],
+    slot_p: [f64],
+    max_batch_rows: u32,
+    draft_ms: f64,
+    mut assigned_drafts: [u32],
+) -> u32 {
     let n: u64 = max_drafts.len()
     if n == 0u64 || assigned_drafts.len() < n || slot_p.len() < n {
         return 0u32
@@ -317,13 +331,14 @@ pub fn allocate_batch_widths(
         assigned_drafts[i] = 0u32
     }
     let budget: u32 = if max_batch_rows < total_rows { total_rows } else { max_batch_rows }
+    let base_draft_ms: f64 = if draft_ms > 0.0 { draft_ms } else { 0.0 }
 
     // Greedy water-filling: add one draft row at a time to the slot with highest marginal survival
-    // probability p^(k+1), as long as batch throughput (total_exp + marginal) / verify_ms(rows + 1)
+    // probability p^(k+1), as long as batch throughput (total_exp + marginal) / (draft_ms + verify_ms(rows + 1))
     // improves over current batch throughput.
     loop {
         if total_rows >= budget { break }
-        let cur_rate: f64 = total_exp / lw.verify_ms(total_rows)
+        let cur_rate: f64 = total_exp / (base_draft_ms + lw.verify_ms(total_rows))
         let best_slot: u64 = n
         let best_gain: f64 = 0.0
         for i in 0u64..n {
