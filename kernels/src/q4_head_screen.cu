@@ -184,7 +184,22 @@ k_head_build_shadow_exl3(const uint32_t* __restrict__ trellis,
 // 16B uint4 L2::evict_first loads!
 // ============================================================================
 
+__device__ __forceinline__ uint32_t head_f32_to_ordered(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__device__ __forceinline__ float head_ordered_to_f32(uint32_t o) {
+    const uint32_t u = (o & 0x80000000u) ? (o & 0x7FFFFFFFu) : ~o;
+    return __uint_as_float(u);
+}
+
+// Static .bss lock-free 64-bit argmax accumulator (256 B) + completion counter (4 B), 100% CUDA Graph safe!
+__device__ unsigned long long g_head_best[32];
+__device__ uint32_t           g_rescore_done;
+
 __device__ __forceinline__ void atomicMaxFloat(float* addr, float val) {
+    if (isnan(val)) return;
     int* addr_i = reinterpret_cast<int*>(addr);
     int old = *addr_i, assumed;
     do {
@@ -540,6 +555,7 @@ k_head_screen_fused_tc(const __nv_bfloat16* __restrict__ x,
     for (int mt = 0; mt < M_TILES; ++mt) {
         const int r0 = mt * 16 + g;
         const int r1 = r0 + 8;
+        float mx0 = -INFINITY;
         if (r0 < m) {
             const float xn0 = x_norm[r0];
             const float s00 = acc[mt][0][0] * xn0, s01 = acc[mt][0][1] * xn0;
@@ -550,11 +566,14 @@ k_head_screen_fused_tc(const __nv_bfloat16* __restrict__ x,
                 *reinterpret_cast<uint32_t*>(logits_out + static_cast<size_t>(r0) * v + col_c0) = *reinterpret_cast<const uint32_t*>(&p0);
                 *reinterpret_cast<uint32_t*>(logits_out + static_cast<size_t>(r0) * v + col_c1) = *reinterpret_cast<const uint32_t*>(&p1);
             }
-            float mx = fmaxf(fmaxf(s00, s01), fmaxf(s10, s11));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-            if (t == 0) warp_max[warp][r0] = mx;
+            mx0 = fmaxf(fmaxf(s00, s01), fmaxf(s10, s11));
         }
+        // Full-warp shuffle MUST execute across all 32 lanes (r0 < m is lane-divergent when m % 8 != 0!)
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+        if (r0 < m && t == 0) warp_max[warp][r0] = mx0;
+
+        float mx1 = -INFINITY;
         if (r1 < m) {
             const float xn1 = x_norm[r1];
             const float s00 = acc[mt][0][2] * xn1, s01 = acc[mt][0][3] * xn1;
@@ -565,18 +584,18 @@ k_head_screen_fused_tc(const __nv_bfloat16* __restrict__ x,
                 *reinterpret_cast<uint32_t*>(logits_out + static_cast<size_t>(r1) * v + col_c0) = *reinterpret_cast<const uint32_t*>(&p0);
                 *reinterpret_cast<uint32_t*>(logits_out + static_cast<size_t>(r1) * v + col_c1) = *reinterpret_cast<const uint32_t*>(&p1);
             }
-            float mx = fmaxf(fmaxf(s00, s01), fmaxf(s10, s11));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-            if (t == 0) warp_max[warp][r1] = mx;
+            mx1 = fmaxf(fmaxf(s00, s01), fmaxf(s10, s11));
         }
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+        if (r1 < m && t == 0) warp_max[warp][r1] = mx1;
     }
     __syncthreads();
 
     if (tid < m) {
         const float bm = fmaxf(fmaxf(warp_max[0][tid], warp_max[1][tid]),
                                fmaxf(warp_max[2][tid], warp_max[3][tid]));
-        const float margin = x_norm[tid] * (b_err * 1.002f + 1e-3f);
+        const float margin = x_norm[tid] * (b_err * 1.005f + 2e-3f) + 0.05f;
         bmax_out[static_cast<size_t>(tid) * nb + blk] = bm;
         bub_out[static_cast<size_t>(tid) * nb + blk]  = bm + margin;
         atomicMaxFloat(&row_lb[tid], bm - margin);
@@ -863,23 +882,32 @@ k_head_rescore_exl3_exact(const __nv_bfloat16* __restrict__ x,
                     const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
                     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
                 }
-                if (lane == 0 && out_tokens && out_scores) {
-                    int* sc_i = reinterpret_cast<int*>(&out_scores[row]);
-                    int old = *sc_i, assumed;
-                    do {
-                        assumed = old;
-                        const float cur = __int_as_float(assumed);
-                        if (cur > bv) break;
-                        if (cur == bv && out_tokens[row] < bi) break;
-                        old = atomicCAS(sc_i, assumed, __float_as_int(bv));
-                        if (old == assumed) {
-                            out_tokens[row] = bi;
-                            break;
-                        }
-                    } while (true);
+                if (lane == 0 && out_tokens && out_scores && bi < v) {
+                    const unsigned long long packed =
+                        (static_cast<unsigned long long>(head_f32_to_ordered(bv)) << 32) |
+                        static_cast<unsigned long long>(0xFFFFFFFFu - static_cast<uint32_t>(bi));
+                    atomicMax(&g_head_best[row], packed);
                 }
             }
             __syncthreads();
+        }
+    }
+
+    // Lock-free, race-free unpack of exact (score, token_id) by the last arriving rescore CTA!
+    __shared__ int is_last_rescore;
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t arr = atomicAdd(&g_rescore_done, 1u) + 1u;
+        is_last_rescore = (arr == ucnt) ? 1 : 0;
+        if (is_last_rescore) g_rescore_done = 0u;
+    }
+    __syncthreads();
+    if (is_last_rescore && out_tokens && out_scores && tid < m) {
+        unsigned long long best = atomicOr(&g_head_best[tid], 0ull);
+        if (best != 0ull) {
+            out_scores[tid] = head_ordered_to_f32(static_cast<uint32_t>(best >> 32));
+            out_tokens[tid] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best & 0xFFFFFFFFull));
         }
     }
     pdl_launch();
@@ -887,14 +915,16 @@ k_head_rescore_exl3_exact(const __nv_bfloat16* __restrict__ x,
 
 __global__ void __launch_bounds__(32)
 k_head_init_bounds(float* __restrict__ row_lb, float* __restrict__ out_scores, int32_t* __restrict__ out_tokens, int m) {
-    pdl_launch();
     pdl_wait();
     const int r = static_cast<int>(threadIdx.x);
     if (r < m) {
         row_lb[r] = -INFINITY;
+        g_head_best[r] = 0ull;
         if (out_scores) out_scores[r] = -INFINITY;
         if (out_tokens) out_tokens[r] = 0;
     }
+    if (r == 0) g_rescore_done = 0u;
+    pdl_launch();
 }
 
 }  // namespace q4

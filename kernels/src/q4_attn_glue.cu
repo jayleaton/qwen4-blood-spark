@@ -13,12 +13,24 @@ namespace q4 {
 // Includes fused sigmoid output gate (`q_gate`).
 // ============================================================================
 
-// Static .bss scratch for M=1..32 GQA-shared Split-KV decode (1.5 MiB, zero hidden cudaMalloc,
-// 100% CUDA Graph safe; g_attn_done[qr * 2 + hkv] is reset to 0 by the last arriving split CTA!).
-__device__ __align__(16) float g_attn_o[16][96][256];
-__device__ float g_attn_m[16][96];
-__device__ float g_attn_l[16][96];
+// Static .bss scratch for M=1..32 batch-invariant GQA-shared Split-KV decode (24 MiB .bss, 0 B in .so,
+// zero hidden cudaMalloc, 100% CUDA Graph safe; row_splits depends strictly on kv_limit(qr) -> 0-ULP!).
+__device__ __align__(16) float g_attn_o[16][32 * 48][256];
+__device__ float g_attn_m[16][32 * 48];
+__device__ float g_attn_l[16][32 * 48];
 __device__ int   g_attn_done[64];
+
+__device__ __forceinline__ float4 ld_f4_cg(const float* p) {
+    float4 r;
+    asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p));
+    return r;
+}
+__device__ __forceinline__ float ld_f32_cg(const float* p) {
+    float r;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(r) : "l"(p));
+    return r;
+}
 
 // GQA-Shared Split-KV Paged Decode (M=1..32, NQ=16, NKV=2, HD=256):
 //   - 1 CTA processes 1 (qr, hkv, split) and ALL 8 Q-heads sharing hkv (8 warps = 1 warp/Q-head)!
@@ -68,10 +80,14 @@ k_attn_decode_gqa_splitkv(const __nv_bfloat16* __restrict__ q,
         }
     }
 
-    const int kv_limit  = M1_EVICT ? seq_len : imax(0, (flags & Q4_FLAG_CAUSAL) ? (seq_len - (m - 1 - qr)) : seq_len);
-    const int num_tiles = (kv_limit + TILE_T - 1) / TILE_T;
-    const int t_start   = (num_tiles * split) / num_splits;
-    const int t_end     = (num_tiles * (split + 1)) / num_splits;
+    const int kv_limit   = M1_EVICT ? seq_len : imax(0, (flags & Q4_FLAG_CAUSAL) ? (seq_len - (m - 1 - qr)) : seq_len);
+    const int num_tiles  = (kv_limit + TILE_T - 1) / TILE_T;
+    const int row_splits = M1_EVICT ? num_splits
+                                    : ((num_tiles >= 256) ? 48 : ((num_tiles >= 24) ? 24 : imax(1, num_tiles)));
+    if (!M1_EVICT && split >= row_splits) return;
+
+    const int t_start    = (num_tiles * split) / row_splits;
+    const int t_end      = (num_tiles * (split + 1)) / row_splits;
     const size_t kv_stride = static_cast<size_t>(NKV) * HD;
     const uint64_t pol  = M1_EVICT ? l2_evict_first_pol() : 0ull;
 
@@ -235,7 +251,7 @@ k_attn_decode_gqa_splitkv(const __nv_bfloat16* __restrict__ q,
         *reinterpret_cast<uint4*>(y_out + q_row_off) = ou;
     };
 
-    if (num_splits == 1) {
+    if (row_splits == 1) {
         pdl_launch();
         const float inv_l = (row_l > 0.0f) ? (1.0f / row_l) : 0.0f;
         float out8[8];
@@ -246,7 +262,7 @@ k_attn_decode_gqa_splitkv(const __nv_bfloat16* __restrict__ q,
     }
 
     // Store per-split (o, m, l) to L2-resident static scratch and merge in last arriving CTA
-    const int base_slot = qr * num_splits;
+    const int base_slot = M1_EVICT ? 0 : (qr * 48);
     const int my_slot   = base_slot + split;
     *reinterpret_cast<float4*>(&g_attn_o[hq][my_slot][d0 + 0]) = make_float4(acc[0], acc[1], acc[2], acc[3]);
     *reinterpret_cast<float4*>(&g_attn_o[hq][my_slot][d0 + 4]) = make_float4(acc[4], acc[5], acc[6], acc[7]);
@@ -259,7 +275,7 @@ k_attn_decode_gqa_splitkv(const __nv_bfloat16* __restrict__ q,
     const int done_idx = qr * 2 + hkv;
     if (tid == 0) {
         const int arr = atomicAdd(&g_attn_done[done_idx], 1) + 1;
-        is_last = (arr == num_splits) ? 1 : 0;
+        is_last = (arr == row_splits) ? 1 : 0;
         if (is_last) g_attn_done[done_idx] = 0;
     }
     __syncthreads();
@@ -267,16 +283,16 @@ k_attn_decode_gqa_splitkv(const __nv_bfloat16* __restrict__ q,
     if (is_last) {
         pdl_launch();
         float gm = -1e30f;
-        for (int sp = 0; sp < num_splits; ++sp) gm = fmaxf(gm, g_attn_m[hq][base_slot + sp]);
+        for (int sp = 0; sp < row_splits; ++sp) gm = fmaxf(gm, ld_f32_cg(&g_attn_m[hq][base_slot + sp]));
         float gl = 0.0f;
         float out8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (int sp = 0; sp < num_splits; ++sp) {
-            const float sl = g_attn_l[hq][base_slot + sp];
+        for (int sp = 0; sp < row_splits; ++sp) {
+            const float sl = ld_f32_cg(&g_attn_l[hq][base_slot + sp]);
             if (sl > 0.0f) {
-                const float w = ex2_approx_f32(g_attn_m[hq][base_slot + sp] - gm);
+                const float w = ex2_approx_f32(ld_f32_cg(&g_attn_m[hq][base_slot + sp]) - gm);
                 gl += sl * w;
-                const float4 o0 = *reinterpret_cast<const float4*>(&g_attn_o[hq][base_slot + sp][d0 + 0]);
-                const float4 o1 = *reinterpret_cast<const float4*>(&g_attn_o[hq][base_slot + sp][d0 + 4]);
+                const float4 o0 = ld_f4_cg(&g_attn_o[hq][base_slot + sp][d0 + 0]);
+                const float4 o1 = ld_f4_cg(&g_attn_o[hq][base_slot + sp][d0 + 4]);
                 out8[0] = __fmaf_rn(o0.x, w, out8[0]);
                 out8[1] = __fmaf_rn(o0.y, w, out8[1]);
                 out8[2] = __fmaf_rn(o0.z, w, out8[2]);
@@ -1244,27 +1260,24 @@ int32_t q4_attn_decode_gqa(const Q4AttnDecodeDesc* d, Q4Stream stream) {
     if (!d || !d->q || !d->k_cache || !d->v_cache || !d->page_table || !d->y) return Q4_ERR_INVALID_ARG;
     if (d->m <= 0 || d->seq_len <= 0 || d->hd != 256 || d->nq <= 0 || d->nkv <= 0) return Q4_ERR_INVALID_ARG;
 
-    if (d->m <= 32 && d->nq == 16 && d->nkv == 2 && (d->page_size & 15) == 0 && d->seq_len >= 64) {
+    if (d->m <= 32 && d->nq == 16 && d->nkv == 2 && (d->page_size & 15) == 0 && d->seq_len >= 1) {
         const int num_tiles = (d->seq_len + 15) / 16;
+        const int max_splits = (num_tiles >= 256) ? 48 : ((num_tiles >= 24) ? 24 : (num_tiles > 0 ? num_tiles : 1));
         if (d->m == 1) {
             // Exact 1 wave (48 CTAs) up to S=4096; 2 waves (96 CTAs) at S>=4096 with L2::evict_first!
-            const int num_splits = (num_tiles >= 256) ? 48 : ((num_tiles >= 24) ? 24 : num_tiles);
-            const dim3 grid(2, static_cast<unsigned>(num_splits), 1);
+            const dim3 grid(2, static_cast<unsigned>(max_splits), 1);
             return launch_kernel(k_attn_decode_gqa_splitkv<true>, grid, dim3(256), 0, stream, d->flags,
                                  static_cast<const __nv_bfloat16*>(d->q), static_cast<const __nv_bfloat16*>(d->q_gate),
                                  static_cast<const __nv_bfloat16*>(d->k_cache), static_cast<const __nv_bfloat16*>(d->v_cache),
                                  static_cast<const int32_t*>(d->page_table), static_cast<__nv_bfloat16*>(d->y),
-                                 1, d->seq_len, d->page_size, num_splits, d->scale, d->flags);
+                                 1, d->seq_len, d->page_size, max_splits, d->scale, d->flags);
         }
-        int target_splits = (d->m <= 16) ? (48 / d->m) : (96 / d->m);
-        const int num_splits = (target_splits > num_tiles) ? (num_tiles > 0 ? num_tiles : 1)
-                                                           : (target_splits > 0 ? target_splits : 1);
-        const dim3 grid(2, static_cast<unsigned>(num_splits), static_cast<unsigned>(d->m));
+        const dim3 grid(2, static_cast<unsigned>(max_splits), static_cast<unsigned>(d->m));
         return launch_kernel(k_attn_decode_gqa_splitkv<false>, grid, dim3(256), 0, stream, d->flags,
                              static_cast<const __nv_bfloat16*>(d->q), static_cast<const __nv_bfloat16*>(d->q_gate),
                              static_cast<const __nv_bfloat16*>(d->k_cache), static_cast<const __nv_bfloat16*>(d->v_cache),
                              static_cast<const int32_t*>(d->page_table), static_cast<__nv_bfloat16*>(d->y),
-                             d->m, d->seq_len, d->page_size, num_splits, d->scale, d->flags);
+                             d->m, d->seq_len, d->page_size, max_splits, d->scale, d->flags);
     }
 
     const dim3 grid(static_cast<unsigned>(d->nq), static_cast<unsigned>(d->m), 1);

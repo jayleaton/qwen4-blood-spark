@@ -329,19 +329,24 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
     const int g = lane >> 2;
     const int t = lane & 3;
 
-    const int k_supers = k >> 7;  // number of 128-K super-steps
-    const int ks0 = (k_supers * split) / sk;
-    const int ks1 = (k_supers * (split + 1)) / sk;
+    const int k_tiles = k >> 4;
+    const int kt0 = (k_tiles * split) / sk;
+    const int kt1 = (k_tiles * (split + 1)) / sk;
+    if (kt0 >= kt1) return;
+
+    const int ks_first = kt0 >> 3;
+    const int ks_last  = (kt1 - 1) >> 3;
 
     const uint32_t* tiles_nb = trellis + static_cast<size_t>(nb) * stride_nb;
     const uint64_t pol = (flags & Q4_FLAG_EVICT_FIRST) ? l2_evict_first_pol() : 0ull;
 
     // Weight-first PDL: prefetch very first K-tile uint4s BEFORE griddepcontrol.wait!
+    // Exact same 16-K tile split & warp assignment (kt0 + warp, stride 4) as k_exl3_dense_decode_m1 -> 0-ULP!
     constexpr int V4_PER_LANE = STEP_V4 / 32;  // exact: K2=8 -> 2, K2=12 -> 3, K2=16 -> 4!
     uint4 pref_w[V4_PER_LANE];
-    const int first_kt = ks0 * 8 + warp;
-    if (ks0 < ks1) {
-        const uint32_t* src = tiles_nb + static_cast<size_t>(first_kt) * stride_k;
+    int my_kt = kt0 + warp;
+    if (my_kt < kt1) {
+        const uint32_t* src = tiles_nb + static_cast<size_t>(my_kt) * stride_k;
 #pragma unroll
         for (int q = 0; q < V4_PER_LANE; ++q) {
             const uint32_t* ptr = src + (q * 32 + lane) * 4;
@@ -364,15 +369,14 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
     const int r1 = (g + 8) < m_loc ? (g + 8) : (m_loc - 1);
     uint32_t* my_w = w_smem + warp * STEP_W;
 
-    const bool pre_rot = (FUSED_ROT && m_loc == 1 && (ks1 - ks0) <= 4);
+    const bool pre_rot = (FUSED_ROT && m_loc == 1 && (ks_last - ks_first + 1) <= 4);
     const bool small_m = (m_loc <= 4);
     const int xh_row_cap = small_m ? 4 : 16;
 
-    // Fast M=1 path: all 4 warps pre-rotate ALL (ks1-ks0 <= 8) super-steps ONCE into 2 KiB SMEM ->
-    // 1 SINGLE barrier for the entire kernel, ZERO barriers inside the K-loop (covers GDN QKV, GDN Out, QSA Q)!
+    // Fast M=1 fallback path: pre-rotate all spanned super-steps once into SMEM
     if constexpr (FUSED_ROT) {
         if (pre_rot) {
-            for (int ks_p = ks0 + warp; ks_p < ks1; ks_p += 4) {
+            for (int ks_p = ks_first + warp; ks_p <= ks_last; ks_p += 4) {
                 const int k_base = ks_p * 128 + 4 * lane;
                 float sc[4], v[4];
                 load4_typed(suh, Q4_DTYPE_F16, k_base, sc);
@@ -382,15 +386,15 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
                 fwht128(v, lane);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
-                store4_typed(xh_smem, Q4_DTYPE_F16, static_cast<size_t>(ks_p - ks0) * 128 + 4 * lane, v);
+                store4_typed(xh_smem, Q4_DTYPE_F16, static_cast<size_t>(ks_p - ks_first) * 128 + 4 * lane, v);
             }
             __syncthreads();
         }
     }
 
-    for (int ks = ks0; ks < ks1; ++ks) {
-        half* cur_xh = pre_rot ? (xh_smem + (ks - ks0) * 128)
-                               : (xh_smem + ((small_m && (ks & 1)) ? (xh_row_cap * 128) : 0));
+    for (int ks = ks_first; ks <= ks_last; ++ks) {
+        half* cur_xh = pre_rot ? (xh_smem + (ks - ks_first) * 128)
+                               : (xh_smem + ((small_m && ((ks - ks_first) & 1)) ? (xh_row_cap * 128) : 0));
         // If FUSED_ROT and not pre_rot: cooperatively rotate all m_loc rows for this 128-K super-step
         if constexpr (FUSED_ROT) {
             if (!pre_rot) {
@@ -411,13 +415,12 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
             }
         }
 
-        // Each warp processes 2 K-tiles of this 128-K super-step: p=0 -> kt=ks*8+warp, p=1 -> kt=ks*8+warp+4
-#pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int sub_k = (p * 4 + warp) * 16;
-            const int next_ks = (p == 1) ? (ks + 1) : ks;
-            const int next_kt = (p == 1) ? (next_ks * 8 + warp) : (ks * 8 + warp + 4);
-            const bool has_next = (next_ks < ks1);
+        // Process this warp's 16-K tiles within super-step ks in exact k_exl3_dense_decode_m1 order!
+        const int ks_end = imin(kt1, (ks + 1) * 8);
+        for (; my_kt < ks_end; my_kt += 4) {
+            const int sub_k = (my_kt & 7) * 16;
+            const int next_kt = my_kt + 4;
+            const bool has_next = (next_kt < kt1);
 
             // Stage current prefetched uint4 words into warp SMEM
 #pragma unroll
@@ -446,7 +449,7 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
                 af[2] = *reinterpret_cast<const uint32_t*>(a0 + 8);
                 af[3] = *reinterpret_cast<const uint32_t*>(a1 + 8);
             } else {
-                const int gk = ks * 128 + sub_k + 2 * t;
+                const int gk = my_kt * 16 + 2 * t;
                 const half* xh_g = static_cast<const half*>(x_in);
                 af[0] = ld_u32_nc(xh_g + static_cast<size_t>(m0 + r0) * k + gk);
                 af[1] = ld_u32_nc(xh_g + static_cast<size_t>(m0 + r1) * k + gk);
@@ -468,7 +471,7 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
         }
         // Double-buffered cur_xh for m_loc <= 4 needs NO trailing barrier (1 sync/super-step instead of 2)!
         if constexpr (FUSED_ROT) {
-            if (!small_m) __syncthreads();
+            if (!small_m && !pre_rot) __syncthreads();
         }
     }
 
@@ -688,20 +691,21 @@ k_exl3_to_mxfp8(const uint32_t* __restrict__ trellis,
     }
 }
 
-// Auto-choose GB10 exact-48-SM-wave Split-K (supports M=1..128 via 2D grid (nb*sk, ceil(M/16))!)
+// Auto-choose GB10 exact-48-SM-wave Split-K (batch-invariant for M=1..32 so row-0 matches M=1 at 0 ULP!)
 static inline int choose_gb10_sk(int n, int k, int m, bool has_split_z) {
     if (!has_split_z) return 1;
     const int nb = n >> 7;
     const int k_supers = k >> 7;
     const int m_blks = (m + 15) / 16;
-    const int base_ctas = nb * m_blks;
-    if (base_ctas >= 96) return 1;            // Already >= 2 full waves on 48 SMs (zero split-K overhead!)
-    if (m_blks > 1) {
+    if (m_blks > 2) {
+        const int base_ctas = nb * m_blks;
+        if (base_ctas >= 96) return 1;
         int sk = (96 + base_ctas - 1) / base_ctas;
         if (sk > k_supers) sk = k_supers;
         if (sk > 4) sk = 4;
         return sk < 1 ? 1 : sk;
     }
+    if (nb >= 96) return 1;
     if (nb == 64 && k_supers >= 6) return 3;   // 64 * 3 = 192 CTAs = exact 4.00 waves on 48 SMs (2048->8192)
     if (nb == 32 && k_supers >= 6) return 6;   // 32 * 6 = 192 CTAs = exact 4.00 waves on 48 SMs (2048->4096)
     if (nb == 16 && k_supers >= 12) return 12; // 16 * 12 = 192 CTAs = exact 4.00 waves on 48 SMs (4096->2048)
