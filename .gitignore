@@ -1,0 +1,16 @@
+.blood/
+target/
+build/
+kernels/build/
+*.o
+*.so
+*.a
+*.fatbin
+*.cubin
+*.ptx
+*.profraw
+*.profdata
+*.log
+__pycache__/
+*.pyc
+.DS_Store

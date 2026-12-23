@@ -1,0 +1,5 @@
+/// Qwen4-35B-A3B EXL3 inference engine in Blood (v0.0.19) for NVIDIA GB10 (sm_121a).
+Workspace {
+    toolchain: "0.0.19"
+    members: ["pkg/*"]
+}
