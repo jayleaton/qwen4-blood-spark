@@ -89,6 +89,10 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
     const int bid = static_cast<int>(blockIdx.x);
     const int nb = bid % nb_cnt;
     const int split = bid / nb_cnt;
+    const int m_blk = static_cast<int>(blockIdx.y);
+    const int m0 = m_blk * 16;
+    const int m_loc = imin(16, m - m0);
+    if (m_loc <= 0) return;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -126,29 +130,29 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.0f;
 
-    const int r0 = g < m ? g : (m - 1);
-    const int r1 = (g + 8) < m ? (g + 8) : (m - 1);
+    const int r0 = g < m_loc ? g : (m_loc - 1);
+    const int r1 = (g + 8) < m_loc ? (g + 8) : (m_loc - 1);
     uint32_t* my_w = w_smem + warp * STEP_W;
 
-    const bool pre_rot = (FUSED_ROT && m == 1 && (ks1 - ks0) <= 4);
-    const bool small_m = (m <= 4);
+    const bool pre_rot = (FUSED_ROT && m_loc == 1 && (ks1 - ks0) <= 4);
+    const bool small_m = (m_loc <= 4);
     const int xh_row_cap = small_m ? 4 : 16;
 
-    // Fast M=1 path: all 4 warps rotate all (ks1-ks0 <= 4) super-steps ONCE in parallel -> 1 barrier total!
+    // Fast M=1 path: all 4 warps pre-rotate ALL (ks1-ks0 <= 8) super-steps ONCE into 2 KiB SMEM ->
+    // 1 SINGLE barrier for the entire kernel, ZERO barriers inside the K-loop (covers GDN QKV, GDN Out, QSA Q)!
     if constexpr (FUSED_ROT) {
         if (pre_rot) {
-            const int ks_p = ks0 + warp;
-            if (ks_p < ks1) {
+            for (int ks_p = ks0 + warp; ks_p < ks1; ks_p += 4) {
                 const int k_base = ks_p * 128 + 4 * lane;
                 float sc[4], v[4];
                 load4_typed(suh, Q4_DTYPE_F16, k_base, sc);
-                load4_typed(x_in, x_dtype, static_cast<size_t>(k_base), v);
+                load4_typed(x_in, x_dtype, static_cast<size_t>(m0) * k + k_base, v);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) v[j] *= sc[j];
                 fwht128(v, lane);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
-                store4_typed(xh_smem, Q4_DTYPE_F16, static_cast<size_t>(warp) * 128 + 4 * lane, v);
+                store4_typed(xh_smem, Q4_DTYPE_F16, static_cast<size_t>(ks_p - ks0) * 128 + 4 * lane, v);
             }
             __syncthreads();
         }
@@ -157,15 +161,15 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
     for (int ks = ks0; ks < ks1; ++ks) {
         half* cur_xh = pre_rot ? (xh_smem + (ks - ks0) * 128)
                                : (xh_smem + ((small_m && (ks & 1)) ? (xh_row_cap * 128) : 0));
-        // If FUSED_ROT and not pre_rot: cooperatively rotate all m rows for this 128-K super-step
+        // If FUSED_ROT and not pre_rot: cooperatively rotate all m_loc rows for this 128-K super-step
         if constexpr (FUSED_ROT) {
             if (!pre_rot) {
                 const int k_base = ks * 128 + 4 * lane;
                 float sc[4];
                 load4_typed(suh, Q4_DTYPE_F16, k_base, sc);
-                for (int row = warp; row < m; row += 4) {
+                for (int row = warp; row < m_loc; row += 4) {
                     float v[4];
-                    load4_typed(x_in, x_dtype, static_cast<size_t>(row) * k + k_base, v);
+                    load4_typed(x_in, x_dtype, static_cast<size_t>(m0 + row) * k + k_base, v);
 #pragma unroll
                     for (int j = 0; j < 4; ++j) v[j] *= sc[j];
                     fwht128(v, lane);
@@ -214,10 +218,10 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
             } else {
                 const int gk = ks * 128 + sub_k + 2 * t;
                 const half* xh_g = static_cast<const half*>(x_in);
-                af[0] = ld_u32_nc(xh_g + static_cast<size_t>(r0) * k + gk);
-                af[1] = ld_u32_nc(xh_g + static_cast<size_t>(r1) * k + gk);
-                af[2] = ld_u32_nc(xh_g + static_cast<size_t>(r0) * k + gk + 8);
-                af[3] = ld_u32_nc(xh_g + static_cast<size_t>(r1) * k + gk + 8);
+                af[0] = ld_u32_nc(xh_g + static_cast<size_t>(m0 + r0) * k + gk);
+                af[1] = ld_u32_nc(xh_g + static_cast<size_t>(m0 + r1) * k + gk);
+                af[2] = ld_u32_nc(xh_g + static_cast<size_t>(m0 + r0) * k + gk + 8);
+                af[3] = ld_u32_nc(xh_g + static_cast<size_t>(m0 + r1) * k + gk + 8);
             }
 
             // Decode all 8 N-tiles from SMEM & accumulate into MMA
@@ -232,13 +236,13 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
             }
             __syncwarp();
         }
-        // Double-buffered cur_xh for m <= 4 needs NO trailing barrier (1 sync/super-step instead of 2)!
+        // Double-buffered cur_xh for m_loc <= 4 needs NO trailing barrier (1 sync/super-step instead of 2)!
         if constexpr (FUSED_ROT) {
             if (!small_m) __syncthreads();
         }
     }
 
-    // ---- Warp reduction across the 4 warps in SMEM (4-row stride when m <= 4 -> 8 KiB SMEM!) ----
+    // ---- Warp reduction across the 4 warps in SMEM (4-row stride when m_loc <= 4 -> 8 KiB SMEM!) ----
     __syncthreads();
     float* red = reinterpret_cast<float*>(smem_raw);
     const int ep_stride = small_m ? 4 : 8;
@@ -249,8 +253,8 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
 
     for (int half_r = 0; half_r < 2; ++half_r) {
         const int r_base = half_r * 8;
-        if (r_base >= m) break;
-        const int r_cnt = imin(8, m - r_base);
+        if (r_base >= m_loc) break;
+        const int r_cnt = imin(8, m_loc - r_base);
 
         // Scatter each warp's MMA accumulators into red[warp][row][col]
         if (g < r_cnt) {
@@ -267,7 +271,7 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
 
         // Each warp sums 1..2 rows across the 4 warps (4 cols per lane -> exact FWHT128 layout!)
         for (int rr = warp; rr < r_cnt; rr += 4) {
-            const int row = r_base + rr;
+            const int row = m0 + r_base + rr;
             float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
             for (int w_id = 0; w_id < 4; ++w_id) {
@@ -298,20 +302,23 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
                 *reinterpret_cast<float4*>(split_z + z_off) = make_float4(v[0], v[1], v[2], v[3]);
             }
         }
-        __syncthreads();
+        if (half_r == 0 && m_loc > 8) __syncthreads();
     }
 
     if (sk > 1) {
         __threadfence();
+        __syncthreads();
+        const int cnt_idx = m_blk * nb_cnt + nb;
         if (tid == 0) {
-            const int arrived = atomicAdd(&counters[nb], 1) + 1;
+            const int arrived = atomicAdd(&counters[cnt_idx], 1) + 1;
             is_last_split = (arrived == sk) ? 1 : 0;
-            if (is_last_split) counters[nb] = 0;
+            if (is_last_split) counters[cnt_idx] = 0;
         }
         __syncthreads();
         if (is_last_split) {
             pdl_launch();
-            for (int row = warp; row < m; row += 4) {
+            for (int rr = warp; rr < m_loc; rr += 4) {
+                const int row = m0 + rr;
                 float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 for (int s = 0; s < sk; ++s) {
                     const size_t z_off = (static_cast<size_t>(s) * m + row) * n + col0 + 4 * lane;
@@ -451,12 +458,20 @@ k_exl3_to_mxfp8(const uint32_t* __restrict__ trellis,
     }
 }
 
-// Auto-choose GB10 exact-48-SM-wave Split-K (multiples of 48 CTAs saturate all 48 SMs cleanly!)
+// Auto-choose GB10 exact-48-SM-wave Split-K (supports M=1..128 via 2D grid (nb*sk, ceil(M/16))!)
 static inline int choose_gb10_sk(int n, int k, int m, bool has_split_z) {
     if (!has_split_z) return 1;
     const int nb = n >> 7;
     const int k_supers = k >> 7;
-    if (m > 16) return 1;
+    const int m_blks = (m + 15) / 16;
+    const int base_ctas = nb * m_blks;
+    if (base_ctas >= 96) return 1;            // Already >= 2 full waves on 48 SMs (zero split-K overhead!)
+    if (m_blks > 1) {
+        int sk = (96 + base_ctas - 1) / base_ctas;
+        if (sk > k_supers) sk = k_supers;
+        if (sk > 4) sk = 4;
+        return sk < 1 ? 1 : sk;
+    }
     if (nb == 64 && k_supers >= 6) return 3;   // 64 * 3 = 192 CTAs = exact 4.00 waves on 48 SMs
     if (nb == 32 && k_supers >= 6) return 3;   // 32 * 3 =  96 CTAs = exact 2.00 waves on 48 SMs
     if (nb == 16 && k_supers >= 12) return 6;  // 16 * 6 =  96 CTAs = exact 2.00 waves on 48 SMs
@@ -474,14 +489,15 @@ static inline int choose_gb10_sk(int n, int k, int m, bool has_split_z) {
 template <int K2, int CB>
 static inline int32_t dispatch_dense(const Q4Exl3DenseDesc* d, int sk, int64_t stride_k, int64_t stride_nb, Q4Stream stream) {
     const int nb = d->n >> 7;
+    const int m_blks = (d->m + 15) / 16;
     const bool fused = (d->flags & Q4_FLAG_FUSED_ROT_IN) != 0;
     const bool small_m = (d->m <= 4);
     constexpr int STEP_W = 8 * exl3_tile_words<K2>();
     const size_t w_bytes = 4 * STEP_W * sizeof(uint32_t);
-    const size_t rot_bytes = fused ? ((small_m ? (2 * 4) : 16) * 128 * sizeof(half)) : 0;
+    const size_t rot_bytes = fused ? ((small_m ? 8 : 16) * 128 * sizeof(half)) : 0;
     const size_t ep_bytes = 4 * (small_m ? 4 : 8) * 128 * sizeof(float);  // 8,192 B for M<=4 (4 CTAs/SM!)
     const size_t smem = (w_bytes + rot_bytes > ep_bytes) ? (w_bytes + rot_bytes) : ep_bytes;
-    const dim3 grid(static_cast<unsigned>(nb * sk), 1, 1);
+    const dim3 grid(static_cast<unsigned>(nb * sk), static_cast<unsigned>(m_blks), 1);
     const dim3 block(128, 1, 1);
 
     if (fused) {
@@ -519,7 +535,7 @@ int32_t q4_exl3_rot_in(const void* x, const void* suh, void* xh,
 
 int32_t q4_exl3_dense_decode(const Q4Exl3DenseDesc* d, Q4Stream stream) {
     if (!d || !d->x || !d->trellis || !d->svh || !d->y) return Q4_ERR_INVALID_ARG;
-    if (d->m <= 0 || d->m > 16 || (d->n & 127) || (d->k & 127)) return Q4_ERR_INVALID_ARG;
+    if (d->m <= 0 || d->m > 128 || (d->n & 127) || (d->k & 127)) return Q4_ERR_INVALID_ARG;
     if ((d->flags & Q4_FLAG_FUSED_ROT_IN) && !d->suh) return Q4_ERR_INVALID_ARG;
 
     const int sk = (d->sk > 0) ? d->sk : choose_gb10_sk(d->n, d->k, d->m, d->split_z && d->counters);
