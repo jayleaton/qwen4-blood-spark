@@ -1,0 +1,15 @@
+/// `model`: Core Qwen4-35B-A3B inference engine, paged KV/NVMe cache, GDN ReplaySSM, and CUDA Graph runner.
+Package {
+    name: "model"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "cuda_ffi", allow_ffi: true }
+        Dep { name: "weights", caps: [.Fs], allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "model", include: ["pkg/model/*.blood"], exclude: ["pkg/model/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/model/*_tests.blood"] }
+    ]
+}

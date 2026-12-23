@@ -1,0 +1,72 @@
+/// Unit tests for `cuda_ffi`: Mock lifecycle, linear RAII handles, hot-path zero-alloc budget,
+/// and Live shim behavior (mmap/prewarm on host; graceful NotAvailable or real GB10 probe).
+namespace cuda_ffi
+
+@budget(max_heap_allocs: 0)
+priv fn hot_graph_replay_loop(exec: GraphExecHandle, stream: StreamHandle, steps: u32) -> () needs { Cuda } fails { CudaError } {
+    for _ in 0u32..steps {
+        Cuda.graph_launch(exec, stream)?
+    }
+}
+
+test "cuda_ffi Mock lifecycle, linear handles, and zero-alloc graph replay" {
+    provide { Mock } {
+        Cuda.init(0i32)?
+        let info = Cuda.device_info()?
+        assert info.sm_major == 12i32 && info.sm_minor == 1i32 && info.sm_count == 48i32
+
+        let buf = DevBuf.alloc(4096u64)?
+        defer DevBuf.free_quiet(move buf)
+        assert !buf.ptr.is_null() && buf.bytes == 4096u64
+
+        let stream = CudaStream.create()?
+        defer CudaStream.destroy_quiet(move stream)
+        Cuda.graph_begin_capture(stream.handle)?
+        let mat = Exl3MatDesc { trellis: buf.ptr.raw, suh: buf.ptr.raw, svh: buf.ptr.raw, k: 2048u32, n: 8192u32, bpw: 6u32, mul1: 1u32 }
+        Cuda.k_exl3_dense_decode(stream.handle, mat, buf.ptr, buf.ptr, buf.ptr, buf.ptr, 1u32, FLAG_PDL | FLAG_EVICT_FIRST)?
+        let g = Cuda.graph_end_capture(stream.handle)?
+        let exec = CudaGraphExec.capture_and_instantiate(stream.handle, g)?
+        defer CudaGraphExec.destroy_quiet(move exec)
+
+        // Verify 100 graph replays allocate 0 heap bytes.
+        hot_graph_replay_loop(exec.handle, stream.handle, 100u32)?
+        CudaStream.sync(stream)?
+    }
+}
+
+test "cuda_ffi Live host mmap and prewarm works on real files via C shim" {
+    provide { std.sys.Host, Sys, Live } {
+        let dir = std.r#test.TempDir.with_prefix("q4_cuda_mmap")?
+        defer { let _ = (try std.r#test.TempDir.close(move dir)).ok() }
+        let path = std.path.join(dir.path(), "weights.bin")
+        let payload: Vec<u8> = Vec.filled(8192u64, 42u8)
+        std.sys.Fs.write(path, payload)?
+
+        let mh = Cuda.host_mmap_ro(path)?
+        assert mh.len == 8192u64 && mh.ptr != 0u64
+        let csum = Cuda.prewarm_mmap(mh, 2u32)?
+        assert csum == 84u64
+        let out: Vec<u8> = Vec.filled(16u64, 0u8)
+        Cuda.host_read_slice(mh, 4096u64, mut out.items.slice_mut(0u64, 16u64))?
+        assert out[0] == 42u8 && out[15] == 42u8
+        Cuda.host_munmap(mh)?
+        Cuda.drop_page_cache(path)?
+    }
+}
+
+test "cuda_ffi Live init either finds real GPU or fails cleanly with NotAvailable" {
+    provide { Sys, Live } {
+        let ok: bool = try {
+            Cuda.init(0i32)?
+            let info = Cuda.device_info()?
+            info.sm_count > 0i32
+        } catch {
+            CudaError.NotAvailable => true,
+            CudaError.DriverError { .. } => false,
+            CudaError.KernelError { .. } => false,
+            CudaError.OutOfMemory { .. } => false,
+            CudaError.InvalidArg { .. } => false,
+        }
+        assert ok
+    }
+}

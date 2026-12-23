@@ -1,0 +1,166 @@
+/// Value types, handles, errors, and `@repr(C)` kernel descriptors matching `kernels/include/q4_kernels.h` (ABI v1).
+namespace cuda_ffi
+
+pub const FLAG_NONE: u32 = 0u32
+pub const FLAG_PDL: u32 = 1u32
+pub const FLAG_EVICT_FIRST: u32 = 2u32
+pub const FLAG_FUSED_ROT_IN: u32 = 4u32
+pub const FLAG_FUSED_MXFP8_OUT: u32 = 8u32
+pub const FLAG_REPLAY_SSM: u32 = 16u32
+pub const FLAG_LOGITS_FULL: u32 = 32u32
+pub const FLAG_XSM_ELIDE: u32 = 64u32
+pub const FLAG_CAUSAL: u32 = 128u32
+pub const FLAG_ACCUM_OUT: u32 = 256u32
+
+pub const DTYPE_F16: i32 = 0i32
+pub const DTYPE_BF16: i32 = 1i32
+pub const DTYPE_F32: i32 = 2i32
+pub const DTYPE_E4M3: i32 = 3i32
+pub const DTYPE_I32: i32 = 4i32
+
+@derive(Copy, Eq, Show)
+pub struct DevPtr {
+    pub raw: u64
+}
+
+pub fn DevPtr.null() -> DevPtr { DevPtr { raw: 0u64 } }
+pub fn DevPtr.is_null(p: DevPtr) -> bool { p.raw == 0u64 }
+pub fn DevPtr.offset(p: DevPtr, bytes: u64) -> DevPtr { DevPtr { raw: p.raw + bytes } }
+
+@derive(Copy, Eq, Show)
+pub struct StreamHandle { pub raw: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct EventHandle { pub raw: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct GraphHandle { pub raw: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct GraphExecHandle { pub raw: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct ModuleHandle { pub raw: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct FunctionHandle { pub raw: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct HostMapHandle {
+    pub ptr: u64
+    pub len: u64
+}
+
+@derive(Eq, Show)
+pub struct DeviceInfo {
+    pub name: str
+    pub sm_major: i32
+    pub sm_minor: i32
+    pub sm_count: i32
+    pub free_mem: u64
+    pub total_mem: u64
+}
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct WorkspaceReq {
+    pub scratch_bytes: u64
+    pub mxfp8_act_bytes: u64
+    pub head_screen_bytes: u64
+    pub gdn_wy_bytes: u64
+    pub total_bytes: u64
+}
+
+@derive(Eq, Show)
+pub enum CudaError {
+    NotAvailable
+    DriverError { code: i32, op: str }
+    KernelError { code: i32, op: str }
+    OutOfMemory { requested: u64 }
+    InvalidArg { msg: str }
+}
+
+/// EXL3 trellis matrix descriptor (`bpw = 4/6/8 -> k2 = 8/12/16`, `mul1` codebook).
+@repr(C)
+@derive(Copy, Eq)
+pub struct Exl3MatDesc {
+    pub trellis: u64
+    pub suh: u64
+    pub svh: u64
+    pub k: u32
+    pub n: u32
+    pub bpw: u32
+    pub mul1: u32
+}
+
+pub fn Exl3MatDesc.empty() -> Exl3MatDesc {
+    Exl3MatDesc { trellis: 0u64, suh: 0u64, svh: 0u64, k: 0u32, n: 0u32, bpw: 0u32, mul1: 0u32 }
+}
+
+/// Tiled SM121a MXFP8 weight descriptor (`[ceil(N/64), K/64, 4096]` E4M3 + `[ceil(N/64), K/64, 128]` UE8M0).
+@repr(C)
+@derive(Copy, Eq)
+pub struct Mxfp8MatDesc {
+    pub codes: u64
+    pub scales: u64
+    pub k: u32
+    pub n: u32
+    pub flags: u32
+}
+
+pub fn Mxfp8MatDesc.empty() -> Mxfp8MatDesc {
+    Mxfp8MatDesc { codes: 0u64, scales: 0u64, k: 0u32, n: 0u32, flags: 0u32 }
+}
+
+/// Hyper-Connection (HC) MXFP8 weights matching `Q4HcMxfp8Desc` in `q4_kernels.h`.
+@repr(C)
+@derive(Eq)
+pub struct HcWeightsDesc {
+    pub hc_norm: u64
+    pub down: Mxfp8MatDesc
+    pub up: Mxfp8MatDesc
+    pub block_inject: u64
+    pub has_inject: u32
+    pub hc_count: u32
+    pub hc_lowrank: u32
+    pub eps: f32
+}
+
+/// MoE layer weights with contiguous `[E, ...]` expert buffers matching `Q4MoeExl3DecodeDesc`.
+@repr(C)
+@derive(Eq)
+pub struct MoeWeightsDesc {
+    pub gate_trellis: u64
+    pub gate_suh: u64
+    pub gate_svh: u64
+    pub up_trellis: u64
+    pub up_suh: u64
+    pub up_svh: u64
+    pub down_trellis: u64
+    pub down_suh: u64
+    pub down_svh: u64
+    pub router_w: u64
+    pub shared_gate_w: u64
+    pub shared_gate: Exl3MatDesc
+    pub shared_up: Exl3MatDesc
+    pub shared_down: Exl3MatDesc
+    pub num_experts: u32
+    pub top_k: u32
+    pub hidden_size: u32
+    pub inter_size: u32
+    pub expert_bpw: u32
+    pub expert_mul1: u32
+}
+
+/// Certified-lossless 4-bit shadow LM-head descriptor matching `Q4HeadScreenDesc` in `q4_kernels.h`.
+@repr(C)
+@derive(Eq)
+pub struct HeadScreenDesc {
+    pub shadow_q4: u64
+    pub shadow_sc: u64
+    pub shadow_zr: u64
+    pub block_err: u64
+    pub exact_head: Exl3MatDesc
+    pub min_hot: u32
+    pub max_hot: u32
+}

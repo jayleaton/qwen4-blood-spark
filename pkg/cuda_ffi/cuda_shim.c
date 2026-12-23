@@ -1,0 +1,1398 @@
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// Minimal CUDA Driver API ABI definitions (no cuda.h dependency required on non-GPU hosts).
+typedef int CUresult;
+typedef int CUdevice;
+typedef void *CUcontext;
+typedef void *CUmodule;
+typedef void *CUfunction;
+typedef void *CUstream;
+typedef void *CUevent;
+typedef void *CUgraph;
+typedef void *CUgraphExec;
+typedef uint64_t CUdeviceptr;
+
+#define CUDA_SUCCESS 0
+#define CU_STREAM_NON_BLOCKING 0x1u
+#define CU_EVENT_DISABLE_TIMING 0x2u
+#define CU_STREAM_CAPTURE_MODE_THREAD_LOCAL 1
+#define CU_MEMHOSTREGISTER_PORTABLE 0x01u
+#define CU_MEMHOSTREGISTER_DEVICEMAP 0x02u
+
+#define CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT 16
+#define CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR 75
+#define CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR 76
+#define CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION 11
+
+typedef union {
+    uint8_t pad[64];
+    int programmaticStreamSerializationAllowed;
+} cu_launch_attr_val_t;
+
+typedef struct {
+    int id;
+    int pad;
+    cu_launch_attr_val_t value;
+} cu_launch_attr_t;
+
+typedef struct {
+    unsigned int gridDimX;
+    unsigned int gridDimY;
+    unsigned int gridDimZ;
+    unsigned int blockDimX;
+    unsigned int blockDimY;
+    unsigned int blockDimZ;
+    unsigned int sharedMemBytes;
+    CUstream hStream;
+    cu_launch_attr_t *attrs;
+    unsigned int numAttrs;
+} cu_launch_config_t;
+
+typedef struct {
+    void *lib;
+    int initialized;
+    CUdevice device;
+    CUcontext ctx;
+
+    CUresult (*cuInit)(unsigned int);
+    CUresult (*cuDeviceGet)(CUdevice *, int);
+    CUresult (*cuDeviceGetName)(char *, int, CUdevice);
+    CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);
+    CUresult (*cuDevicePrimaryCtxRetain)(CUcontext *, CUdevice);
+    CUresult (*cuCtxSetCurrent)(CUcontext);
+    CUresult (*cuMemGetInfo)(size_t *, size_t *);
+    CUresult (*cuMemAlloc)(CUdeviceptr *, size_t);
+    CUresult (*cuMemFree)(CUdeviceptr);
+    CUresult (*cuMemHostRegister)(void *, size_t, unsigned int);
+    CUresult (*cuMemHostUnregister)(void *);
+    CUresult (*cuMemHostGetDevicePointer)(CUdeviceptr *, void *, unsigned int);
+    CUresult (*cuMemcpyHtoD)(CUdeviceptr, const void *, size_t);
+    CUresult (*cuMemcpyHtoDAsync)(CUdeviceptr, const void *, size_t, CUstream);
+    CUresult (*cuMemcpyDtoH)(void *, CUdeviceptr, size_t);
+    CUresult (*cuMemcpyDtoHAsync)(void *, CUdeviceptr, size_t, CUstream);
+    CUresult (*cuMemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
+    CUresult (*cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);
+    CUresult (*cuStreamCreate)(CUstream *, unsigned int);
+    CUresult (*cuStreamDestroy)(CUstream);
+    CUresult (*cuStreamSynchronize)(CUstream);
+    CUresult (*cuEventCreate)(CUevent *, unsigned int);
+    CUresult (*cuEventDestroy)(CUevent);
+    CUresult (*cuEventRecord)(CUevent, CUstream);
+    CUresult (*cuEventSynchronize)(CUevent);
+    CUresult (*cuEventElapsedTime)(float *, CUevent, CUevent);
+    CUresult (*cuStreamBeginCapture)(CUstream, int);
+    CUresult (*cuStreamEndCapture)(CUstream, CUgraph *);
+    CUresult (*cuGraphInstantiateWithFlags)(CUgraphExec *, CUgraph, unsigned long long);
+    CUresult (*cuGraphInstantiateLegacy)(CUgraphExec *, CUgraph, void *, char *, size_t);
+    CUresult (*cuGraphLaunch)(CUgraphExec, CUstream);
+    CUresult (*cuGraphExecDestroy)(CUgraphExec);
+    CUresult (*cuGraphDestroy)(CUgraph);
+    CUresult (*cuModuleLoadData)(CUmodule *, const void *);
+    CUresult (*cuModuleUnload)(CUmodule);
+    CUresult (*cuModuleGetFunction)(CUfunction *, CUmodule, const char *);
+    CUresult (*cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsigned int,
+                               unsigned int, unsigned int, unsigned int,
+                               unsigned int, CUstream, void **, void **);
+    CUresult (*cuLaunchKernelEx)(const cu_launch_config_t *, CUfunction, void **, void **);
+} cuda_drv_t;
+
+static cuda_drv_t g_drv;
+static pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
+
+// ---------- Blood-side descriptors (must match pkg/cuda_ffi/types.blood) ----------
+
+typedef struct {
+    uint64_t scratch_bytes;
+    uint64_t mxfp8_act_bytes;
+    uint64_t head_screen_bytes;
+    uint64_t gdn_wy_bytes;
+    uint64_t total_bytes;
+} q4_ws_req_t;
+
+typedef struct {
+    uint64_t trellis;
+    uint64_t suh;
+    uint64_t svh;
+    uint32_t k;
+    uint32_t n;
+    uint32_t bpw;
+    uint32_t mul1;
+} q4_exl3_mat_t;
+
+typedef struct {
+    uint64_t codes;
+    uint64_t scales;
+    uint32_t k;
+    uint32_t n;
+    uint32_t flags;
+} q4_mxfp8_mat_t;
+
+typedef struct {
+    uint64_t hc_norm;
+    q4_mxfp8_mat_t down;
+    q4_mxfp8_mat_t up;
+    uint64_t block_inject;
+    uint32_t has_inject;
+    uint32_t hc_count;
+    uint32_t hc_lowrank;
+    float eps;
+} q4_hc_weights_t;
+
+typedef struct {
+    uint64_t gate_trellis;
+    uint64_t gate_suh;
+    uint64_t gate_svh;
+    uint64_t up_trellis;
+    uint64_t up_suh;
+    uint64_t up_svh;
+    uint64_t down_trellis;
+    uint64_t down_suh;
+    uint64_t down_svh;
+    uint64_t router_w;
+    uint64_t shared_gate_w;
+    q4_exl3_mat_t shared_gate;
+    q4_exl3_mat_t shared_up;
+    q4_exl3_mat_t shared_down;
+    uint32_t num_experts;
+    uint32_t top_k;
+    uint32_t hidden_size;
+    uint32_t inter_size;
+    uint32_t expert_bpw;
+    uint32_t expert_mul1;
+} q4_moe_weights_t;
+
+typedef struct {
+    uint64_t shadow_q4;
+    uint64_t shadow_sc;
+    uint64_t shadow_zr;
+    uint64_t block_err;
+    q4_exl3_mat_t exact_head;
+    uint32_t min_hot;
+    uint32_t max_hot;
+} q4_head_screen_t;
+
+// ---------- Lane 2 `kernels/include/q4_kernels.h` ABI v1 exact mirror ----------
+
+typedef struct {
+    const void *x;
+    const void *trellis;
+    const void *suh;
+    const void *svh;
+    const void *bias;
+    void *y;
+    void *split_z;
+    void *counters;
+    int64_t stride_k;
+    int64_t stride_nb;
+    int32_t m;
+    int32_t n;
+    int32_t k;
+    int32_t k2;
+    int32_t codebook;
+    int32_t x_dtype;
+    int32_t y_dtype;
+    int32_t sk;
+    uint32_t flags;
+} k_exl3_dense_desc_t;
+
+typedef struct {
+    const void *trellis;
+    const void *svh;
+    void *w_fp8;
+    void *w_sc;
+    int64_t stride_k;
+    int64_t stride_nb;
+    int32_t n;
+    int32_t k;
+    int32_t k2;
+    int32_t codebook;
+    uint32_t flags;
+} k_exl3_to_mxfp8_desc_t;
+
+typedef struct {
+    const void *x;
+    const void *gate_w;
+    void *logits;
+    void *expert_ids;
+    void *expert_wts;
+    int32_t m;
+    int32_t k;
+    int32_t num_experts;
+    int32_t topk;
+    int32_t norm_topk;
+    uint32_t flags;
+} k_moe_route_desc_t;
+
+typedef struct {
+    const void *x;
+    const void *xd;
+    const void *expert_ids;
+    const void *expert_wts;
+    const void *gate_trellis;
+    const void *gate_suh;
+    const void *gate_svh;
+    const void *up_trellis;
+    const void *up_suh;
+    const void *up_svh;
+    const void *down_trellis;
+    const void *down_suh;
+    const void *down_svh;
+    void *y;
+    void *scratch;
+    void *counters;
+    int32_t m;
+    int32_t k;
+    int32_t inter;
+    int32_t num_experts;
+    int32_t topk;
+    int32_t k2;
+    int32_t sk;
+    int32_t y_dtype;
+    uint32_t flags;
+} k_moe_exl3_decode_desc_t;
+
+typedef struct {
+    const void *x;
+    const void *suh;
+    void *x_fp8;
+    void *x_sc;
+    int32_t m;
+    int32_t k;
+    int32_t x_dtype;
+    int32_t apply_fwht;
+    uint32_t flags;
+} k_mxfp8_quant_desc_t;
+
+typedef struct {
+    const void *a_fp8;
+    const void *a_sc;
+    const void *w_fp8;
+    const void *w_sc;
+    const void *bias;
+    void *y;
+    int32_t m;
+    int32_t n;
+    int32_t k;
+    int32_t y_dtype;
+    float alpha;
+    uint32_t flags;
+} k_mxfp8_gemm_desc_t;
+
+typedef struct {
+    const void *h_in;
+    const void *hc_norm_w;
+    const void *w_down_fp8;
+    const void *w_down_sc;
+    const void *w_up_fp8;
+    const void *w_up_sc;
+    void *act;
+    void *inj;
+    void *x_out;
+    void *h_out;
+    void *split_part;
+    void *counters;
+    int32_t m;
+    int32_t k;
+    int32_t low;
+    int32_t n_down;
+    int32_t n_up;
+    int32_t norm_dtype;
+    float eps;
+    uint32_t flags;
+} k_hc_mxfp8_desc_t;
+
+typedef struct {
+    const void *qkv;
+    const void *z;
+    const void *a_proj;
+    const void *b_proj;
+    const void *conv_w;
+    const void *a_log;
+    const void *dt_bias;
+    const void *norm_w;
+    void *conv_state;
+    void *ssm_state;
+    void *ssm_commit;
+    void *y;
+    int32_t m;
+    int32_t commit_len;
+    int32_t ab_dtype;
+    float eps;
+    uint32_t flags;
+} k_gdn_decode_desc_t;
+
+typedef struct {
+    const void *qkv;
+    const void *z;
+    const void *a_proj;
+    const void *b_proj;
+    const void *conv_w;
+    const void *a_log;
+    const void *dt_bias;
+    const void *norm_w;
+    const void *suh_o;
+    void *conv_state;
+    void *ssm_state;
+    void *y;
+    void *mx_fp8;
+    void *mx_sc;
+    void *workspace;
+    int32_t t;
+    int32_t ab_dtype;
+    float eps;
+    uint32_t flags;
+} k_gdn_wy_prefill_desc_t;
+
+typedef struct {
+    const void *x;
+    const void *xh;
+    const void *q4_w;
+    const void *q4_sc;
+    const void *q4_zr;
+    const void *block_err;
+    const void *exl3_trellis;
+    const void *exl3_suh;
+    const void *exl3_svh;
+    void *bmax;
+    void *bub;
+    void *row_lb;
+    void *uni_blocks;
+    void *uni_masks;
+    void *uni_count;
+    void *logits;
+    void *out_tokens;
+    void *out_scores;
+    int32_t m;
+    int32_t v;
+    int32_t k;
+    int32_t min_hot;
+    int32_t max_hot;
+    uint32_t flags;
+} k_head_screen_desc_t;
+
+typedef struct {
+    const void *q;
+    const void *q_gate;
+    const void *k_cache;
+    const void *v_cache;
+    const void *page_table;
+    void *y;
+    int32_t m;
+    int32_t seq_len;
+    int32_t page_size;
+    int32_t nq;
+    int32_t nkv;
+    int32_t hd;
+    float scale;
+    uint32_t flags;
+} k_attn_decode_desc_t;
+
+typedef struct {
+    const void *q;
+    const void *q_gate;
+    const void *k;
+    const void *v;
+    const void *block_mask;
+    void *y;
+    int32_t t;
+    int32_t s;
+    int32_t q_offset;
+    int32_t nq;
+    int32_t nkv;
+    int32_t hd;
+    float scale;
+    uint32_t flags;
+} k_attn_union4_desc_t;
+
+typedef struct {
+    void *lib;
+    uint32_t (*abi_version)(void);
+    int32_t (*workspace_query)(int32_t, int32_t, q4_ws_req_t *);
+    int32_t (*exl3_dense_decode)(const k_exl3_dense_desc_t *, void *);
+    int32_t (*exl3_dequant_to_mxfp8)(const k_exl3_to_mxfp8_desc_t *, void *);
+    int32_t (*moe_route_topk)(const k_moe_route_desc_t *, void *);
+    int32_t (*moe_exl3_gate_up_swiglu)(const k_moe_exl3_decode_desc_t *, void *);
+    int32_t (*moe_exl3_down)(const k_moe_exl3_decode_desc_t *, void *);
+    int32_t (*mxfp8_quantize)(const k_mxfp8_quant_desc_t *, void *);
+    int32_t (*mxfp8_gemm_prefill)(const k_mxfp8_gemm_desc_t *, void *);
+    int32_t (*hc_mxfp8_down_act)(const k_hc_mxfp8_desc_t *, void *);
+    int32_t (*hc_mxfp8_up_mix)(const k_hc_mxfp8_desc_t *, void *);
+    int32_t (*gdn_decode_step)(const k_gdn_decode_desc_t *, void *);
+    int32_t (*gdn_wy_prefill)(const k_gdn_wy_prefill_desc_t *, void *);
+    int32_t (*head_build_shadow_from_exl3)(const void *, const void *, const void *, void *, void *, void *, void *, int32_t, int32_t, void *);
+    int32_t (*head_screen_and_rescore)(const k_head_screen_desc_t *, void *);
+    int32_t (*attn_decode_gqa)(const k_attn_decode_desc_t *, void *);
+    int32_t (*attn_prefill_union4)(const k_attn_union4_desc_t *, void *);
+    int32_t (*rmsnorm)(const void *, const void *, void *, int32_t, int32_t, int32_t, float, uint32_t, void *);
+    int32_t (*qk_norm_rope)(void *, void *, const void *, const void *, const void *, int32_t, int32_t, int32_t, int32_t, int32_t, float, float, uint32_t, void *);
+    int32_t (*embed_gather)(const void *, const void *, void *, int32_t, int32_t, int32_t, uint32_t, void *);
+    int32_t (*argmax_bf16)(const void *, void *, void *, int32_t, int32_t, uint32_t, void *);
+} q4_kern_t;
+
+static q4_kern_t g_kern;
+
+static void *sym_req(void *lib, const char *name, int *missing) {
+    void *p = dlsym(lib, name);
+    if (!p && missing) *missing = 1;
+    return p;
+}
+
+static int copy_cpath(const uint8_t *s, size_t n, char *buf, size_t cap) {
+    if (!s || n == 0 || n >= cap) return -1;
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+    return 0;
+}
+
+// ---------- CUDA Driver API ----------
+
+int32_t q4_cuda_init(int32_t device_ordinal) {
+    pthread_mutex_lock(&g_init_mu);
+    if (g_drv.initialized) {
+        if (g_drv.cuCtxSetCurrent && g_drv.ctx) g_drv.cuCtxSetCurrent(g_drv.ctx);
+        pthread_mutex_unlock(&g_init_mu);
+        return 0;
+    }
+
+    void *lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) {
+        pthread_mutex_unlock(&g_init_mu);
+        return -1;
+    }
+
+    int missing = 0;
+    g_drv.lib = lib;
+    g_drv.cuInit = sym_req(lib, "cuInit", &missing);
+    g_drv.cuDeviceGet = sym_req(lib, "cuDeviceGet", &missing);
+    g_drv.cuDeviceGetName = sym_req(lib, "cuDeviceGetName", &missing);
+    g_drv.cuDeviceGetAttribute = sym_req(lib, "cuDeviceGetAttribute", &missing);
+    g_drv.cuDevicePrimaryCtxRetain = sym_req(lib, "cuDevicePrimaryCtxRetain", &missing);
+    g_drv.cuCtxSetCurrent = sym_req(lib, "cuCtxSetCurrent", &missing);
+    g_drv.cuMemGetInfo = sym_req(lib, "cuMemGetInfo_v2", &missing);
+    g_drv.cuMemAlloc = sym_req(lib, "cuMemAlloc_v2", &missing);
+    g_drv.cuMemFree = sym_req(lib, "cuMemFree_v2", &missing);
+    g_drv.cuMemHostRegister = dlsym(lib, "cuMemHostRegister_v2");
+    g_drv.cuMemHostUnregister = dlsym(lib, "cuMemHostUnregister");
+    g_drv.cuMemHostGetDevicePointer = dlsym(lib, "cuMemHostGetDevicePointer_v2");
+    g_drv.cuMemcpyHtoD = sym_req(lib, "cuMemcpyHtoD_v2", &missing);
+    g_drv.cuMemcpyHtoDAsync = sym_req(lib, "cuMemcpyHtoDAsync_v2", &missing);
+    g_drv.cuMemcpyDtoH = sym_req(lib, "cuMemcpyDtoH_v2", &missing);
+    g_drv.cuMemcpyDtoHAsync = sym_req(lib, "cuMemcpyDtoHAsync_v2", &missing);
+    g_drv.cuMemcpyDtoDAsync = sym_req(lib, "cuMemcpyDtoDAsync_v2", &missing);
+    g_drv.cuMemsetD8Async = sym_req(lib, "cuMemsetD8Async", &missing);
+    g_drv.cuStreamCreate = sym_req(lib, "cuStreamCreate", &missing);
+    g_drv.cuStreamDestroy = sym_req(lib, "cuStreamDestroy_v2", &missing);
+    g_drv.cuStreamSynchronize = sym_req(lib, "cuStreamSynchronize", &missing);
+    g_drv.cuEventCreate = sym_req(lib, "cuEventCreate", &missing);
+    g_drv.cuEventDestroy = sym_req(lib, "cuEventDestroy_v2", &missing);
+    g_drv.cuEventRecord = sym_req(lib, "cuEventRecord", &missing);
+    g_drv.cuEventSynchronize = sym_req(lib, "cuEventSynchronize", &missing);
+    g_drv.cuEventElapsedTime = sym_req(lib, "cuEventElapsedTime", &missing);
+    g_drv.cuStreamBeginCapture = sym_req(lib, "cuStreamBeginCapture_v2", &missing);
+    g_drv.cuStreamEndCapture = sym_req(lib, "cuStreamEndCapture", &missing);
+    g_drv.cuGraphInstantiateWithFlags = dlsym(lib, "cuGraphInstantiateWithFlags");
+    g_drv.cuGraphInstantiateLegacy = dlsym(lib, "cuGraphInstantiate_v2");
+    g_drv.cuGraphLaunch = sym_req(lib, "cuGraphLaunch", &missing);
+    g_drv.cuGraphExecDestroy = sym_req(lib, "cuGraphExecDestroy", &missing);
+    g_drv.cuGraphDestroy = sym_req(lib, "cuGraphDestroy", &missing);
+    g_drv.cuModuleLoadData = sym_req(lib, "cuModuleLoadData", &missing);
+    g_drv.cuModuleUnload = sym_req(lib, "cuModuleUnload", &missing);
+    g_drv.cuModuleGetFunction = sym_req(lib, "cuModuleGetFunction", &missing);
+    g_drv.cuLaunchKernel = sym_req(lib, "cuLaunchKernel", &missing);
+    g_drv.cuLaunchKernelEx = dlsym(lib, "cuLaunchKernelEx");
+
+    if (missing) {
+        dlclose(lib);
+        memset(&g_drv, 0, sizeof(g_drv));
+        pthread_mutex_unlock(&g_init_mu);
+        return -2;
+    }
+
+    CUresult rc = g_drv.cuInit(0);
+    if (rc != CUDA_SUCCESS) { pthread_mutex_unlock(&g_init_mu); return rc; }
+    rc = g_drv.cuDeviceGet(&g_drv.device, device_ordinal);
+    if (rc != CUDA_SUCCESS) { pthread_mutex_unlock(&g_init_mu); return rc; }
+    rc = g_drv.cuDevicePrimaryCtxRetain(&g_drv.ctx, g_drv.device);
+    if (rc != CUDA_SUCCESS) { pthread_mutex_unlock(&g_init_mu); return rc; }
+    rc = g_drv.cuCtxSetCurrent(g_drv.ctx);
+    if (rc != CUDA_SUCCESS) { pthread_mutex_unlock(&g_init_mu); return rc; }
+
+    g_drv.initialized = 1;
+    pthread_mutex_unlock(&g_init_mu);
+    return 0;
+}
+
+int32_t q4_cuda_device_info(
+    uint8_t *name_buf, size_t name_cap, uint64_t *out_name_len,
+    int32_t *out_sm_major, int32_t *out_sm_minor, int32_t *out_sm_count,
+    uint64_t *out_free_mem, uint64_t *out_total_mem
+) {
+    if (!g_drv.initialized) return -1;
+    char tmp[256];
+    memset(tmp, 0, sizeof(tmp));
+    CUresult rc = g_drv.cuDeviceGetName(tmp, (int)sizeof(tmp), g_drv.device);
+    if (rc != CUDA_SUCCESS) return rc;
+    size_t nlen = strlen(tmp);
+    if (nlen > name_cap) nlen = name_cap;
+    if (name_buf && nlen > 0) memcpy(name_buf, tmp, nlen);
+    *out_name_len = (uint64_t)nlen;
+
+    rc = g_drv.cuDeviceGetAttribute(out_sm_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, g_drv.device);
+    if (rc != CUDA_SUCCESS) return rc;
+    rc = g_drv.cuDeviceGetAttribute(out_sm_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, g_drv.device);
+    if (rc != CUDA_SUCCESS) return rc;
+    rc = g_drv.cuDeviceGetAttribute(out_sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, g_drv.device);
+    if (rc != CUDA_SUCCESS) return rc;
+
+    size_t free_b = 0, total_b = 0;
+    rc = g_drv.cuMemGetInfo(&free_b, &total_b);
+    if (rc != CUDA_SUCCESS) return rc;
+    *out_free_mem = (uint64_t)free_b;
+    *out_total_mem = (uint64_t)total_b;
+    return 0;
+}
+
+int32_t q4_cuda_mem_alloc(uint64_t bytes, uint64_t *out_ptr) {
+    if (!g_drv.initialized) return -1;
+    CUdeviceptr p = 0;
+    CUresult rc = g_drv.cuMemAlloc(&p, (size_t)bytes);
+    if (rc == CUDA_SUCCESS) *out_ptr = (uint64_t)p;
+    return rc;
+}
+
+int32_t q4_cuda_mem_free(uint64_t ptr) {
+    if (!g_drv.initialized) return -1;
+    if (ptr == 0) return 0;
+    return g_drv.cuMemFree((CUdeviceptr)ptr);
+}
+
+int32_t q4_cuda_memcpy_htod_sync(uint64_t dst, const uint8_t *src, size_t len) {
+    if (!g_drv.initialized) return -1;
+    if (len == 0) return 0;
+    return g_drv.cuMemcpyHtoD((CUdeviceptr)dst, src, len);
+}
+
+int32_t q4_cuda_memcpy_htod_async(uint64_t dst, const uint8_t *src, size_t len, uint64_t stream) {
+    if (!g_drv.initialized) return -1;
+    if (len == 0) return 0;
+    return g_drv.cuMemcpyHtoDAsync((CUdeviceptr)dst, src, len, (CUstream)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_memcpy_htod_raw_async(uint64_t dst, uint64_t host_ptr, uint64_t len, uint64_t stream) {
+    if (!g_drv.initialized) return -1;
+    if (len == 0) return 0;
+    return g_drv.cuMemcpyHtoDAsync((CUdeviceptr)dst, (const void *)(uintptr_t)host_ptr, (size_t)len, (CUstream)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_memcpy_dtoh_sync(uint8_t *dst, size_t len, uint64_t src) {
+    if (!g_drv.initialized) return -1;
+    if (len == 0) return 0;
+    return g_drv.cuMemcpyDtoH(dst, (CUdeviceptr)src, len);
+}
+
+int32_t q4_cuda_memcpy_dtoh_async(uint8_t *dst, size_t len, uint64_t src, uint64_t stream) {
+    if (!g_drv.initialized) return -1;
+    if (len == 0) return 0;
+    return g_drv.cuMemcpyDtoHAsync(dst, (CUdeviceptr)src, len, (CUstream)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_memcpy_dtod_async(uint64_t dst, uint64_t src, uint64_t len, uint64_t stream) {
+    if (!g_drv.initialized) return -1;
+    if (len == 0) return 0;
+    return g_drv.cuMemcpyDtoDAsync((CUdeviceptr)dst, (CUdeviceptr)src, (size_t)len, (CUstream)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_memset_async(uint64_t dst, uint8_t val, uint64_t len, uint64_t stream) {
+    if (!g_drv.initialized) return -1;
+    if (len == 0) return 0;
+    return g_drv.cuMemsetD8Async((CUdeviceptr)dst, val, (size_t)len, (CUstream)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_stream_create(uint64_t *out_stream) {
+    if (!g_drv.initialized) return -1;
+    CUstream s = NULL;
+    CUresult rc = g_drv.cuStreamCreate(&s, CU_STREAM_NON_BLOCKING);
+    if (rc == CUDA_SUCCESS) *out_stream = (uint64_t)(uintptr_t)s;
+    return rc;
+}
+
+int32_t q4_cuda_stream_destroy(uint64_t stream) {
+    if (!g_drv.initialized) return -1;
+    if (stream == 0) return 0;
+    return g_drv.cuStreamDestroy((CUstream)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_stream_sync(uint64_t stream) {
+    if (!g_drv.initialized) return -1;
+    return g_drv.cuStreamSynchronize((CUstream)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_event_create(uint32_t timing, uint64_t *out_event) {
+    if (!g_drv.initialized) return -1;
+    CUevent ev = NULL;
+    unsigned int flags = timing ? 0u : CU_EVENT_DISABLE_TIMING;
+    CUresult rc = g_drv.cuEventCreate(&ev, flags);
+    if (rc == CUDA_SUCCESS) *out_event = (uint64_t)(uintptr_t)ev;
+    return rc;
+}
+
+int32_t q4_cuda_event_destroy(uint64_t ev) {
+    if (!g_drv.initialized) return -1;
+    if (ev == 0) return 0;
+    return g_drv.cuEventDestroy((CUevent)(uintptr_t)ev);
+}
+
+int32_t q4_cuda_event_record(uint64_t ev, uint64_t stream) {
+    if (!g_drv.initialized) return -1;
+    return g_drv.cuEventRecord((CUevent)(uintptr_t)ev, (CUstream)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_event_elapsed_ms(uint64_t start_ev, uint64_t end_ev, float *out_ms) {
+    if (!g_drv.initialized) return -1;
+    CUresult rc = g_drv.cuEventSynchronize((CUevent)(uintptr_t)end_ev);
+    if (rc != CUDA_SUCCESS) return rc;
+    return g_drv.cuEventElapsedTime(out_ms, (CUevent)(uintptr_t)start_ev, (CUevent)(uintptr_t)end_ev);
+}
+
+int32_t q4_cuda_graph_begin_capture(uint64_t stream) {
+    if (!g_drv.initialized) return -1;
+    return g_drv.cuStreamBeginCapture((CUstream)(uintptr_t)stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+}
+
+int32_t q4_cuda_graph_end_capture(uint64_t stream, uint64_t *out_graph) {
+    if (!g_drv.initialized) return -1;
+    CUgraph g = NULL;
+    CUresult rc = g_drv.cuStreamEndCapture((CUstream)(uintptr_t)stream, &g);
+    if (rc == CUDA_SUCCESS) *out_graph = (uint64_t)(uintptr_t)g;
+    return rc;
+}
+
+int32_t q4_cuda_graph_instantiate(uint64_t graph, uint64_t *out_exec) {
+    if (!g_drv.initialized) return -1;
+    CUgraphExec ex = NULL;
+    CUresult rc = -1;
+    if (g_drv.cuGraphInstantiateWithFlags) {
+        rc = g_drv.cuGraphInstantiateWithFlags(&ex, (CUgraph)(uintptr_t)graph, 0ULL);
+    } else if (g_drv.cuGraphInstantiateLegacy) {
+        rc = g_drv.cuGraphInstantiateLegacy(&ex, (CUgraph)(uintptr_t)graph, NULL, NULL, 0);
+    }
+    if (rc == CUDA_SUCCESS) *out_exec = (uint64_t)(uintptr_t)ex;
+    return rc;
+}
+
+int32_t q4_cuda_graph_launch(uint64_t exec, uint64_t stream) {
+    if (!g_drv.initialized) return -1;
+    return g_drv.cuGraphLaunch((CUgraphExec)(uintptr_t)exec, (CUstream)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_graph_exec_destroy(uint64_t exec) {
+    if (!g_drv.initialized) return -1;
+    if (exec == 0) return 0;
+    return g_drv.cuGraphExecDestroy((CUgraphExec)(uintptr_t)exec);
+}
+
+int32_t q4_cuda_graph_destroy(uint64_t graph) {
+    if (!g_drv.initialized) return -1;
+    if (graph == 0) return 0;
+    return g_drv.cuGraphDestroy((CUgraph)(uintptr_t)graph);
+}
+
+int32_t q4_cuda_module_load_data(const uint8_t *image, size_t image_len, uint64_t *out_mod) {
+    if (!g_drv.initialized) return -1;
+    if (!image || image_len == 0) return -3;
+    CUmodule m = NULL;
+    CUresult rc = g_drv.cuModuleLoadData(&m, image);
+    if (rc == CUDA_SUCCESS) *out_mod = (uint64_t)(uintptr_t)m;
+    return rc;
+}
+
+int32_t q4_cuda_module_unload(uint64_t mod) {
+    if (!g_drv.initialized) return -1;
+    if (mod == 0) return 0;
+    return g_drv.cuModuleUnload((CUmodule)(uintptr_t)mod);
+}
+
+int32_t q4_cuda_module_get_func(uint64_t mod, const uint8_t *name, size_t name_len, uint64_t *out_fn) {
+    if (!g_drv.initialized) return -1;
+    char cname[512];
+    if (copy_cpath(name, name_len, cname, sizeof(cname)) != 0) return -3;
+    CUfunction fn = NULL;
+    CUresult rc = g_drv.cuModuleGetFunction(&fn, (CUmodule)(uintptr_t)mod, cname);
+    if (rc == CUDA_SUCCESS) *out_fn = (uint64_t)(uintptr_t)fn;
+    return rc;
+}
+
+int32_t q4_cuda_launch_u64_ex(
+    uint64_t fn,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t bx, uint32_t by, uint32_t bz,
+    uint32_t smem_bytes, uint64_t stream, uint32_t enable_pdl,
+    const uint64_t *args, size_t arg_count
+) {
+    if (!g_drv.initialized) return -1;
+    if (arg_count > 16) return -3;
+    uint64_t local_args[16];
+    void *ptrs[16];
+    for (size_t i = 0; i < arg_count; i++) {
+        local_args[i] = args[i];
+        ptrs[i] = &local_args[i];
+    }
+    if (enable_pdl && g_drv.cuLaunchKernelEx) {
+        cu_launch_attr_t attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+        attr.value.programmaticStreamSerializationAllowed = 1;
+
+        cu_launch_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.gridDimX = gx; cfg.gridDimY = gy; cfg.gridDimZ = gz;
+        cfg.blockDimX = bx; cfg.blockDimY = by; cfg.blockDimZ = bz;
+        cfg.sharedMemBytes = smem_bytes;
+        cfg.hStream = (CUstream)(uintptr_t)stream;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+        return g_drv.cuLaunchKernelEx(&cfg, (CUfunction)(uintptr_t)fn, ptrs, NULL);
+    }
+    return g_drv.cuLaunchKernel((CUfunction)(uintptr_t)fn, gx, gy, gz, bx, by, bz, smem_bytes, (CUstream)(uintptr_t)stream, ptrs, NULL);
+}
+
+// ---------- Host mmap / Unified-Memory Prewarm / Load-Time MXFP8 Tiling ----------
+
+int32_t q4_cuda_host_mmap_ro(const uint8_t *path, size_t path_len, uint64_t *out_ptr, uint64_t *out_len) {
+    char cpath[4096];
+    if (copy_cpath(path, path_len, cpath, sizeof(cpath)) != 0) return -3;
+    int fd = open(cpath, O_RDONLY);
+    if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { int e = errno; close(fd); return -e; }
+    size_t sz = (size_t)st.st_size;
+    if (sz == 0) { close(fd); *out_ptr = 0; *out_len = 0; return 0; }
+    void *p = mmap(NULL, sz, PROT_READ, MAP_SHARED, fd, 0);
+    int e = errno;
+    close(fd);
+    if (p == MAP_FAILED) return -e;
+    (void)madvise(p, sz, MADV_SEQUENTIAL);
+    *out_ptr = (uint64_t)(uintptr_t)p;
+    *out_len = (uint64_t)sz;
+    return 0;
+}
+
+int32_t q4_cuda_host_munmap(uint64_t ptr, uint64_t len) {
+    if (ptr == 0 || len == 0) return 0;
+    if (munmap((void *)(uintptr_t)ptr, (size_t)len) != 0) return -errno;
+    return 0;
+}
+
+int32_t q4_cuda_host_read_slice(uint64_t base_ptr, uint64_t total_len, uint64_t offset, uint8_t *dst, size_t dst_len) {
+    if (offset > total_len || dst_len > total_len - offset) return -3;
+    if (dst_len == 0) return 0;
+    memcpy(dst, (const uint8_t *)(uintptr_t)base_ptr + offset, dst_len);
+    return 0;
+}
+
+typedef struct {
+    const volatile uint8_t *base;
+    size_t start;
+    size_t end;
+    uint64_t acc;
+} prewarm_task_t;
+
+static void *prewarm_worker(void *arg) {
+    prewarm_task_t *t = (prewarm_task_t *)arg;
+    uint64_t sum = 0;
+    for (size_t off = t->start; off < t->end; off += 4096) sum += t->base[off];
+    t->acc = sum;
+    return NULL;
+}
+
+int32_t q4_cuda_prewarm_mmap(uint64_t ptr, uint64_t len, uint32_t threads, uint64_t *out_checksum) {
+    if (ptr == 0 || len == 0) { *out_checksum = 0; return 0; }
+    (void)madvise((void *)(uintptr_t)ptr, (size_t)len, MADV_WILLNEED);
+    uint32_t nt = threads < 1 ? 1 : (threads > 16 ? 16 : threads);
+    pthread_t tids[16];
+    prewarm_task_t tasks[16];
+    size_t chunk = (((size_t)len + nt - 1) / nt + 4095) & ~(size_t)4095;
+    uint32_t launched = 0;
+    for (uint32_t i = 0; i < nt; i++) {
+        size_t s = (size_t)i * chunk;
+        if (s >= (size_t)len) break;
+        size_t e = s + chunk;
+        if (e > (size_t)len) e = (size_t)len;
+        tasks[i].base = (const volatile uint8_t *)(uintptr_t)ptr;
+        tasks[i].start = s; tasks[i].end = e; tasks[i].acc = 0;
+        if (pthread_create(&tids[i], NULL, prewarm_worker, &tasks[i]) == 0) launched++;
+        else prewarm_worker(&tasks[i]);
+    }
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < launched; i++) { pthread_join(tids[i], NULL); total += tasks[i].acc; }
+    *out_checksum = total;
+    return 0;
+}
+
+int32_t q4_cuda_host_register(uint64_t ptr, uint64_t len, uint64_t *out_dev_ptr) {
+    if (!g_drv.initialized || !g_drv.cuMemHostRegister) return -1;
+    CUresult rc = g_drv.cuMemHostRegister((void *)(uintptr_t)ptr, (size_t)len,
+                                          CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP);
+    if (rc != CUDA_SUCCESS) return rc;
+    if (g_drv.cuMemHostGetDevicePointer) {
+        CUdeviceptr dp = 0;
+        rc = g_drv.cuMemHostGetDevicePointer(&dp, (void *)(uintptr_t)ptr, 0);
+        if (rc == CUDA_SUCCESS) *out_dev_ptr = (uint64_t)dp;
+        return rc;
+    }
+    *out_dev_ptr = ptr;
+    return 0;
+}
+
+int32_t q4_cuda_host_unregister(uint64_t ptr) {
+    if (!g_drv.initialized || !g_drv.cuMemHostUnregister) return -1;
+    if (ptr == 0) return 0;
+    return g_drv.cuMemHostUnregister((void *)(uintptr_t)ptr);
+}
+
+int32_t q4_cuda_drop_page_cache(const uint8_t *path, size_t path_len) {
+    char cpath[4096];
+    if (copy_cpath(path, path_len, cpath, sizeof(cpath)) != 0) return -3;
+    int fd = open(cpath, O_RDONLY);
+    if (fd < 0) return -errno;
+    int rc = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    close(fd);
+    return rc == 0 ? 0 : -rc;
+}
+
+static float f16_to_f32_scalar(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t f;
+    if (exp == 0) {
+        if (mant == 0) f = sign;
+        else {
+            exp = 127 - 14;
+            while ((mant & 0x400u) == 0) { mant <<= 1; exp--; }
+            mant &= 0x3FFu;
+            f = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        f = sign | 0x7F800000u | (mant << 13);
+    } else {
+        f = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &f, 4);
+    return out;
+}
+
+static uint8_t f32_to_e4m3(float x) {
+    if (!(x == x)) return 0x7Fu;
+    uint8_t sign = x < 0.0f ? 0x80u : 0x00u;
+    float ax = fabsf(x);
+    if (ax >= 448.0f) return (uint8_t)(sign | 0x7Eu);
+    if (ax < 0.001953125f) return sign;
+    uint32_t bits;
+    memcpy(&bits, &ax, 4);
+    int exp = (int)((bits >> 23) & 0xFFu) - 127 + 7;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp <= 0) {
+        int shift = 1 - exp;
+        uint32_t sub = (0x800000u | mant) >> (20 + shift);
+        if (sub > 7u) sub = 7u;
+        return (uint8_t)(sign | (uint8_t)sub);
+    }
+    uint32_t m3 = (mant + 0x080000u) >> 20;
+    if (m3 >= 8u) { m3 = 0; exp++; }
+    if (exp >= 15) {
+        if (exp > 15 || m3 > 6u) return (uint8_t)(sign | 0x7Eu);
+    }
+    return (uint8_t)(sign | ((uint8_t)exp << 3) | (uint8_t)m3);
+}
+
+static uint8_t host_ue8m0_from_amax(float amax, float *inv_out) {
+    if (!(amax > 1e-30f)) { *inv_out = 0.0f; return 127u; }
+    float q = amax * (1.0f / 448.0f);
+    uint32_t qb;
+    memcpy(&qb, &q, 4);
+    uint32_t e = (qb + 0x007FFFFFu) >> 23;
+    if (e < 1u) e = 1u;
+    if (e > 254u) e = 254u;
+    uint32_t ib = (254u - e) << 23;
+    memcpy(inv_out, &ib, 4);
+    return (uint8_t)e;
+}
+
+// Converts host F16 matrices A[rows_a, k] (and optional B[rows_b, k] appended vertically)
+// directly into Lane 2's tiled MXFP8 layout [ceil(N/64), K/64, 64, 64] E4M3 + [ceil(N/64), K/64, 64, 2] UE8M0.
+int32_t q4_cuda_host_f16_to_mxfp8_tiled(
+    uint64_t host_f16_a, uint32_t rows_a,
+    uint64_t host_f16_b, uint32_t rows_b,
+    uint32_t k, uint64_t dst_fp8, uint64_t dst_sc, uint64_t stream
+) {
+    (void)stream;
+    if (!g_drv.initialized) return -1;
+    uint32_t n_tot = rows_a + rows_b;
+    uint32_t n_tiles = (n_tot + 63u) / 64u;
+    uint32_t k_tiles = k / 64u;
+    size_t fp8_bytes = (size_t)n_tiles * k_tiles * 4096u;
+    size_t sc_bytes = (size_t)n_tiles * k_tiles * 128u;
+    uint8_t *h_fp8 = (uint8_t *)calloc(1, fp8_bytes);
+    uint8_t *h_sc = (uint8_t *)malloc(sc_bytes);
+    if (!h_fp8 || !h_sc) { free(h_fp8); free(h_sc); return -4; }
+    memset(h_sc, 127, sc_bytes);
+
+    const uint16_t *pa = (const uint16_t *)(uintptr_t)host_f16_a;
+    const uint16_t *pb = (const uint16_t *)(uintptr_t)host_f16_b;
+
+    for (uint32_t r = 0; r < n_tot; r++) {
+        const uint16_t *row_ptr = (r < rows_a) ? (pa + (size_t)r * k) : (pb + (size_t)(r - rows_a) * k);
+        uint32_t n64 = r >> 6;
+        uint32_t n_loc = r & 63u;
+        for (uint32_t kb = 0; kb < k_tiles; kb++) {
+            size_t tile_idx = (size_t)n64 * k_tiles + kb;
+            uint8_t *tile_fp8 = h_fp8 + tile_idx * 4096u + n_loc * 64u;
+            uint8_t *tile_sc = h_sc + tile_idx * 128u + n_loc * 2u;
+            for (uint32_t sub = 0; sub < 2u; sub++) {
+                float vals[32];
+                float amax = 0.0f;
+                uint32_t k0 = kb * 64u + sub * 32u;
+                for (uint32_t j = 0; j < 32u; j++) {
+                    float v = f16_to_f32_scalar(row_ptr[k0 + j]);
+                    vals[j] = v;
+                    float av = fabsf(v);
+                    if (av > amax) amax = av;
+                }
+                float inv = 0.0f;
+                tile_sc[sub] = host_ue8m0_from_amax(amax, &inv);
+                for (uint32_t j = 0; j < 32u; j++) {
+                    tile_fp8[sub * 32u + j] = f32_to_e4m3(vals[j] * inv);
+                }
+            }
+        }
+    }
+
+    CUresult rc1 = g_drv.cuMemcpyHtoD((CUdeviceptr)dst_fp8, h_fp8, fp8_bytes);
+    CUresult rc2 = (rc1 == CUDA_SUCCESS) ? g_drv.cuMemcpyHtoD((CUdeviceptr)dst_sc, h_sc, sc_bytes) : rc1;
+    free(h_fp8);
+    free(h_sc);
+    return rc2;
+}
+
+// ---------- Lane 2 Kernel Shared Library Bridge (libq4_kernels.so ABI v1) ----------
+
+int32_t q4_cuda_load_kernels(const uint8_t *so_path, size_t so_path_len, int32_t *out_abi_ver) {
+    char cpath[4096];
+    if (copy_cpath(so_path, so_path_len, cpath, sizeof(cpath)) != 0) return -3;
+    void *lib = dlopen(cpath, RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return -1;
+
+    memset(&g_kern, 0, sizeof(g_kern));
+    g_kern.lib = lib;
+    g_kern.abi_version = dlsym(lib, "q4_abi_version");
+    g_kern.workspace_query = dlsym(lib, "q4_workspace_query");
+    g_kern.exl3_dense_decode = dlsym(lib, "q4_exl3_dense_decode");
+    g_kern.exl3_dequant_to_mxfp8 = dlsym(lib, "q4_exl3_dequant_to_mxfp8");
+    g_kern.moe_route_topk = dlsym(lib, "q4_moe_route_topk");
+    g_kern.moe_exl3_gate_up_swiglu = dlsym(lib, "q4_moe_exl3_gate_up_swiglu");
+    g_kern.moe_exl3_down = dlsym(lib, "q4_moe_exl3_down");
+    g_kern.mxfp8_quantize = dlsym(lib, "q4_mxfp8_quantize");
+    g_kern.mxfp8_gemm_prefill = dlsym(lib, "q4_mxfp8_gemm_prefill");
+    g_kern.hc_mxfp8_down_act = dlsym(lib, "q4_hc_mxfp8_down_act");
+    g_kern.hc_mxfp8_up_mix = dlsym(lib, "q4_hc_mxfp8_up_mix");
+    g_kern.gdn_decode_step = dlsym(lib, "q4_gdn_decode_step");
+    g_kern.gdn_wy_prefill = dlsym(lib, "q4_gdn_wy_prefill");
+    g_kern.head_build_shadow_from_exl3 = dlsym(lib, "q4_head_build_shadow_from_exl3");
+    g_kern.head_screen_and_rescore = dlsym(lib, "q4_head_screen_and_rescore");
+    g_kern.attn_decode_gqa = dlsym(lib, "q4_attn_decode_gqa");
+    g_kern.attn_prefill_union4 = dlsym(lib, "q4_attn_prefill_union4");
+    g_kern.rmsnorm = dlsym(lib, "q4_rmsnorm");
+    g_kern.qk_norm_rope = dlsym(lib, "q4_qk_norm_rope");
+    g_kern.embed_gather = dlsym(lib, "q4_embed_gather");
+    g_kern.argmax_bf16 = dlsym(lib, "q4_argmax_bf16");
+
+    *out_abi_ver = g_kern.abi_version ? (int32_t)g_kern.abi_version() : 0;
+    return 0;
+}
+
+int32_t q4_cuda_k_workspace_query(int32_t max_decode_rows, int32_t max_prefill_rows, q4_ws_req_t *out_req) {
+    if (!g_kern.workspace_query) return -6;
+    return g_kern.workspace_query(max_decode_rows, max_prefill_rows, out_req);
+}
+
+int32_t q4_cuda_k_build_head_screen(uint64_t stream, const q4_exl3_mat_t *exact_head, const q4_head_screen_t *dst_screen) {
+    if (!g_kern.head_build_shadow_from_exl3) return -6;
+    return g_kern.head_build_shadow_from_exl3(
+        (const void *)(uintptr_t)exact_head->trellis,
+        (const void *)(uintptr_t)exact_head->suh,
+        (const void *)(uintptr_t)exact_head->svh,
+        (void *)(uintptr_t)dst_screen->shadow_q4,
+        (void *)(uintptr_t)dst_screen->shadow_sc,
+        (void *)(uintptr_t)dst_screen->shadow_zr,
+        (void *)(uintptr_t)dst_screen->block_err,
+        (int32_t)exact_head->n,
+        (int32_t)exact_head->k,
+        (void *)(uintptr_t)stream
+    );
+}
+
+int32_t q4_cuda_k_embed_gather(uint64_t stream, uint64_t embed_bf16, uint64_t token_ids_i32, uint64_t out_bf16, uint32_t m, uint32_t hidden_size, uint32_t vocab_size, uint32_t flags) {
+    if (!g_kern.embed_gather) return -6;
+    return g_kern.embed_gather(
+        (const void *)(uintptr_t)embed_bf16, (const void *)(uintptr_t)token_ids_i32,
+        (void *)(uintptr_t)out_bf16, (int32_t)m, (int32_t)hidden_size, (int32_t)vocab_size,
+        flags, (void *)(uintptr_t)stream
+    );
+}
+
+int32_t q4_cuda_k_rmsnorm(uint64_t stream, uint64_t x, uint64_t w, uint64_t y, uint32_t m, uint32_t d, int32_t w_dtype, float eps, uint32_t flags) {
+    if (!g_kern.rmsnorm) return -6;
+    return g_kern.rmsnorm(
+        (const void *)(uintptr_t)x, (const void *)(uintptr_t)w, (void *)(uintptr_t)y,
+        (int32_t)m, (int32_t)d, w_dtype, eps, flags, (void *)(uintptr_t)stream
+    );
+}
+
+int32_t q4_cuda_k_qk_norm_rope(uint64_t stream, uint64_t q, uint64_t k, uint64_t q_norm_w, uint64_t k_norm_w, uint64_t positions, uint32_t m, uint32_t nq, uint32_t nkv, uint32_t hd, uint32_t rope_dim, float rope_theta, float eps, uint32_t flags) {
+    if (!g_kern.qk_norm_rope) return -6;
+    return g_kern.qk_norm_rope(
+        (void *)(uintptr_t)q, (void *)(uintptr_t)k,
+        (const void *)(uintptr_t)q_norm_w, (const void *)(uintptr_t)k_norm_w,
+        (const void *)(uintptr_t)positions,
+        (int32_t)m, (int32_t)nq, (int32_t)nkv, (int32_t)hd, (int32_t)rope_dim,
+        rope_theta, eps, flags, (void *)(uintptr_t)stream
+    );
+}
+
+int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weights_t *w, uint64_t act_out, uint64_t inj_out, uint64_t split_part, uint64_t counters, uint32_t m, uint32_t flags) {
+    if (!g_kern.hc_mxfp8_down_act) return -6;
+    k_hc_mxfp8_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.h_in = (const void *)(uintptr_t)h_in;
+    d.hc_norm_w = (const void *)(uintptr_t)w->hc_norm;
+    d.w_down_fp8 = (const void *)(uintptr_t)w->down.codes;
+    d.w_down_sc = (const void *)(uintptr_t)w->down.scales;
+    d.w_up_fp8 = (const void *)(uintptr_t)w->up.codes;
+    d.w_up_sc = (const void *)(uintptr_t)w->up.scales;
+    d.act = (void *)(uintptr_t)act_out;
+    d.inj = w->has_inject ? (void *)(uintptr_t)inj_out : NULL;
+    d.split_part = (void *)(uintptr_t)split_part;
+    d.counters = (void *)(uintptr_t)counters;
+    d.m = (int32_t)m;
+    d.k = (int32_t)w->down.k;
+    d.low = (int32_t)w->hc_lowrank;
+    d.n_down = (int32_t)w->down.n;
+    d.n_up = (int32_t)w->up.n;
+    d.norm_dtype = 1; // BF16
+    d.eps = w->eps;
+    d.flags = flags;
+    return g_kern.hc_mxfp8_down_act(&d, (void *)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_t *w, uint64_t act_in, uint64_t inj_in, uint64_t x_out, uint64_t h_out, uint32_t m, uint32_t flags) {
+    if (!g_kern.hc_mxfp8_up_mix) return -6;
+    k_hc_mxfp8_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.h_in = (const void *)(uintptr_t)h_in;
+    d.hc_norm_w = (const void *)(uintptr_t)w->hc_norm;
+    d.w_down_fp8 = (const void *)(uintptr_t)w->down.codes;
+    d.w_down_sc = (const void *)(uintptr_t)w->down.scales;
+    d.w_up_fp8 = (const void *)(uintptr_t)w->up.codes;
+    d.w_up_sc = (const void *)(uintptr_t)w->up.scales;
+    d.act = (void *)(uintptr_t)act_in;
+    d.inj = w->has_inject ? (void *)(uintptr_t)inj_in : NULL;
+    d.x_out = (void *)(uintptr_t)x_out;
+    d.h_out = (void *)(uintptr_t)h_out;
+    d.m = (int32_t)m;
+    d.k = (int32_t)w->down.k;
+    d.low = (int32_t)w->hc_lowrank;
+    d.n_down = (int32_t)w->down.n;
+    d.n_up = (int32_t)w->up.n;
+    d.norm_dtype = 1;
+    d.eps = w->eps;
+    d.flags = flags;
+    return g_kern.hc_mxfp8_up_mix(&d, (void *)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_k_exl3_dense_decode(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_bf16, uint64_t split_z, uint64_t counters, uint32_t m, uint32_t flags) {
+    if (!g_kern.exl3_dense_decode) return -6;
+    k_exl3_dense_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.x = (const void *)(uintptr_t)x_bf16;
+    d.trellis = (const void *)(uintptr_t)w->trellis;
+    d.suh = (const void *)(uintptr_t)w->suh;
+    d.svh = (const void *)(uintptr_t)w->svh;
+    d.y = (void *)(uintptr_t)y_bf16;
+    d.split_z = (void *)(uintptr_t)split_z;
+    d.counters = (void *)(uintptr_t)counters;
+    d.m = (int32_t)m;
+    d.n = (int32_t)w->n;
+    d.k = (int32_t)w->k;
+    d.k2 = (int32_t)(w->bpw * 2u);
+    d.codebook = 2; // Q4_CB_MUL1
+    d.x_dtype = 1;  // BF16
+    d.y_dtype = 1;  // BF16
+    d.sk = 0;       // auto 48-SM wave aligned
+    d.flags = flags | 4u; // Q4_FLAG_FUSED_ROT_IN
+    return g_kern.exl3_dense_decode(&d, (void *)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_k_exl3_dequant_to_mxfp8(uint64_t stream, const q4_exl3_mat_t *w, const q4_mxfp8_mat_t *dst, uint32_t flags) {
+    if (!g_kern.exl3_dequant_to_mxfp8) return -6;
+    k_exl3_to_mxfp8_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.trellis = (const void *)(uintptr_t)w->trellis;
+    d.svh = (const void *)(uintptr_t)w->svh;
+    d.w_fp8 = (void *)(uintptr_t)dst->codes;
+    d.w_sc = (void *)(uintptr_t)dst->scales;
+    d.n = (int32_t)w->n;
+    d.k = (int32_t)w->k;
+    d.k2 = (int32_t)(w->bpw * 2u);
+    d.codebook = 2;
+    d.flags = flags;
+    return g_kern.exl3_dequant_to_mxfp8(&d, (void *)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_k_mxfp8_quantize(uint64_t stream, uint64_t x_bf16, uint64_t suh_opt, uint64_t x_fp8, uint64_t x_sc, uint32_t m, uint32_t k, uint32_t apply_fwht, uint32_t flags) {
+    if (!g_kern.mxfp8_quantize) return -6;
+    k_mxfp8_quant_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.x = (const void *)(uintptr_t)x_bf16;
+    d.suh = (const void *)(uintptr_t)suh_opt;
+    d.x_fp8 = (void *)(uintptr_t)x_fp8;
+    d.x_sc = (void *)(uintptr_t)x_sc;
+    d.m = (int32_t)m;
+    d.k = (int32_t)k;
+    d.x_dtype = 1;
+    d.apply_fwht = (int32_t)apply_fwht;
+    d.flags = flags;
+    return g_kern.mxfp8_quantize(&d, (void *)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_k_mxfp8_gemm_prefill(uint64_t stream, uint64_t a_fp8, uint64_t a_sc, const q4_mxfp8_mat_t *w, uint64_t y_bf16, uint32_t m, uint32_t flags) {
+    if (!g_kern.mxfp8_gemm_prefill) return -6;
+    k_mxfp8_gemm_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.a_fp8 = (const void *)(uintptr_t)a_fp8;
+    d.a_sc = (const void *)(uintptr_t)a_sc;
+    d.w_fp8 = (const void *)(uintptr_t)w->codes;
+    d.w_sc = (const void *)(uintptr_t)w->scales;
+    d.y = (void *)(uintptr_t)y_bf16;
+    d.m = (int32_t)m;
+    d.n = (int32_t)w->n;
+    d.k = (int32_t)w->k;
+    d.y_dtype = 1;
+    d.alpha = 1.0f;
+    d.flags = flags;
+    return g_kern.mxfp8_gemm_prefill(&d, (void *)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_k_gdn_decode_step(uint64_t stream, uint64_t qkv, uint64_t z, uint64_t a_proj, uint64_t b_proj, uint64_t conv_w, uint64_t a_log, uint64_t dt_bias, uint64_t norm_w, uint64_t conv_state, uint64_t ssm_state, uint64_t ssm_commit, uint64_t y_out, uint32_t m, uint32_t commit_len, float eps, uint32_t flags) {
+    if (!g_kern.gdn_decode_step) return -6;
+    k_gdn_decode_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.qkv = (const void *)(uintptr_t)qkv;
+    d.z = (const void *)(uintptr_t)z;
+    d.a_proj = (const void *)(uintptr_t)a_proj;
+    d.b_proj = (const void *)(uintptr_t)b_proj;
+    d.conv_w = (const void *)(uintptr_t)conv_w;
+    d.a_log = (const void *)(uintptr_t)a_log;
+    d.dt_bias = (const void *)(uintptr_t)dt_bias;
+    d.norm_w = (const void *)(uintptr_t)norm_w;
+    d.conv_state = (void *)(uintptr_t)conv_state;
+    d.ssm_state = (void *)(uintptr_t)ssm_state;
+    d.ssm_commit = (void *)(uintptr_t)ssm_commit;
+    d.y = (void *)(uintptr_t)y_out;
+    d.m = (int32_t)m;
+    d.commit_len = (int32_t)commit_len;
+    d.ab_dtype = 1; // BF16
+    d.eps = eps;
+    d.flags = flags;
+    return g_kern.gdn_decode_step(&d, (void *)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_k_gdn_wy_prefill(uint64_t stream, uint64_t qkv, uint64_t z, uint64_t a_proj, uint64_t b_proj, uint64_t conv_w, uint64_t a_log, uint64_t dt_bias, uint64_t norm_w, uint64_t suh_o, uint64_t conv_state, uint64_t ssm_state, uint64_t y_out, uint64_t mx_fp8, uint64_t mx_sc, uint64_t workspace, uint32_t t, float eps, uint32_t flags) {
+    if (!g_kern.gdn_wy_prefill) return -6;
+    k_gdn_wy_prefill_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.qkv = (const void *)(uintptr_t)qkv;
+    d.z = (const void *)(uintptr_t)z;
+    d.a_proj = (const void *)(uintptr_t)a_proj;
+    d.b_proj = (const void *)(uintptr_t)b_proj;
+    d.conv_w = (const void *)(uintptr_t)conv_w;
+    d.a_log = (const void *)(uintptr_t)a_log;
+    d.dt_bias = (const void *)(uintptr_t)dt_bias;
+    d.norm_w = (const void *)(uintptr_t)norm_w;
+    d.suh_o = (const void *)(uintptr_t)suh_o;
+    d.conv_state = (void *)(uintptr_t)conv_state;
+    d.ssm_state = (void *)(uintptr_t)ssm_state;
+    d.y = (void *)(uintptr_t)y_out;
+    d.mx_fp8 = (void *)(uintptr_t)mx_fp8;
+    d.mx_sc = (void *)(uintptr_t)mx_sc;
+    d.workspace = (void *)(uintptr_t)workspace;
+    d.t = (int32_t)t;
+    d.ab_dtype = 1;
+    d.eps = eps;
+    d.flags = flags;
+    return g_kern.gdn_wy_prefill(&d, (void *)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_k_attn_decode_gqa(uint64_t stream, uint64_t q, uint64_t q_gate, uint64_t k_cache, uint64_t v_cache, uint64_t page_table, uint64_t y_out, uint32_t m, uint32_t seq_len, uint32_t page_size, uint32_t nq, uint32_t nkv, uint32_t hd, float scale, uint32_t flags) {
+    if (!g_kern.attn_decode_gqa) return -6;
+    k_attn_decode_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.q = (const void *)(uintptr_t)q;
+    d.q_gate = (const void *)(uintptr_t)q_gate;
+    d.k_cache = (const void *)(uintptr_t)k_cache;
+    d.v_cache = (const void *)(uintptr_t)v_cache;
+    d.page_table = (const void *)(uintptr_t)page_table;
+    d.y = (void *)(uintptr_t)y_out;
+    d.m = (int32_t)m;
+    d.seq_len = (int32_t)seq_len;
+    d.page_size = (int32_t)page_size;
+    d.nq = (int32_t)nq;
+    d.nkv = (int32_t)nkv;
+    d.hd = (int32_t)hd;
+    d.scale = scale;
+    d.flags = flags;
+    return g_kern.attn_decode_gqa(&d, (void *)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_k_attn_prefill_union4(uint64_t stream, uint64_t q, uint64_t q_gate, uint64_t k, uint64_t v, uint64_t block_mask, uint64_t y_out, uint32_t t, uint32_t s, uint32_t q_offset, uint32_t nq, uint32_t nkv, uint32_t hd, float scale, uint32_t flags) {
+    if (!g_kern.attn_prefill_union4) return -6;
+    k_attn_union4_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.q = (const void *)(uintptr_t)q;
+    d.q_gate = (const void *)(uintptr_t)q_gate;
+    d.k = (const void *)(uintptr_t)k;
+    d.v = (const void *)(uintptr_t)v;
+    d.block_mask = (const void *)(uintptr_t)block_mask;
+    d.y = (void *)(uintptr_t)y_out;
+    d.t = (int32_t)t;
+    d.s = (int32_t)s;
+    d.q_offset = (int32_t)q_offset;
+    d.nq = (int32_t)nq;
+    d.nkv = (int32_t)nkv;
+    d.hd = (int32_t)hd;
+    d.scale = scale;
+    d.flags = flags;
+    return g_kern.attn_prefill_union4(&d, (void *)(uintptr_t)stream);
+}
+
+// 3-step routed MoE decode on pre-allocated scratch: route_topk -> gate_up_swiglu -> down
+int32_t q4_cuda_k_moe_decode(uint64_t stream, const q4_moe_weights_t *w, uint64_t x_bf16, uint64_t y_bf16, uint64_t scratch, uint64_t scratch_bytes, uint32_t m, uint32_t flags) {
+    if (!g_kern.moe_route_topk || !g_kern.moe_exl3_gate_up_swiglu || !g_kern.moe_exl3_down) return -6;
+    uint64_t off = scratch;
+    uint64_t ids_sz = ((uint64_t)m * w->top_k * 4u + 255u) & ~255ull;
+    uint64_t wts_sz = ((uint64_t)m * w->top_k * 4u + 255u) & ~255ull;
+    uint64_t xd_sz = ((uint64_t)m * w->top_k * w->inter_size * 2u + 255u) & ~255ull;
+    if (ids_sz + wts_sz + xd_sz > scratch_bytes) return -4;
+
+    uint64_t expert_ids = off; off += ids_sz;
+    uint64_t expert_wts = off; off += wts_sz;
+    uint64_t xd = off; off += xd_sz;
+    uint64_t rem_scratch = off;
+
+    k_moe_route_desc_t r;
+    memset(&r, 0, sizeof(r));
+    r.x = (const void *)(uintptr_t)x_bf16;
+    r.gate_w = (const void *)(uintptr_t)w->router_w;
+    r.expert_ids = (void *)(uintptr_t)expert_ids;
+    r.expert_wts = (void *)(uintptr_t)expert_wts;
+    r.m = (int32_t)m;
+    r.k = (int32_t)w->hidden_size;
+    r.num_experts = (int32_t)w->num_experts;
+    r.topk = (int32_t)w->top_k;
+    r.norm_topk = 1;
+    r.flags = flags;
+    int32_t rc = g_kern.moe_route_topk(&r, (void *)(uintptr_t)stream);
+    if (rc != 0) return rc;
+
+    k_moe_exl3_decode_desc_t md;
+    memset(&md, 0, sizeof(md));
+    md.x = (const void *)(uintptr_t)x_bf16;
+    md.xd = (const void *)(uintptr_t)xd;
+    md.expert_ids = (const void *)(uintptr_t)expert_ids;
+    md.expert_wts = (const void *)(uintptr_t)expert_wts;
+    md.gate_trellis = (const void *)(uintptr_t)w->gate_trellis;
+    md.gate_suh = (const void *)(uintptr_t)w->gate_suh;
+    md.gate_svh = (const void *)(uintptr_t)w->gate_svh;
+    md.up_trellis = (const void *)(uintptr_t)w->up_trellis;
+    md.up_suh = (const void *)(uintptr_t)w->up_suh;
+    md.up_svh = (const void *)(uintptr_t)w->up_svh;
+    md.down_trellis = (const void *)(uintptr_t)w->down_trellis;
+    md.down_suh = (const void *)(uintptr_t)w->down_suh;
+    md.down_svh = (const void *)(uintptr_t)w->down_svh;
+    md.y = (void *)(uintptr_t)y_bf16;
+    md.scratch = (void *)(uintptr_t)rem_scratch;
+    md.m = (int32_t)m;
+    md.k = (int32_t)w->hidden_size;
+    md.inter = (int32_t)w->inter_size;
+    md.num_experts = (int32_t)w->num_experts;
+    md.topk = (int32_t)w->top_k;
+    md.k2 = (int32_t)(w->expert_bpw * 2u);
+    md.sk = 1;
+    md.y_dtype = 1;
+    md.flags = flags;
+
+    rc = g_kern.moe_exl3_gate_up_swiglu(&md, (void *)(uintptr_t)stream);
+    if (rc != 0) return rc;
+    return g_kern.moe_exl3_down(&md, (void *)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_k_head_screen_and_rescore(uint64_t stream, const q4_head_screen_t *head, uint64_t x_bf16, uint64_t out_tokens_i32, uint64_t out_scores_f32, uint64_t logits_opt, uint64_t head_scratch, uint32_t m, uint32_t flags) {
+    if (!g_kern.head_screen_and_rescore) return -6;
+    uint32_t v = head->exact_head.n;
+    uint32_t nblocks = v / 64u;
+    uint64_t off = head_scratch;
+    uint64_t bmax_sz = ((uint64_t)m * nblocks * 4u + 255u) & ~255ull;
+    uint64_t bub_sz = bmax_sz;
+    uint64_t lb_sz = ((uint64_t)m * 4u + 255u) & ~255ull;
+    uint64_t max_hot_total = (uint64_t)m * head->max_hot;
+    uint64_t uni_sz = (max_hot_total * 4u + 255u) & ~255ull;
+
+    k_head_screen_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.x = (const void *)(uintptr_t)x_bf16;
+    d.q4_w = (const void *)(uintptr_t)head->shadow_q4;
+    d.q4_sc = (const void *)(uintptr_t)head->shadow_sc;
+    d.q4_zr = (const void *)(uintptr_t)head->shadow_zr;
+    d.block_err = (const void *)(uintptr_t)head->block_err;
+    d.exl3_trellis = (const void *)(uintptr_t)head->exact_head.trellis;
+    d.exl3_suh = (const void *)(uintptr_t)head->exact_head.suh;
+    d.exl3_svh = (const void *)(uintptr_t)head->exact_head.svh;
+    d.bmax = (void *)(uintptr_t)off; off += bmax_sz;
+    d.bub = (void *)(uintptr_t)off; off += bub_sz;
+    d.row_lb = (void *)(uintptr_t)off; off += lb_sz;
+    d.uni_blocks = (void *)(uintptr_t)off; off += uni_sz;
+    d.uni_masks = (void *)(uintptr_t)off; off += uni_sz;
+    d.uni_count = (void *)(uintptr_t)off;
+    d.logits = (void *)(uintptr_t)logits_opt;
+    d.out_tokens = (void *)(uintptr_t)out_tokens_i32;
+    d.out_scores = (void *)(uintptr_t)out_scores_f32;
+    d.m = (int32_t)m;
+    d.v = (int32_t)v;
+    d.k = (int32_t)head->exact_head.k;
+    d.min_hot = (int32_t)head->min_hot;
+    d.max_hot = (int32_t)head->max_hot;
+    d.flags = flags;
+    return g_kern.head_screen_and_rescore(&d, (void *)(uintptr_t)stream);
+}
+
+int32_t q4_cuda_k_argmax_bf16(uint64_t stream, uint64_t logits_bf16, uint64_t out_tokens_i32, uint64_t out_scores_f32, uint32_t m, uint32_t v, uint32_t flags) {
+    if (!g_kern.argmax_bf16) return -6;
+    return g_kern.argmax_bf16(
+        (const void *)(uintptr_t)logits_bf16, (void *)(uintptr_t)out_tokens_i32,
+        (void *)(uintptr_t)out_scores_f32, (int32_t)m, (int32_t)v, flags, (void *)(uintptr_t)stream
+    );
+}

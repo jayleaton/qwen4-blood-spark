@@ -1,0 +1,187 @@
+/// Unit tests for `weights`: Qwen4/DFlash2 config parsing, safetensors streaming parser,
+/// PLE n-gram mmap/prewarm/zero-alloc gather, and synthetic weight lifecycle.
+namespace weights
+
+priv fn build_synthetic_safetensors(header_json: str, payload: [u8]) -> Vec<u8> {
+    let hdr_bytes = std.bytes.of_str(header_json)
+    let out = std.bytes.Bytes.with_capacity(8u64 + hdr_bytes.len() + payload.len())
+    out.push_u64_le(hdr_bytes.len())
+    out.push_bytes(hdr_bytes.view_of())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_ple_hash_loop(mults: [i64; 3], rows: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u32..256u32 {
+        acc += hash_ngram_row(i, i + 1u32, i + 2u32, mults, i % 128u32, rows)
+    }
+    acc
+}
+
+test "weights Qwen4Config and Dflash2Config parse exact Qwen4-35B-A3B geometry" {
+    let cfg_json = """
+    {
+      "text_config": {
+        "vocab_size": 248320,
+        "hidden_size": 2048,
+        "num_hidden_layers": 40,
+        "full_attention_interval": 4,
+        "hc_count": 4,
+        "hc_lowrank": 256,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "partial_rotary_factor": 0.25,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512,
+        "split_ngram_parts": 128,
+        "heads_per_ngram": 8,
+        "bos_token_id": 248044,
+        "eos_token_id": 248044
+      }
+    }
+    """
+    let cfg = Qwen4Config.parse_json(cfg_json)?
+    assert cfg.vocab_size == 248320u32 && cfg.hidden_size == 2048u32 && cfg.rotary_dim == 64u32
+    assert cfg.full_attn_layer_count() == 10u32 && cfg.gdn_layer_count() == 30u32
+    assert !cfg.layer_is_full_attn(0u32) && cfg.layer_is_full_attn(3u32) && cfg.layer_is_full_attn(39u32)
+    assert cfg.full_attn_slot(3u32) is .Some(0u32)
+    assert cfg.full_attn_slot(39u32) is .Some(9u32)
+    assert cfg.gdn_slot(4u32) is .Some(3u32)
+
+    let df_json = """
+    {
+      "hidden_size": 2048,
+      "num_hidden_layers": 5,
+      "dflash_config": {
+        "block_size": 8,
+        "mask_token_id": 248077,
+        "target_layer_ids": [19, 23, 27, 31, 35]
+      }
+    }
+    """
+    let df = Dflash2Config.parse_json(df_json)?
+    assert df.block_size == 8u32 && df.mask_token_id == 248077u32 && df.tap_layers[0] == 19u32 && df.tap_layers[4] == 35u32
+}
+
+/// Pure-Blood `Cuda` test layer backed by real file reads via `std.sys.Fs` for `host_mmap_ro` / `host_read_slice`.
+priv layer FsBackedMock(file_bytes: Vec<u8>): cuda_ffi.Cuda {
+    fn init(_d: i32) -> () fails { cuda_ffi.CudaError } {}
+    fn device_info() -> cuda_ffi.DeviceInfo fails { cuda_ffi.CudaError } {
+        cuda_ffi.DeviceInfo { name: "Mock GB10", sm_major: 12i32, sm_minor: 1i32, sm_count: 48i32, free_mem: 100_000_000_000u64, total_mem: 128_000_000_000u64 }
+    }
+    fn mem_alloc(bytes: u64) -> cuda_ffi.DevPtr fails { cuda_ffi.CudaError } { cuda_ffi.DevPtr { raw: 65536u64 + bytes } }
+    fn mem_free(_p: cuda_ffi.DevPtr) -> () fails { cuda_ffi.CudaError } {}
+    fn memcpy_htod_sync(_d: cuda_ffi.DevPtr, _s: [u8]) -> () fails { cuda_ffi.CudaError } {}
+    fn memcpy_htod_async(_d: cuda_ffi.DevPtr, _s: [u8], _st: cuda_ffi.StreamHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn memcpy_htod_raw_async(_d: cuda_ffi.DevPtr, _hp: u64, _l: u64, _st: cuda_ffi.StreamHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn memcpy_dtoh_sync(mut dst: [u8], _s: cuda_ffi.DevPtr) -> () fails { cuda_ffi.CudaError } { for b in mut dst { b = 0u8 } }
+    fn memcpy_dtoh_async(mut dst: [u8], _s: cuda_ffi.DevPtr, _st: cuda_ffi.StreamHandle) -> () fails { cuda_ffi.CudaError } { for b in mut dst { b = 0u8 } }
+    fn memcpy_dtod_async(_d: cuda_ffi.DevPtr, _s: cuda_ffi.DevPtr, _l: u64, _st: cuda_ffi.StreamHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn memset_async(_d: cuda_ffi.DevPtr, _v: u8, _l: u64, _st: cuda_ffi.StreamHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn stream_create() -> cuda_ffi.StreamHandle fails { cuda_ffi.CudaError } { cuda_ffi.StreamHandle { raw: 1u64 } }
+    fn stream_destroy(_s: cuda_ffi.StreamHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn stream_sync(_s: cuda_ffi.StreamHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn event_create(_t: bool) -> cuda_ffi.EventHandle fails { cuda_ffi.CudaError } { cuda_ffi.EventHandle { raw: 1u64 } }
+    fn event_destroy(_e: cuda_ffi.EventHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn event_record(_e: cuda_ffi.EventHandle, _s: cuda_ffi.StreamHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn event_elapsed_ms(_a: cuda_ffi.EventHandle, _b: cuda_ffi.EventHandle) -> f32 fails { cuda_ffi.CudaError } { 0.1f32 }
+    fn graph_begin_capture(_s: cuda_ffi.StreamHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn graph_end_capture(_s: cuda_ffi.StreamHandle) -> cuda_ffi.GraphHandle fails { cuda_ffi.CudaError } { cuda_ffi.GraphHandle { raw: 1u64 } }
+    fn graph_instantiate(_g: cuda_ffi.GraphHandle) -> cuda_ffi.GraphExecHandle fails { cuda_ffi.CudaError } { cuda_ffi.GraphExecHandle { raw: 2u64 } }
+    fn graph_launch(_g: cuda_ffi.GraphExecHandle, _s: cuda_ffi.StreamHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn graph_exec_destroy(_g: cuda_ffi.GraphExecHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn graph_destroy(_g: cuda_ffi.GraphHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn module_load_data(_img: [u8]) -> cuda_ffi.ModuleHandle fails { cuda_ffi.CudaError } { cuda_ffi.ModuleHandle { raw: 1u64 } }
+    fn module_unload(_m: cuda_ffi.ModuleHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn module_get_func(_m: cuda_ffi.ModuleHandle, _n: str) -> cuda_ffi.FunctionHandle fails { cuda_ffi.CudaError } { cuda_ffi.FunctionHandle { raw: 2u64 } }
+    fn launch_u64_ex(_f: cuda_ffi.FunctionHandle, _gx: u32, _gy: u32, _gz: u32, _bx: u32, _by: u32, _bz: u32, _sm: u32, _st: cuda_ffi.StreamHandle, _p: bool, _a: [u64]) -> () fails { cuda_ffi.CudaError } {}
+    fn host_mmap_ro(_path: str) -> cuda_ffi.HostMapHandle fails { cuda_ffi.CudaError } {
+        cuda_ffi.HostMapHandle { ptr: 4096u64, len: file_bytes.len() }
+    }
+    fn host_munmap(_h: cuda_ffi.HostMapHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn host_read_slice(_h: cuda_ffi.HostMapHandle, offset: u64, mut dst: [u8]) -> () fails { cuda_ffi.CudaError } {
+        if offset + dst.len() > file_bytes.len() {
+            fail cuda_ffi.CudaError.InvalidArg { msg: "slice out of bounds" }
+        }
+        for i in 0u64..dst.len() {
+            dst[i] = file_bytes[offset + i]
+        }
+    }
+    fn prewarm_mmap(_h: cuda_ffi.HostMapHandle, _threads: u32) -> u64 fails { cuda_ffi.CudaError } { file_bytes.len() }
+    fn host_register(h: cuda_ffi.HostMapHandle) -> cuda_ffi.DevPtr fails { cuda_ffi.CudaError } { cuda_ffi.DevPtr { raw: h.ptr } }
+    fn host_unregister(_h: cuda_ffi.HostMapHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn drop_page_cache(_path: str) -> () fails { cuda_ffi.CudaError } {}
+    fn host_f16_to_mxfp8_tiled(_a: u64, _ra: u32, _b: u64, _rb: u32, _k: u32, _df: cuda_ffi.DevPtr, _ds: cuda_ffi.DevPtr, _s: cuda_ffi.StreamHandle) -> () fails { cuda_ffi.CudaError } {}
+    fn load_kernels(_p: str) -> i32 fails { cuda_ffi.CudaError } { 1i32 }
+    fn k_workspace_query(_md: i32, _mp: i32) -> cuda_ffi.WorkspaceReq fails { cuda_ffi.CudaError } {
+        cuda_ffi.WorkspaceReq { scratch_bytes: 1u64, mxfp8_act_bytes: 1u64, head_screen_bytes: 1u64, gdn_wy_bytes: 1u64, total_bytes: 4u64 }
+    }
+    fn k_build_head_screen(_s: cuda_ffi.StreamHandle, _e: cuda_ffi.Exl3MatDesc, _d: cuda_ffi.HeadScreenDesc) -> () fails { cuda_ffi.CudaError } {}
+    fn k_embed_gather(_s: cuda_ffi.StreamHandle, _e: cuda_ffi.DevPtr, _t: cuda_ffi.DevPtr, _o: cuda_ffi.DevPtr, _m: u32, _d: u32, _v: u32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_rmsnorm(_s: cuda_ffi.StreamHandle, _x: cuda_ffi.DevPtr, _w: cuda_ffi.DevPtr, _y: cuda_ffi.DevPtr, _m: u32, _d: u32, _dt: i32, _ep: f32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_qk_norm_rope(_s: cuda_ffi.StreamHandle, _q: cuda_ffi.DevPtr, _k: cuda_ffi.DevPtr, _qw: cuda_ffi.DevPtr, _kw: cuda_ffi.DevPtr, _p: cuda_ffi.DevPtr, _m: u32, _nq: u32, _nkv: u32, _hd: u32, _rd: u32, _th: f32, _ep: f32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_hc_down_act(_s: cuda_ffi.StreamHandle, _h: cuda_ffi.DevPtr, _w: cuda_ffi.HcWeightsDesc, _a: cuda_ffi.DevPtr, _i: cuda_ffi.DevPtr, _sp: cuda_ffi.DevPtr, _c: cuda_ffi.DevPtr, _m: u32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_hc_up_mix(_s: cuda_ffi.StreamHandle, _h: cuda_ffi.DevPtr, _w: cuda_ffi.HcWeightsDesc, _a: cuda_ffi.DevPtr, _i: cuda_ffi.DevPtr, _xo: cuda_ffi.DevPtr, _ho: cuda_ffi.DevPtr, _m: u32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_exl3_dense_decode(_s: cuda_ffi.StreamHandle, _w: cuda_ffi.Exl3MatDesc, _x: cuda_ffi.DevPtr, _y: cuda_ffi.DevPtr, _sz: cuda_ffi.DevPtr, _c: cuda_ffi.DevPtr, _m: u32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_exl3_dequant_to_mxfp8(_s: cuda_ffi.StreamHandle, _w: cuda_ffi.Exl3MatDesc, _d: cuda_ffi.Mxfp8MatDesc, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_mxfp8_quantize(_s: cuda_ffi.StreamHandle, _x: cuda_ffi.DevPtr, _su: cuda_ffi.DevPtr, _fp: cuda_ffi.DevPtr, _sc: cuda_ffi.DevPtr, _m: u32, _k: u32, _fw: bool, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_mxfp8_gemm_prefill(_s: cuda_ffi.StreamHandle, _af: cuda_ffi.DevPtr, _as: cuda_ffi.DevPtr, _w: cuda_ffi.Mxfp8MatDesc, _y: cuda_ffi.DevPtr, _m: u32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_gdn_decode_step(_s: cuda_ffi.StreamHandle, _q: cuda_ffi.DevPtr, _z: cuda_ffi.DevPtr, _a: cuda_ffi.DevPtr, _b: cuda_ffi.DevPtr, _cw: cuda_ffi.DevPtr, _al: cuda_ffi.DevPtr, _db: cuda_ffi.DevPtr, _nw: cuda_ffi.DevPtr, _cs: cuda_ffi.DevPtr, _ss: cuda_ffi.DevPtr, _sc: cuda_ffi.DevPtr, _y: cuda_ffi.DevPtr, _m: u32, _cl: u32, _ep: f32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_gdn_wy_prefill(_s: cuda_ffi.StreamHandle, _q: cuda_ffi.DevPtr, _z: cuda_ffi.DevPtr, _a: cuda_ffi.DevPtr, _b: cuda_ffi.DevPtr, _cw: cuda_ffi.DevPtr, _al: cuda_ffi.DevPtr, _db: cuda_ffi.DevPtr, _nw: cuda_ffi.DevPtr, _su: cuda_ffi.DevPtr, _cs: cuda_ffi.DevPtr, _ss: cuda_ffi.DevPtr, _y: cuda_ffi.DevPtr, _mf: cuda_ffi.DevPtr, _ms: cuda_ffi.DevPtr, _ws: cuda_ffi.DevPtr, _t: u32, _ep: f32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_attn_decode_gqa(_s: cuda_ffi.StreamHandle, _q: cuda_ffi.DevPtr, _qg: cuda_ffi.DevPtr, _kc: cuda_ffi.DevPtr, _vc: cuda_ffi.DevPtr, _pt: cuda_ffi.DevPtr, _y: cuda_ffi.DevPtr, _m: u32, _sl: u32, _ps: u32, _nq: u32, _nkv: u32, _hd: u32, _sc: f32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_attn_prefill_union4(_s: cuda_ffi.StreamHandle, _q: cuda_ffi.DevPtr, _qg: cuda_ffi.DevPtr, _k: cuda_ffi.DevPtr, _v: cuda_ffi.DevPtr, _bm: cuda_ffi.DevPtr, _y: cuda_ffi.DevPtr, _t: u32, _sl: u32, _qo: u32, _nq: u32, _nkv: u32, _hd: u32, _sc: f32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_moe_decode(_s: cuda_ffi.StreamHandle, _w: cuda_ffi.MoeWeightsDesc, _x: cuda_ffi.DevPtr, _y: cuda_ffi.DevPtr, _sc: cuda_ffi.DevPtr, _sb: u64, _m: u32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_head_screen_and_rescore(_s: cuda_ffi.StreamHandle, _h: cuda_ffi.HeadScreenDesc, _x: cuda_ffi.DevPtr, _ot: cuda_ffi.DevPtr, _os: cuda_ffi.DevPtr, _lo: cuda_ffi.DevPtr, _hs: cuda_ffi.DevPtr, _m: u32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_argmax_bf16(_s: cuda_ffi.StreamHandle, _l: cuda_ffi.DevPtr, _ot: cuda_ffi.DevPtr, _os: cuda_ffi.DevPtr, _m: u32, _v: u32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+}
+
+test "weights safetensors streaming header parser + real mmap + PLE n-gram gather" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("q4_st_test")?
+        defer { let _ = (try std.r#test.TempDir.close(move dir)).ok() }
+
+        // Build a synthetic 2-shard ngram_embedding.safetensors with 4 rows x 4 BF16 elems (8 bytes/row)
+        let hdr = "{\"__metadata__\":{\"format\":\"pt\"},\"model.language_model.layers.1.ple.ple_embedding.layer_multipliers\":{\"dtype\":\"I64\",\"shape\":[3],\"data_offsets\":[0,24]},\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[24,56]},\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[56,88]}}"
+        let payload = std.bytes.Bytes.with_capacity(88u64)
+        payload.push_u64_le(7u64)
+        payload.push_u64_le(13u64)
+        payload.push_u64_le(29u64)
+        for i in 0u64..64u64 { payload.push_byte((i + 1u64).to_u8()) }
+        let file_bytes = build_synthetic_safetensors(hdr, payload.view_of())
+        let ng_path = std.path.join(dir.path(), "ngram_embedding.safetensors")
+        std.sys.Fs.write(ng_path, file_bytes)?
+
+        let disk_bytes = std.sys.Fs.read(ng_path)?
+        provide { FsBackedMock(disk_bytes) } {
+            let cfg = Qwen4Config.qwen4_35b_a3b()
+            let tiny_cfg = Qwen4Config { split_ngram_parts: 2u32, heads_per_ngram: 2u32, ..move cfg }
+            let tbl = PleNgramTable.open(dir.path(), tiny_cfg)?
+            assert tbl.multipliers[0] == 7i64 && tbl.multipliers[1] == 13i64 && tbl.multipliers[2] == 29i64
+            assert tbl.shards.len() == 2u64
+            let _ = tbl.prewarm(2u32)?
+
+            let gathered: Vec<u8> = Vec.filled(16u64, 0u8)
+            let bytes_read = tbl.gather_token_into(10u32, 20u32, 30u32, mut gathered.items.slice_mut(0u64, 16u64))?
+            assert bytes_read == 16u64 && gathered[0] > 0u8
+            PleNgramTable.close(move tbl)?
+        }
+
+        let sum = hot_ple_hash_loop([7i64, 13i64, 29i64], 1250028u64)
+        assert sum > 0u64
+    }
+}
+
+test "weights synthetic Qwen4Weights allocates 40 layers under Mock and frees cleanly" {
+    provide { cuda_ffi.Mock } {
+        let cfg = Qwen4Config.qwen4_35b_a3b()
+        let w = Qwen4Weights.alloc_synthetic(cfg)?
+        assert w.layers.len() == 40u64
+        assert w.layers[1].ple.is_some()
+        assert w.layers[0].ple.is_none()
+        Qwen4Weights.free_all(move w)?
+    }
+}

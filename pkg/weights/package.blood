@@ -1,0 +1,14 @@
+/// `weights`: Qwen4-35B-A3B EXL3 4.08bpw + PLE n-gram + DFlash2 weight loader and mmap manager.
+Package {
+    name: "weights"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "cuda_ffi", allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "weights", include: ["pkg/weights/*.blood"], exclude: ["pkg/weights/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/weights/*_tests.blood"] }
+    ]
+}

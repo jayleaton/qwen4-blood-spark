@@ -1,0 +1,25 @@
+/// `cuda_ffi`: Blood FFI bridge to `libcuda.so.1` (CUDA Driver API, CUDA Graphs, PDL, fatbin),
+/// unified-memory mmap/prewarm helpers, and Lane 2's `libq4_kernels.so` (`sm_121a` kernels).
+///
+/// Uses `dlopen` so CPU-only hosts (`x86_64`) compile and pass all `Mock` unit tests while
+/// NVIDIA GB10 (`aarch64`) hosts bind directly to `libcuda.so.1` and `libq4_kernels.so` at
+/// zero hot-path lookup overhead.
+Package {
+    name: "cuda_ffi"
+    src: "."
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: []
+    ffi: Ffi {
+        symbols: ["q4_cuda_*"]
+        linux: Link {
+            c_sources: ["cuda_shim.c"]
+            c_flags: ["-std=c11", "-O3", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            libs: ["dl", "pthread", "m"]
+        }
+    }
+    batches: [
+        Batch { name: "cuda_ffi", include: ["pkg/cuda_ffi/*.blood"], exclude: ["pkg/cuda_ffi/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/cuda_ffi/*_tests.blood"] }
+    ]
+}

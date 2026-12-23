@@ -1,0 +1,496 @@
+/// Full Qwen4-35B-A3B EXL3 4.08bpw weight loader (3 GPU shards + load-time MXFP8 HC + 4-bit head screen).
+/// Aligns memory layouts 100% with `kernels/include/q4_kernels.h` (ABI v1):
+/// - MoE routed experts packed into contiguous `[E, ...]` GPU arrays (`Q4MoeExl3DecodeDesc`).
+/// - HC `down` (`256` + `16` inject = `272` rows) and `up` tiled to `[ceil(N/64), K/64, 4096]` E4M3 + UE8M0.
+/// - Certified 4-bit shadow head (`q4_w`, `q4_sc`, `q4_zr`, `block_err`) built via `q4_head_build_shadow_from_exl3`.
+namespace weights
+
+@derive(Eq)
+pub struct GdnLayerWeights {
+    pub in_proj_qkv: cuda_ffi.Exl3MatDesc
+    pub in_proj_z: cuda_ffi.Exl3MatDesc
+    pub out_proj: cuda_ffi.Exl3MatDesc
+    pub in_proj_a: cuda_ffi.DevPtr
+    pub in_proj_b: cuda_ffi.DevPtr
+    pub conv1d: cuda_ffi.DevPtr
+    pub a_log: cuda_ffi.DevPtr
+    pub dt_bias: cuda_ffi.DevPtr
+    pub norm: cuda_ffi.DevPtr
+}
+
+@derive(Eq)
+pub struct FullAttnLayerWeights {
+    pub q_proj: cuda_ffi.Exl3MatDesc
+    pub k_proj: cuda_ffi.Exl3MatDesc
+    pub v_proj: cuda_ffi.Exl3MatDesc
+    pub o_proj: cuda_ffi.Exl3MatDesc
+    pub index_qk_proj: cuda_ffi.Exl3MatDesc
+    pub q_norm: cuda_ffi.DevPtr
+    pub k_norm: cuda_ffi.DevPtr
+    pub idx_q_norm: cuda_ffi.DevPtr
+    pub idx_k_norm: cuda_ffi.DevPtr
+}
+
+@derive(Eq)
+pub enum LayerAttnWeights {
+    Gdn(GdnLayerWeights)
+    Full(FullAttnLayerWeights)
+}
+
+@derive(Copy, Eq)
+pub struct PleProjWeights {
+    pub conv1d: cuda_ffi.DevPtr
+    pub key_proj: cuda_ffi.DevPtr
+    pub value_proj: cuda_ffi.DevPtr
+    pub norm_conv: cuda_ffi.DevPtr
+    pub norm_key: cuda_ffi.DevPtr
+    pub norm_query: cuda_ffi.DevPtr
+}
+
+pub struct LayerWeights {
+    pub layer_idx: u32
+    pub attn_hc: cuda_ffi.HcWeightsDesc
+    pub mlp_hc: cuda_ffi.HcWeightsDesc
+    pub attn: LayerAttnWeights
+    pub moe: cuda_ffi.MoeWeightsDesc
+    pub ple: Option<PleProjWeights>
+}
+
+pub struct MtpWeights {
+    pub fc_embedding: cuda_ffi.Exl3MatDesc
+    pub fc_hidden: cuda_ffi.Exl3MatDesc
+    pub pre_fc_norm_embedding: cuda_ffi.DevPtr
+    pub pre_fc_norm_hidden: cuda_ffi.DevPtr
+    pub mixer_hc: cuda_ffi.HcWeightsDesc
+    pub layer: LayerWeights
+}
+
+@derive(Copy, Eq)
+pub struct LoadOptions {
+    pub convert_hc_mxfp8: bool
+    pub build_head_screen: bool
+}
+
+pub fn LoadOptions.default() -> LoadOptions {
+    LoadOptions { convert_hc_mxfp8: true, build_head_screen: true }
+}
+
+pub struct Qwen4Weights {
+    pub config: Qwen4Config
+    pub embed_tokens: cuda_ffi.DevPtr
+    pub layers: Vec<LayerWeights>
+    pub final_hc: cuda_ffi.HcWeightsDesc
+    pub head_screen: cuda_ffi.HeadScreenDesc
+    pub mtp: Option<MtpWeights>
+    pub owned_allocs: Vec<cuda_ffi.DevPtr>
+    pub total_vram_bytes: u64
+}
+
+priv struct ShardPool {
+    shards: Vec<SafetensorsFile>
+    stream: cuda_ffi.StreamHandle
+    allocs: Vec<cuda_ffi.DevPtr>
+    vram_bytes: u64
+}
+
+priv fn ShardPool.find(pool: ShardPool, name: str) -> Option<(u64, TensorMeta)> {
+    for i in 0u64..pool.shards.len() {
+        if pool.shards[i].tensors.get_view(name) is .Some(tm) {
+            let owned = TensorMeta {
+                dtype: tm.dtype,
+                shape: tm.shape.clone(),
+                file_offset: tm.file_offset,
+                byte_len: tm.byte_len,
+            }
+            return .Some((i, owned))
+        }
+    }
+    .None
+}
+
+priv fn ShardPool.alloc_dev(mut pool: ShardPool, bytes: u64) -> cuda_ffi.DevPtr needs { cuda_ffi.Cuda } fails { Error } {
+    let dp = try { cuda_ffi.Cuda.mem_alloc(bytes)? } catch { e => fail from_cuda(move e) }
+    pool.allocs.push(dp)
+    pool.vram_bytes += bytes
+    dp
+}
+
+priv fn ShardPool.upload_tensor(mut pool: ShardPool, name: str) -> (cuda_ffi.DevPtr, TensorMeta) needs { cuda_ffi.Cuda } fails { Error } {
+    let .Some((si, meta)) = pool.find(name) else {
+        fail Error.MissingTensor { name: name.clone() }
+    }
+    let dp = pool.alloc_dev(meta.byte_len)?
+    let hptr = pool.shards[si].host_ptr_for(meta)
+    try { cuda_ffi.Cuda.memcpy_htod_raw_async(dp, hptr, meta.byte_len, pool.stream)? } catch { e => fail from_cuda(move e) }
+    (dp, meta)
+}
+
+priv fn ShardPool.read_i32_scalar(pool: ShardPool, name: str) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
+    let .Some((si, meta)) = pool.find(name) else {
+        return 1u32
+    }
+    if meta.byte_len < 4u64 { return 1u32 }
+    let buf: Vec<u8> = Vec.filled(4u64, 0u8)
+    try { cuda_ffi.Cuda.host_read_slice(pool.shards[si].mapping, meta.file_offset, mut buf.items.slice_mut(0u64, 4u64))? } catch { e => fail from_cuda(move e) }
+    buf[0].to_u32() | (buf[1].to_u32() << 8u32) | (buf[2].to_u32() << 16u32) | (buf[3].to_u32() << 24u32)
+}
+
+priv fn ShardPool.load_exl3(mut pool: ShardPool, prefix: str) -> cuda_ffi.Exl3MatDesc needs { cuda_ffi.Cuda } fails { Error } {
+    let (trellis, tmeta) = pool.upload_tensor("${prefix}.trellis")?
+    let (suh, smeta) = pool.upload_tensor("${prefix}.suh")?
+    let (svh, vmeta) = pool.upload_tensor("${prefix}.svh")?
+    let mul1 = pool.read_i32_scalar("${prefix}.mul1")?
+    if tmeta.shape.len() != 3u64 || smeta.shape.len() != 1u64 || vmeta.shape.len() != 1u64 {
+        fail Error.ShapeMismatch { name: prefix.clone(), msg: "invalid EXL3 tensor ranks" }
+    }
+    let bpw = (tmeta.shape[2] / 16u64).to_u32()
+    cuda_ffi.Exl3MatDesc {
+        trellis: trellis.raw,
+        suh: suh.raw,
+        svh: svh.raw,
+        k: smeta.shape[0].to_u32(),
+        n: vmeta.shape[0].to_u32(),
+        bpw,
+        mul1,
+    }
+}
+
+priv fn ShardPool.load_mxfp8_tiled_pair(
+    mut pool: ShardPool,
+    name_a: str,
+    name_b_opt: Option<str>,
+    options: LoadOptions,
+) -> cuda_ffi.Mxfp8MatDesc needs { cuda_ffi.Cuda } fails { Error } {
+    let .Some((si_a, meta_a)) = pool.find(name_a) else {
+        fail Error.MissingTensor { name: name_a.clone() }
+    }
+    if meta_a.shape.len() != 2u64 {
+        fail Error.ShapeMismatch { name: name_a.clone(), msg: "expected 2D F16 HC matrix" }
+    }
+    let rows_a = meta_a.shape[0].to_u32()
+    let k = meta_a.shape[1].to_u32()
+    let host_a = pool.shards[si_a].host_ptr_for(meta_a)
+
+    let host_b: u64 = 0u64
+    let rows_b: u32 = 0u32
+    if name_b_opt is .Some(nb) {
+        let .Some((si_b, meta_b)) = pool.find(nb) else {
+            fail Error.MissingTensor { name: nb.clone() }
+        }
+        rows_b = meta_b.shape[0].to_u32()
+        host_b = pool.shards[si_b].host_ptr_for(meta_b)
+    }
+
+    let n_tot = rows_a + rows_b
+    if !options.convert_hc_mxfp8 {
+        let (f16_dp, _) = pool.upload_tensor(name_a)?
+        return cuda_ffi.Mxfp8MatDesc { codes: f16_dp.raw, scales: 0u64, k, n: n_tot, flags: 0u32 }
+    }
+
+    let n_tiles = (n_tot.to_u64() + 63u64) / 64u64
+    let k_tiles = k.to_u64() / 64u64
+    let fp8_bytes = n_tiles * k_tiles * 4096u64
+    let sc_bytes = n_tiles * k_tiles * 128u64
+    let codes = pool.alloc_dev(fp8_bytes)?
+    let scales = pool.alloc_dev(sc_bytes)?
+    try {
+        cuda_ffi.Cuda.host_f16_to_mxfp8_tiled(host_a, rows_a, host_b, rows_b, k, codes, scales, pool.stream)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+    cuda_ffi.Mxfp8MatDesc { codes: codes.raw, scales: scales.raw, k, n: n_tot, flags: 1u32 }
+}
+
+priv fn ShardPool.load_hc(mut pool: ShardPool, prefix: str, has_inject: bool, config: Qwen4Config, options: LoadOptions) -> cuda_ffi.HcWeightsDesc needs { cuda_ffi.Cuda } fails { Error } {
+    let (hc_norm, _) = pool.upload_tensor("${prefix}.hc_norm.weight")?
+    let inj_opt: Option<str> = if has_inject { .Some("${prefix}.block_inject_weight.weight") } else { .None }
+    let down = pool.load_mxfp8_tiled_pair("${prefix}.input_mix_weight_down.weight", inj_opt, options)?
+    let up = pool.load_mxfp8_tiled_pair("${prefix}.input_mix_weight_up.weight", .None, options)?
+    let inj_raw: u64 = if has_inject {
+        let (ip, _) = pool.upload_tensor("${prefix}.block_inject_weight.weight")?
+        ip.raw
+    } else {
+        0u64
+    }
+    cuda_ffi.HcWeightsDesc {
+        hc_norm: hc_norm.raw,
+        down,
+        up,
+        block_inject: inj_raw,
+        has_inject: if has_inject { 1u32 } else { 0u32 },
+        hc_count: config.hc_count,
+        hc_lowrank: config.hc_lowrank,
+        eps: config.rms_norm_eps,
+    }
+}
+
+/// Uploads a per-expert tensor (`${prefix}.experts.{e}.${suffix}`) into one contiguous `[E, ...]` GPU buffer.
+priv fn ShardPool.upload_expert_stack(mut pool: ShardPool, prefix: str, suffix: str, num_experts: u32) -> (cuda_ffi.DevPtr, u64) needs { cuda_ffi.Cuda } fails { Error } {
+    let first_name = "${prefix}.experts.0.${suffix}"
+    let .Some((_, m0)) = pool.find(first_name) else {
+        fail Error.MissingTensor { name: first_name }
+    }
+    let elem_bytes = m0.byte_len
+    let total = elem_bytes * num_experts.to_u64()
+    let base = pool.alloc_dev(total)?
+    for e in 0u32..num_experts {
+        let nm = "${prefix}.experts.${e}.${suffix}"
+        let .Some((si, meta)) = pool.find(nm) else {
+            fail Error.MissingTensor { name: nm }
+        }
+        let dst = base.offset(e.to_u64() * elem_bytes)
+        let hptr = pool.shards[si].host_ptr_for(meta)
+        try { cuda_ffi.Cuda.memcpy_htod_raw_async(dst, hptr, meta.byte_len, pool.stream)? } catch { e2 => fail from_cuda(move e2) }
+    }
+    (base, elem_bytes)
+}
+
+priv fn ShardPool.load_moe(mut pool: ShardPool, prefix: str, config: Qwen4Config) -> cuda_ffi.MoeWeightsDesc needs { cuda_ffi.Cuda } fails { Error } {
+    let ne = config.num_experts
+    let (gate_trellis, _) = pool.upload_expert_stack(prefix, "gate_proj.trellis", ne)?
+    let (gate_suh, _) = pool.upload_expert_stack(prefix, "gate_proj.suh", ne)?
+    let (gate_svh, _) = pool.upload_expert_stack(prefix, "gate_proj.svh", ne)?
+    let (up_trellis, _) = pool.upload_expert_stack(prefix, "up_proj.trellis", ne)?
+    let (up_suh, _) = pool.upload_expert_stack(prefix, "up_proj.suh", ne)?
+    let (up_svh, _) = pool.upload_expert_stack(prefix, "up_proj.svh", ne)?
+    let (down_trellis, _) = pool.upload_expert_stack(prefix, "down_proj.trellis", ne)?
+    let (down_suh, _) = pool.upload_expert_stack(prefix, "down_proj.suh", ne)?
+    let (down_svh, _) = pool.upload_expert_stack(prefix, "down_proj.svh", ne)?
+
+    let expert_mul1 = pool.read_i32_scalar("${prefix}.experts.0.gate_proj.mul1")?
+    let expert_bpw: u32 = if pool.find("${prefix}.experts.0.gate_proj.trellis") is .Some((_, tm)) {
+        if tm.shape.len() == 3u64 { (tm.shape[2] / 16u64).to_u32() } else { 4u32 }
+    } else {
+        4u32
+    }
+
+    let (router_w, _) = pool.upload_tensor("${prefix}.gate.weight")?
+    let (shared_gate_w, _) = pool.upload_tensor("${prefix}.shared_expert_gate.weight")?
+    let shared_gate = pool.load_exl3("${prefix}.shared_expert.gate_proj")?
+    let shared_up = pool.load_exl3("${prefix}.shared_expert.up_proj")?
+    let shared_down = pool.load_exl3("${prefix}.shared_expert.down_proj")?
+
+    cuda_ffi.MoeWeightsDesc {
+        gate_trellis: gate_trellis.raw,
+        gate_suh: gate_suh.raw,
+        gate_svh: gate_svh.raw,
+        up_trellis: up_trellis.raw,
+        up_suh: up_suh.raw,
+        up_svh: up_svh.raw,
+        down_trellis: down_trellis.raw,
+        down_suh: down_suh.raw,
+        down_svh: down_svh.raw,
+        router_w: router_w.raw,
+        shared_gate_w: shared_gate_w.raw,
+        shared_gate,
+        shared_up,
+        shared_down,
+        num_experts: config.num_experts,
+        top_k: config.num_experts_per_tok,
+        hidden_size: config.hidden_size,
+        inter_size: config.moe_intermediate_size,
+        expert_bpw,
+        expert_mul1,
+    }
+}
+
+priv fn ShardPool.load_layer(mut pool: ShardPool, lp: str, layer_idx: u32, is_full: bool, has_ple: bool, config: Qwen4Config, options: LoadOptions) -> LayerWeights needs { cuda_ffi.Cuda } fails { Error } {
+    let attn_hc = pool.load_hc("${lp}.attn_hyper_connection", true, config, options)?
+    let mlp_hc = pool.load_hc("${lp}.mlp_hyper_connection", true, config, options)?
+    let attn = if is_full {
+        let q_proj = pool.load_exl3("${lp}.self_attn.q_proj")?
+        let k_proj = pool.load_exl3("${lp}.self_attn.k_proj")?
+        let v_proj = pool.load_exl3("${lp}.self_attn.v_proj")?
+        let o_proj = pool.load_exl3("${lp}.self_attn.o_proj")?
+        let index_qk_proj = pool.load_exl3("${lp}.self_attn.indexer.index_qk_proj")?
+        let (q_norm, _) = pool.upload_tensor("${lp}.self_attn.q_norm.weight")?
+        let (k_norm, _) = pool.upload_tensor("${lp}.self_attn.k_norm.weight")?
+        let (idx_q_norm, _) = pool.upload_tensor("${lp}.self_attn.indexer.q_layernorm.weight")?
+        let (idx_k_norm, _) = pool.upload_tensor("${lp}.self_attn.indexer.k_layernorm.weight")?
+        LayerAttnWeights.Full(FullAttnLayerWeights { q_proj, k_proj, v_proj, o_proj, index_qk_proj, q_norm, k_norm, idx_q_norm, idx_k_norm })
+    } else {
+        let in_proj_qkv = pool.load_exl3("${lp}.linear_attn.in_proj_qkv")?
+        let in_proj_z = pool.load_exl3("${lp}.linear_attn.in_proj_z")?
+        let out_proj = pool.load_exl3("${lp}.linear_attn.out_proj")?
+        let (in_proj_a, _) = pool.upload_tensor("${lp}.linear_attn.in_proj_a.weight")?
+        let (in_proj_b, _) = pool.upload_tensor("${lp}.linear_attn.in_proj_b.weight")?
+        let (conv1d, _) = pool.upload_tensor("${lp}.linear_attn.conv1d.weight")?
+        let (a_log, _) = pool.upload_tensor("${lp}.linear_attn.A_log")?
+        let (dt_bias, _) = pool.upload_tensor("${lp}.linear_attn.dt_bias")?
+        let (norm, _) = pool.upload_tensor("${lp}.linear_attn.norm.weight")?
+        LayerAttnWeights.Gdn(GdnLayerWeights { in_proj_qkv, in_proj_z, out_proj, in_proj_a, in_proj_b, conv1d, a_log, dt_bias, norm })
+    }
+    let moe = pool.load_moe("${lp}.mlp", config)?
+    let ple: Option<PleProjWeights> = if has_ple {
+        let (conv1d, _) = pool.upload_tensor("${lp}.ple.conv1d.weight")?
+        let (key_proj, _) = pool.upload_tensor("${lp}.ple.key_proj.weight")?
+        let (value_proj, _) = pool.upload_tensor("${lp}.ple.value_proj.weight")?
+        let (norm_conv, _) = pool.upload_tensor("${lp}.ple.norm_conv.weight")?
+        let (norm_key, _) = pool.upload_tensor("${lp}.ple.norm_key.weight")?
+        let (norm_query, _) = pool.upload_tensor("${lp}.ple.norm_query.weight")?
+        .Some(PleProjWeights { conv1d, key_proj, value_proj, norm_conv, norm_key, norm_query })
+    } else {
+        .None
+    }
+    LayerWeights { layer_idx, attn_hc, mlp_hc, attn, moe, ple }
+}
+
+/// Loads all 3 EXL3 shards (`model-0000{1,2,3}-of-00003.safetensors`) from `model_dir` to GPU.
+pub fn Qwen4Weights.load_from_dir(
+    model_dir: str,
+    config: Qwen4Config,
+    stream: cuda_ffi.StreamHandle,
+    options: LoadOptions,
+) -> Qwen4Weights needs { cuda_ffi.Cuda } fails { Error } {
+    let shards: Vec<SafetensorsFile> = []
+    for s in 1u32..=3u32 {
+        let p = std.path.join(model_dir, "model-0000${s}-of-00003.safetensors")
+        shards.push(SafetensorsFile.open(p)?)
+    }
+    let pool = ShardPool { shards, stream, allocs: [], vram_bytes: 0u64 }
+
+    let (embed_tokens, _) = pool.upload_tensor("model.language_model.embed_tokens.weight")?
+    let layers: Vec<LayerWeights> = Vec.with_capacity<LayerWeights>(config.num_hidden_layers.to_u64())
+    for l in 0u32..config.num_hidden_layers {
+        let is_full = config.layer_is_full_attn(l)
+        let has_ple = l == config.ple_layer_id
+        let lw = pool.load_layer("model.language_model.layers.${l}", l, is_full, has_ple, config, options)?
+        layers.push(move lw)
+    }
+
+    let final_hc = pool.load_hc("model.language_model.hyper_connection_mixer", false, config, options)?
+    let exact_head = pool.load_exl3("lm_head")?
+
+    let shadow_q4 = cuda_ffi.DevPtr.null()
+    let shadow_sc = cuda_ffi.DevPtr.null()
+    let shadow_zr = cuda_ffi.DevPtr.null()
+    let block_err = cuda_ffi.DevPtr.null()
+    if options.build_head_screen {
+        let v = exact_head.n.to_u64()
+        let k = exact_head.k.to_u64()
+        let q4_bytes = v * k / 2u64
+        let grp_bytes = (v / 64u64) * (k / 64u64) * 64u64 * 2u64
+        let err_bytes = (v / 64u64) * 4u64
+        shadow_q4 = pool.alloc_dev(q4_bytes)?
+        shadow_sc = pool.alloc_dev(grp_bytes)?
+        shadow_zr = pool.alloc_dev(grp_bytes)?
+        block_err = pool.alloc_dev(err_bytes)?
+    }
+    let head_screen = cuda_ffi.HeadScreenDesc {
+        shadow_q4: shadow_q4.raw,
+        shadow_sc: shadow_sc.raw,
+        shadow_zr: shadow_zr.raw,
+        block_err: block_err.raw,
+        exact_head,
+        min_hot: 16u32,
+        max_hot: 64u32,
+    }
+    if options.build_head_screen {
+        let _ = (try cuda_ffi.Cuda.k_build_head_screen(stream, exact_head, head_screen.clone())).ok()
+        let _ = (try cuda_ffi.Cuda.stream_sync(stream)).ok()
+    }
+
+    let mtp: Option<MtpWeights> = if pool.find("mtp.fc_embedding.trellis").is_some() {
+        let fc_embedding = pool.load_exl3("mtp.fc_embedding")?
+        let fc_hidden = pool.load_exl3("mtp.fc_hidden")?
+        let (pre_fc_norm_embedding, _) = pool.upload_tensor("mtp.pre_fc_norm_embedding.weight")?
+        let (pre_fc_norm_hidden, _) = pool.upload_tensor("mtp.pre_fc_norm_hidden.weight")?
+        let mixer_hc = pool.load_hc("mtp.hyper_connection_mixer", false, config, options)?
+        let layer = pool.load_layer("mtp.layers.0", 0u32, true, false, config, options)?
+        .Some(MtpWeights { fc_embedding, fc_hidden, pre_fc_norm_embedding, pre_fc_norm_hidden, mixer_hc, layer })
+    } else {
+        .None
+    }
+
+    try { cuda_ffi.Cuda.stream_sync(stream)? } catch { e => fail from_cuda(move e) }
+    for sh in move pool.shards {
+        let _ = (try SafetensorsFile.close(move sh)).ok()
+    }
+
+    Qwen4Weights {
+        config: config.clone(),
+        embed_tokens,
+        layers,
+        final_hc,
+        head_screen,
+        mtp,
+        owned_allocs: pool.allocs,
+        total_vram_bytes: pool.vram_bytes,
+    }
+}
+
+/// Builds a synthetic weight structure under `cuda_ffi.Mock` (or tiny test configs) with zero disk I/O.
+pub fn Qwen4Weights.alloc_synthetic(config: Qwen4Config) -> Qwen4Weights needs { cuda_ffi.Cuda } fails { Error } {
+    let allocs: Vec<cuda_ffi.DevPtr> = []
+    let embed = try { cuda_ffi.Cuda.mem_alloc(4096u64)? } catch { e => fail from_cuda(move e) }
+    allocs.push(embed)
+
+    let empty_down = cuda_ffi.Mxfp8MatDesc { codes: embed.raw, scales: embed.raw, k: config.hidden_size * config.hc_count, n: config.hc_lowrank + 16u32, flags: 1u32 }
+    let empty_hc = cuda_ffi.HcWeightsDesc {
+        hc_norm: embed.raw,
+        down: empty_down,
+        up: cuda_ffi.Mxfp8MatDesc { codes: embed.raw, scales: embed.raw, k: config.hc_lowrank, n: config.hidden_size, flags: 1u32 },
+        block_inject: embed.raw,
+        has_inject: 1u32,
+        hc_count: config.hc_count,
+        hc_lowrank: config.hc_lowrank,
+        eps: config.rms_norm_eps,
+    }
+    let dummy_mat = cuda_ffi.Exl3MatDesc { trellis: embed.raw, suh: embed.raw, svh: embed.raw, k: config.hidden_size, n: config.hidden_size, bpw: 6u32, mul1: 1u32 }
+    let layers: Vec<LayerWeights> = Vec.with_capacity<LayerWeights>(config.num_hidden_layers.to_u64())
+    for l in 0u32..config.num_hidden_layers {
+        let attn = if config.layer_is_full_attn(l) {
+            LayerAttnWeights.Full(FullAttnLayerWeights {
+                q_proj: dummy_mat, k_proj: dummy_mat, v_proj: dummy_mat, o_proj: dummy_mat, index_qk_proj: dummy_mat,
+                q_norm: embed, k_norm: embed, idx_q_norm: embed, idx_k_norm: embed,
+            })
+        } else {
+            LayerAttnWeights.Gdn(GdnLayerWeights {
+                in_proj_qkv: dummy_mat, in_proj_z: dummy_mat, out_proj: dummy_mat,
+                in_proj_a: embed, in_proj_b: embed, conv1d: embed, a_log: embed, dt_bias: embed, norm: embed,
+            })
+        }
+        let moe = cuda_ffi.MoeWeightsDesc {
+            gate_trellis: embed.raw, gate_suh: embed.raw, gate_svh: embed.raw,
+            up_trellis: embed.raw, up_suh: embed.raw, up_svh: embed.raw,
+            down_trellis: embed.raw, down_suh: embed.raw, down_svh: embed.raw,
+            router_w: embed.raw, shared_gate_w: embed.raw,
+            shared_gate: dummy_mat, shared_up: dummy_mat, shared_down: dummy_mat,
+            num_experts: config.num_experts, top_k: config.num_experts_per_tok,
+            hidden_size: config.hidden_size, inter_size: config.moe_intermediate_size,
+            expert_bpw: 4u32, expert_mul1: 1u32,
+        }
+        let ple: Option<PleProjWeights> = if l == config.ple_layer_id {
+            .Some(PleProjWeights { conv1d: embed, key_proj: embed, value_proj: embed, norm_conv: embed, norm_key: embed, norm_query: embed })
+        } else {
+            .None
+        }
+        layers.push(LayerWeights { layer_idx: l, attn_hc: empty_hc.clone(), mlp_hc: empty_hc.clone(), attn, moe, ple })
+    }
+
+    let head_screen = cuda_ffi.HeadScreenDesc {
+        shadow_q4: embed.raw,
+        shadow_sc: embed.raw,
+        shadow_zr: embed.raw,
+        block_err: embed.raw,
+        exact_head: cuda_ffi.Exl3MatDesc { trellis: embed.raw, suh: embed.raw, svh: embed.raw, k: config.hidden_size, n: config.vocab_size, bpw: 8u32, mul1: 1u32 },
+        min_hot: 16u32,
+        max_hot: 64u32,
+    }
+    Qwen4Weights {
+        config: config.clone(),
+        embed_tokens: embed,
+        layers,
+        final_hc: empty_hc,
+        head_screen,
+        mtp: .None,
+        owned_allocs: allocs,
+        total_vram_bytes: 4096u64,
+    }
+}
+
+pub fn Qwen4Weights.free_all(move w: Qwen4Weights) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    for dp in w.owned_allocs {
+        try { cuda_ffi.Cuda.mem_free(dp)? } catch { e => fail from_cuda(move e) }
+    }
+}

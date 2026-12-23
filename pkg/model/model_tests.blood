@@ -1,0 +1,116 @@
+/// Unit tests for `model`: 40-layer prefill, CUDA Graph capture + `@budget(max_heap_allocs: 0)` replay,
+/// ReplaySSM speculative verify/commit/rollback, DFlash2 tap capture, and real NVMe KV spill/restore.
+namespace model
+
+@budget(max_heap_allocs: 0)
+priv fn run_hot_decode_loop(mut engine: Qwen4Engine, slot: u32, steps: u32) -> u32 needs { cuda_ffi.Cuda } fails { cuda_ffi.CudaError } {
+    let tok: u32 = 42u32
+    for _ in 0u32..steps {
+        tok = engine.decode_step_graphed(slot, tok)?
+    }
+    tok
+}
+
+test "model 40-layer prefill + CUDA Graph capture + zero-alloc hot decode replay" {
+    provide { cuda_ffi.Mock } {
+        let model_cfg = weights.Qwen4Config.qwen4_35b_a3b()
+        let eng_cfg = EngineConfig.compact_test()
+        let engine = Qwen4Engine.load_synthetic(model_cfg, eng_cfg)?
+
+        // 1. Chunked prefill (32 tokens -> 2 KV pages allocated)
+        let prompt: Vec<u32> = []
+        for i in 0u32..32u32 { prompt.push(100u32 + i) }
+        let _ = engine.prefill_chunk(0u32, prompt.view_of())?
+        assert engine.kv_pool.slot_seq_lens[0] == 32u32
+        assert engine.kv_pool.slot_pages[0].len() == 2u64
+
+        // 2. First decode step captures M=1 CUDA Graph
+        let _ = engine.decode_step(0u32, 200u32)?
+        assert engine.graphs.captured_count == 1u64
+        assert engine.graphs.replay_count == 1u64
+        assert engine.kv_pool.slot_seq_lens[0] == 33u32
+
+        // 3. Reserve page capacity, then run 16 hot decode steps under @budget(max_heap_allocs: 0)
+        engine.kv_pool.ensure_capacity(0u32, 64u32, engine.stream)?
+        let _ = run_hot_decode_loop(mut engine, 0u32, 16u32)?
+        assert engine.graphs.replay_count == 17u64
+        assert engine.kv_pool.slot_seq_lens[0] == 49u32
+
+        Qwen4Engine.free_all(move engine)?
+    }
+}
+
+test "model speculative verify_drafts + ReplaySSM commit/rollback + DFlash2 5-layer taps" {
+    provide { cuda_ffi.Mock } {
+        let model_cfg = weights.Qwen4Config.qwen4_35b_a3b()
+        let eng_cfg = EngineConfig.compact_test()
+        let engine = Qwen4Engine.load_synthetic(model_cfg, eng_cfg)?
+
+        let drafts: [u32; 7] = [11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32]
+        let out_argmax: [u32; 8] = [0u32; 8]
+
+        // M = 8 verify window (captured into M=8 graph bucket)
+        let m = engine.verify_drafts(0u32, 10u32, drafts, mut out_argmax)?
+        assert m == 8u32
+        assert engine.graphs.captured_count == 1u64
+        assert engine.graphs.replay_count == 1u64
+
+        // Verify all 5 DFlash2 hidden-state tap device pointers are non-null and distinct
+        let p0 = engine.dflash_tap_ptr(0u32)?
+        let p4 = engine.dflash_tap_ptr(4u32)?
+        assert !p0.is_null() && !p4.is_null() && p4.raw > p0.raw
+
+        // Commit 5 accepted tokens, then verify second round and rollback
+        engine.commit_gdn(0u32, 5u32)?
+        assert engine.kv_pool.slot_seq_lens[0] == 5u32
+
+        let _ = engine.verify_drafts(0u32, 15u32, drafts, mut out_argmax)?
+        assert engine.graphs.replay_count == 2u64
+        engine.rollback_gdn(0u32)?
+        assert engine.kv_pool.slot_seq_lens[0] == 5u32
+
+        Qwen4Engine.free_all(move engine)?
+    }
+}
+
+test "model PagedKvPool NVMe spill and restore roundtrip reclaims and restores GPU pages" {
+    provide { std.sys.Host, cuda_ffi.Mock } {
+        let dir = std.r#test.TempDir.with_prefix("q4_kv_spill")?
+        defer { let _ = (try std.r#test.TempDir.close(move dir)).ok() }
+
+        let model_cfg = weights.Qwen4Config.qwen4_35b_a3b()
+        let tier = KvTierConfig {
+            max_slots: 2u32,
+            max_gpu_pages: 8u32,
+            page_size: 16u32,
+            max_seq_len: 128u32,
+            kv_fp8: false,
+            spill_dir: .Some(dir.path()),
+        }
+        let pool = PagedKvPool.alloc(model_cfg, tier)?
+        let stream = cuda_ffi.Cuda.stream_create()?
+
+        pool.ensure_capacity(0u32, 48u32, stream)? // 3 pages
+        assert pool.slot_pages[0].len() == 3u64
+        assert pool.free_pages.len() == 5u64
+
+        // Spill logical page 1 to NVMe -> frees 1 GPU page
+        let spilled_bytes = pool.spill_page_to_nvme(0u32, 1u32, stream)?
+        assert spilled_bytes == pool.page_bytes_per_layer * 2u64 * 10u64
+        assert pool.free_pages.len() == 6u64
+        assert pool.spilled_page_count == 1u64
+        assert pool.slot_pages[0][1].spilled
+
+        // Restore logical page 1 from NVMe -> allocates GPU page again
+        let phys = pool.restore_page_from_nvme(0u32, 1u32, stream)?
+        assert phys >= 0i32
+        assert pool.free_pages.len() == 5u64
+        assert pool.spilled_page_count == 0u64
+        assert !pool.slot_pages[0][1].spilled
+
+        pool.free_slot(0u32)?
+        assert pool.free_pages.len() == 8u64
+        PagedKvPool.free_all(move pool)?
+        cuda_ffi.Cuda.stream_destroy(stream)?
+    }
+}

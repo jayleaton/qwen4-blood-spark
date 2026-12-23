@@ -1,0 +1,285 @@
+/// Model and drafter configuration parsed from HuggingFace `config.json`.
+namespace weights
+
+@derive(Eq, Show)
+pub enum Error {
+    Io { msg: str }
+    InvalidFormat { msg: str }
+    MissingTensor { name: str }
+    ShapeMismatch { name: str, msg: str }
+    Cuda { err: cuda_ffi.CudaError }
+}
+
+pub fn from_cuda(move e: cuda_ffi.CudaError) -> Error {
+    Error.Cuda { err: move e }
+}
+
+@derive(Eq, Show)
+pub struct Qwen4Config {
+    pub vocab_size: u32
+    pub hidden_size: u32
+    pub num_hidden_layers: u32
+    pub full_attention_interval: u32
+    pub hc_count: u32
+    pub hc_lowrank: u32
+    pub num_attention_heads: u32
+    pub num_key_value_heads: u32
+    pub head_dim: u32
+    pub rotary_dim: u32
+    pub rope_theta: f32
+    pub linear_num_key_heads: u32
+    pub linear_num_value_heads: u32
+    pub linear_key_head_dim: u32
+    pub linear_value_head_dim: u32
+    pub linear_conv_kernel_dim: u32
+    pub num_experts: u32
+    pub num_experts_per_tok: u32
+    pub moe_intermediate_size: u32
+    pub shared_expert_intermediate_size: u32
+    pub indexer_budget: u32
+    pub indexer_compress_ratio: u32
+    pub indexer_n_heads: u32
+    pub indexer_kv_heads: u32
+    pub indexer_head_dim: u32
+    pub ngram_size: u32
+    pub split_ngram_parts: u32
+    pub heads_per_ngram: u32
+    pub ple_embed_dim: u32
+    pub ple_conv_kernel_size: u32
+    pub ple_layer_id: u32
+    pub rms_norm_eps: f32
+    pub bos_token_id: u32
+    pub eos_token_id: u32
+}
+
+pub fn Qwen4Config.qwen4_35b_a3b() -> Qwen4Config {
+    Qwen4Config {
+        vocab_size: 248320u32,
+        hidden_size: 2048u32,
+        num_hidden_layers: 40u32,
+        full_attention_interval: 4u32,
+        hc_count: 4u32,
+        hc_lowrank: 256u32,
+        num_attention_heads: 16u32,
+        num_key_value_heads: 2u32,
+        head_dim: 256u32,
+        rotary_dim: 64u32,
+        rope_theta: 10000000.0f32,
+        linear_num_key_heads: 16u32,
+        linear_num_value_heads: 32u32,
+        linear_key_head_dim: 128u32,
+        linear_value_head_dim: 128u32,
+        linear_conv_kernel_dim: 4u32,
+        num_experts: 256u32,
+        num_experts_per_tok: 8u32,
+        moe_intermediate_size: 512u32,
+        shared_expert_intermediate_size: 512u32,
+        indexer_budget: 2048u32,
+        indexer_compress_ratio: 4u32,
+        indexer_n_heads: 4u32,
+        indexer_kv_heads: 1u32,
+        indexer_head_dim: 128u32,
+        ngram_size: 3u32,
+        split_ngram_parts: 128u32,
+        heads_per_ngram: 8u32,
+        ple_embed_dim: 2048u32,
+        ple_conv_kernel_size: 4u32,
+        ple_layer_id: 1u32,
+        rms_norm_eps: 0.000001f32,
+        bos_token_id: 248044u32,
+        eos_token_id: 248044u32,
+    }
+}
+
+pub fn Qwen4Config.layer_is_full_attn(config: Qwen4Config, layer: u32) -> bool {
+    if config.full_attention_interval == 0u32 { return true }
+    (layer + 1u32) % config.full_attention_interval == 0u32
+}
+
+pub fn Qwen4Config.full_attn_layer_count(config: Qwen4Config) -> u32 {
+    if config.full_attention_interval == 0u32 { return config.num_hidden_layers }
+    config.num_hidden_layers / config.full_attention_interval
+}
+
+pub fn Qwen4Config.gdn_layer_count(config: Qwen4Config) -> u32 {
+    config.num_hidden_layers - config.full_attn_layer_count()
+}
+
+/// Maps global layer index `0..num_hidden_layers` to dense full-attention index `0..10`.
+pub fn Qwen4Config.full_attn_slot(config: Qwen4Config, layer: u32) -> Option<u32> {
+    if !config.layer_is_full_attn(layer) { return .None }
+    .Some(layer / config.full_attention_interval)
+}
+
+/// Maps global layer index `0..num_hidden_layers` to dense GDN index `0..30`.
+pub fn Qwen4Config.gdn_slot(config: Qwen4Config, layer: u32) -> Option<u32> {
+    if config.layer_is_full_attn(layer) { return .None }
+    let full_before = (layer + 1u32) / config.full_attention_interval
+    .Some(layer - full_before)
+}
+
+priv fn json_u32_or(obj: std.json.Value, key: str, fallback: u32) -> u32 {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    let .Some(n) = v.as_u64() else { return fallback }
+    n.to_u32()
+}
+
+priv fn json_f32_or(obj: std.json.Value, key: str, fallback: f32) -> f32 {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    let .Some(f) = v.as_f64() else { return fallback }
+    f.to_f32()
+}
+
+priv fn parse_text_config(tc: std.json.Value) -> Qwen4Config {
+    let def = Qwen4Config.qwen4_35b_a3b()
+    let head_dim = json_u32_or(tc, "head_dim", def.head_dim)
+    let partial = json_f32_or(tc, "partial_rotary_factor", 0.25f32)
+    let rot_dim = (head_dim.to_f32() * partial).to_u32()
+    let rope_theta = match tc.get_view("rope_parameters") {
+        .Some(rp) => json_f32_or(rp, "rope_theta", def.rope_theta),
+        .None => json_f32_or(tc, "rope_theta", def.rope_theta),
+    }
+    Qwen4Config {
+        vocab_size: json_u32_or(tc, "vocab_size", def.vocab_size),
+        hidden_size: json_u32_or(tc, "hidden_size", def.hidden_size),
+        num_hidden_layers: json_u32_or(tc, "num_hidden_layers", def.num_hidden_layers),
+        full_attention_interval: json_u32_or(tc, "full_attention_interval", def.full_attention_interval),
+        hc_count: json_u32_or(tc, "hc_count", def.hc_count),
+        hc_lowrank: json_u32_or(tc, "hc_lowrank", def.hc_lowrank),
+        num_attention_heads: json_u32_or(tc, "num_attention_heads", def.num_attention_heads),
+        num_key_value_heads: json_u32_or(tc, "num_key_value_heads", def.num_key_value_heads),
+        head_dim,
+        rotary_dim: if rot_dim == 0u32 { def.rotary_dim } else { rot_dim },
+        rope_theta,
+        linear_num_key_heads: json_u32_or(tc, "linear_num_key_heads", def.linear_num_key_heads),
+        linear_num_value_heads: json_u32_or(tc, "linear_num_value_heads", def.linear_num_value_heads),
+        linear_key_head_dim: json_u32_or(tc, "linear_key_head_dim", def.linear_key_head_dim),
+        linear_value_head_dim: json_u32_or(tc, "linear_value_head_dim", def.linear_value_head_dim),
+        linear_conv_kernel_dim: json_u32_or(tc, "linear_conv_kernel_dim", def.linear_conv_kernel_dim),
+        num_experts: json_u32_or(tc, "num_experts", def.num_experts),
+        num_experts_per_tok: json_u32_or(tc, "num_experts_per_tok", def.num_experts_per_tok),
+        moe_intermediate_size: json_u32_or(tc, "moe_intermediate_size", def.moe_intermediate_size),
+        shared_expert_intermediate_size: json_u32_or(tc, "shared_expert_intermediate_size", def.shared_expert_intermediate_size),
+        indexer_budget: json_u32_or(tc, "indexer_budget", def.indexer_budget),
+        indexer_compress_ratio: json_u32_or(tc, "indexer_compress_ratio", def.indexer_compress_ratio),
+        indexer_n_heads: json_u32_or(tc, "indexer_n_heads", def.indexer_n_heads),
+        indexer_kv_heads: json_u32_or(tc, "indexer_kv_heads", def.indexer_kv_heads),
+        indexer_head_dim: json_u32_or(tc, "indexer_head_dim", def.indexer_head_dim),
+        ngram_size: json_u32_or(tc, "ngram_size", def.ngram_size),
+        split_ngram_parts: json_u32_or(tc, "split_ngram_parts", def.split_ngram_parts),
+        heads_per_ngram: json_u32_or(tc, "heads_per_ngram", def.heads_per_ngram),
+        ple_embed_dim: json_u32_or(tc, "ple_embed_dim", def.ple_embed_dim),
+        ple_conv_kernel_size: json_u32_or(tc, "ple_conv_kernel_size", def.ple_conv_kernel_size),
+        ple_layer_id: def.ple_layer_id,
+        rms_norm_eps: json_f32_or(tc, "rms_norm_eps", def.rms_norm_eps),
+        bos_token_id: json_u32_or(tc, "bos_token_id", def.bos_token_id),
+        eos_token_id: json_u32_or(tc, "eos_token_id", def.eos_token_id),
+    }
+}
+
+pub fn Qwen4Config.parse_json(text: str) -> Qwen4Config fails { Error } {
+    let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail Error.InvalidFormat { msg: "invalid config.json" } }
+    match root.get_view("text_config") {
+        .Some(v) => parse_text_config(v),
+        .None => parse_text_config(root),
+    }
+}
+
+pub fn Qwen4Config.load(model_dir: str) -> Qwen4Config needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(model_dir, "config.json")
+    let txt = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail Error.Io { msg: "failed reading config.json" },
+        std.Malformed { .. } => fail Error.InvalidFormat { msg: "non-utf8 config.json" },
+    }
+    Qwen4Config.parse_json(txt)?
+}
+
+@derive(Eq, Show)
+pub struct Dflash2Config {
+    pub hidden_size: u32
+    pub vocab_size: u32
+    pub num_hidden_layers: u32
+    pub intermediate_size: u32
+    pub num_attention_heads: u32
+    pub num_key_value_heads: u32
+    pub head_dim: u32
+    pub sliding_window: u32
+    pub block_size: u32
+    pub mask_token_id: u32
+    pub selector_rank: u32
+    pub selector_top_k: u32
+    pub conv_kernel_size: u32
+    pub tap_layers: [u32; 5]
+    pub rms_norm_eps: f32
+    pub rope_theta: f32
+}
+
+pub fn Dflash2Config.qwen4_default() -> Dflash2Config {
+    Dflash2Config {
+        hidden_size: 2048u32,
+        vocab_size: 248320u32,
+        num_hidden_layers: 5u32,
+        intermediate_size: 6144u32,
+        num_attention_heads: 16u32,
+        num_key_value_heads: 2u32,
+        head_dim: 128u32,
+        sliding_window: 2048u32,
+        block_size: 8u32,
+        mask_token_id: 248077u32,
+        selector_rank: 256u32,
+        selector_top_k: 16u32,
+        conv_kernel_size: 2u32,
+        tap_layers: [19u32, 23u32, 27u32, 31u32, 35u32],
+        rms_norm_eps: 0.000001f32,
+        rope_theta: 10000000.0f32,
+    }
+}
+
+priv fn parse_dflash_sub(root: std.json.Value, dc: std.json.Value) -> Dflash2Config {
+    let def = Dflash2Config.qwen4_default()
+    let taps = def.tap_layers
+    if dc.get_view("target_layer_ids") is .Some(arr) {
+        if arr.len() >= 5u64 {
+            for i in 0u64..5u64 {
+                if arr.at_view(i) is .Some(el) {
+                    if el.as_u64() is .Some(lid) { taps[i] = lid.to_u32() }
+                }
+            }
+        }
+    }
+    Dflash2Config {
+        hidden_size: json_u32_or(root, "hidden_size", def.hidden_size),
+        vocab_size: json_u32_or(root, "vocab_size", def.vocab_size),
+        num_hidden_layers: json_u32_or(root, "num_hidden_layers", def.num_hidden_layers),
+        intermediate_size: json_u32_or(root, "intermediate_size", def.intermediate_size),
+        num_attention_heads: json_u32_or(root, "num_attention_heads", def.num_attention_heads),
+        num_key_value_heads: json_u32_or(root, "num_key_value_heads", def.num_key_value_heads),
+        head_dim: json_u32_or(root, "head_dim", def.head_dim),
+        sliding_window: json_u32_or(root, "sliding_window", def.sliding_window),
+        block_size: json_u32_or(dc, "block_size", def.block_size),
+        mask_token_id: json_u32_or(dc, "mask_token_id", def.mask_token_id),
+        selector_rank: json_u32_or(dc, "selector_rank", def.selector_rank),
+        selector_top_k: json_u32_or(dc, "selector_top_k", def.selector_top_k),
+        conv_kernel_size: json_u32_or(dc, "conv_kernel_size", def.conv_kernel_size),
+        tap_layers: taps,
+        rms_norm_eps: json_f32_or(root, "rms_norm_eps", def.rms_norm_eps),
+        rope_theta: json_f32_or(root, "rope_theta", def.rope_theta),
+    }
+}
+
+pub fn Dflash2Config.parse_json(text: str) -> Dflash2Config fails { Error } {
+    let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail Error.InvalidFormat { msg: "invalid dflash2 config.json" } }
+    match root.get_view("dflash_config") {
+        .Some(v) => parse_dflash_sub(root, v),
+        .None => parse_dflash_sub(root, root),
+    }
+}
+
+pub fn Dflash2Config.load(drafter_dir: str) -> Dflash2Config needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(drafter_dir, "config.json")
+    let txt = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail Error.Io { msg: "failed reading drafter config.json" },
+        std.Malformed { .. } => fail Error.InvalidFormat { msg: "non-utf8 drafter config.json" },
+    }
+    Dflash2Config.parse_json(txt)?
+}

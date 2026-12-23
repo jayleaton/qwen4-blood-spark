@@ -1,0 +1,88 @@
+/// Raw `extern service` bindings to `cuda_shim.c` (`q4_cuda_*`).
+namespace cuda_ffi
+
+pub shareable extern service Sys {
+    priv fn init(device_ordinal: i32) -> i32 = "q4_cuda_init";
+    priv fn device_info(
+        mut name_buf: [u8],
+        mut out_name_len: u64,
+        mut out_sm_major: i32,
+        mut out_sm_minor: i32,
+        mut out_sm_count: i32,
+        mut out_free_mem: u64,
+        mut out_total_mem: u64,
+    ) -> i32 = "q4_cuda_device_info";
+
+    priv fn mem_alloc(bytes: u64, mut out_ptr: u64) -> i32 = "q4_cuda_mem_alloc";
+    priv fn mem_free(ptr: u64) -> i32 = "q4_cuda_mem_free";
+    priv fn memcpy_htod_sync(dst: u64, src: [u8]) -> i32 = "q4_cuda_memcpy_htod_sync";
+    priv fn memcpy_htod_async(dst: u64, src: [u8], stream: u64) -> i32 = "q4_cuda_memcpy_htod_async";
+    priv fn memcpy_htod_raw_async(dst: u64, host_ptr: u64, len: u64, stream: u64) -> i32 = "q4_cuda_memcpy_htod_raw_async";
+    priv fn memcpy_dtoh_sync(mut dst: [u8], src: u64) -> i32 = "q4_cuda_memcpy_dtoh_sync";
+    priv fn memcpy_dtoh_async(mut dst: [u8], src: u64, stream: u64) -> i32 = "q4_cuda_memcpy_dtoh_async";
+    priv fn memcpy_dtod_async(dst: u64, src: u64, len: u64, stream: u64) -> i32 = "q4_cuda_memcpy_dtod_async";
+    priv fn memset_async(dst: u64, val: u8, len: u64, stream: u64) -> i32 = "q4_cuda_memset_async";
+
+    priv fn stream_create(mut out_stream: u64) -> i32 = "q4_cuda_stream_create";
+    priv fn stream_destroy(stream: u64) -> i32 = "q4_cuda_stream_destroy";
+    priv fn stream_sync(stream: u64) -> i32 = "q4_cuda_stream_sync";
+
+    priv fn event_create(timing: u32, mut out_event: u64) -> i32 = "q4_cuda_event_create";
+    priv fn event_destroy(ev: u64) -> i32 = "q4_cuda_event_destroy";
+    priv fn event_record(ev: u64, stream: u64) -> i32 = "q4_cuda_event_record";
+    priv fn event_elapsed_ms(start_ev: u64, end_ev: u64, mut out_ms: f32) -> i32 = "q4_cuda_event_elapsed_ms";
+
+    priv fn graph_begin_capture(stream: u64) -> i32 = "q4_cuda_graph_begin_capture";
+    priv fn graph_end_capture(stream: u64, mut out_graph: u64) -> i32 = "q4_cuda_graph_end_capture";
+    priv fn graph_instantiate(graph: u64, mut out_exec: u64) -> i32 = "q4_cuda_graph_instantiate";
+    priv fn graph_launch(exec: u64, stream: u64) -> i32 = "q4_cuda_graph_launch";
+    priv fn graph_exec_destroy(exec: u64) -> i32 = "q4_cuda_graph_exec_destroy";
+    priv fn graph_destroy(graph: u64) -> i32 = "q4_cuda_graph_destroy";
+
+    priv fn module_load_data(image: [u8], mut out_mod: u64) -> i32 = "q4_cuda_module_load_data";
+    priv fn module_unload(mod_h: u64) -> i32 = "q4_cuda_module_unload";
+    priv fn module_get_func(mod_h: u64, name: [u8], mut out_fn: u64) -> i32 = "q4_cuda_module_get_func";
+    priv fn launch_u64_ex(
+        fn_h: u64,
+        gx: u32, gy: u32, gz: u32,
+        bx: u32, by: u32, bz: u32,
+        smem_bytes: u32,
+        stream: u64,
+        enable_pdl: u32,
+        args: [u64],
+    ) -> i32 = "q4_cuda_launch_u64_ex";
+
+    priv fn host_mmap_ro(path: [u8], mut out_ptr: u64, mut out_len: u64) -> i32 = "q4_cuda_host_mmap_ro";
+    priv fn host_munmap(ptr: u64, len: u64) -> i32 = "q4_cuda_host_munmap";
+    priv fn host_read_slice(base_ptr: u64, total_len: u64, offset: u64, mut dst: [u8]) -> i32 = "q4_cuda_host_read_slice";
+    priv fn prewarm_mmap(ptr: u64, len: u64, threads: u32, mut out_checksum: u64) -> i32 = "q4_cuda_prewarm_mmap";
+    priv fn host_register(ptr: u64, len: u64, mut out_dev_ptr: u64) -> i32 = "q4_cuda_host_register";
+    priv fn host_unregister(ptr: u64) -> i32 = "q4_cuda_host_unregister";
+    priv fn drop_page_cache(path: [u8]) -> i32 = "q4_cuda_drop_page_cache";
+    priv fn host_f16_to_mxfp8_tiled(
+        host_f16_a: u64, rows_a: u32,
+        host_f16_b: u64, rows_b: u32,
+        k: u32, dst_fp8: u64, dst_sc: u64, stream: u64,
+    ) -> i32 = "q4_cuda_host_f16_to_mxfp8_tiled";
+
+    // Lane 2 libq4_kernels.so (ABI v1) bridge
+    priv fn load_kernels(so_path: [u8], mut out_abi_ver: i32) -> i32 = "q4_cuda_load_kernels";
+    priv fn k_workspace_query(max_decode_rows: i32, max_prefill_rows: i32, mut out_req: WorkspaceReq) -> i32 = "q4_cuda_k_workspace_query";
+    priv fn k_build_head_screen(stream: u64, exact_head: Exl3MatDesc, dst_screen: HeadScreenDesc) -> i32 = "q4_cuda_k_build_head_screen";
+    priv fn k_embed_gather(stream: u64, embed_bf16: u64, token_ids_i32: u64, out_bf16: u64, m: u32, hidden_size: u32, vocab_size: u32, flags: u32) -> i32 = "q4_cuda_k_embed_gather";
+    priv fn k_rmsnorm(stream: u64, x: u64, w: u64, y: u64, m: u32, d: u32, w_dtype: i32, eps: f32, flags: u32) -> i32 = "q4_cuda_k_rmsnorm";
+    priv fn k_qk_norm_rope(stream: u64, q: u64, k: u64, q_norm_w: u64, k_norm_w: u64, positions: u64, m: u32, nq: u32, nkv: u32, hd: u32, rope_dim: u32, rope_theta: f32, eps: f32, flags: u32) -> i32 = "q4_cuda_k_qk_norm_rope";
+    priv fn k_hc_down_act(stream: u64, h_in: u64, w: HcWeightsDesc, act_out: u64, inj_out: u64, split_part: u64, counters: u64, m: u32, flags: u32) -> i32 = "q4_cuda_k_hc_down_act";
+    priv fn k_hc_up_mix(stream: u64, h_in: u64, w: HcWeightsDesc, act_in: u64, inj_in: u64, x_out: u64, h_out: u64, m: u32, flags: u32) -> i32 = "q4_cuda_k_hc_up_mix";
+    priv fn k_exl3_dense_decode(stream: u64, w: Exl3MatDesc, x_bf16: u64, y_bf16: u64, split_z: u64, counters: u64, m: u32, flags: u32) -> i32 = "q4_cuda_k_exl3_dense_decode";
+    priv fn k_exl3_dequant_to_mxfp8(stream: u64, w: Exl3MatDesc, dst: Mxfp8MatDesc, flags: u32) -> i32 = "q4_cuda_k_exl3_dequant_to_mxfp8";
+    priv fn k_mxfp8_quantize(stream: u64, x_bf16: u64, suh_opt: u64, x_fp8: u64, x_sc: u64, m: u32, k: u32, apply_fwht: u32, flags: u32) -> i32 = "q4_cuda_k_mxfp8_quantize";
+    priv fn k_mxfp8_gemm_prefill(stream: u64, a_fp8: u64, a_sc: u64, w: Mxfp8MatDesc, y_bf16: u64, m: u32, flags: u32) -> i32 = "q4_cuda_k_mxfp8_gemm_prefill";
+    priv fn k_gdn_decode_step(stream: u64, qkv: u64, z: u64, a_proj: u64, b_proj: u64, conv_w: u64, a_log: u64, dt_bias: u64, norm_w: u64, conv_state: u64, ssm_state: u64, ssm_commit: u64, y_out: u64, m: u32, commit_len: u32, eps: f32, flags: u32) -> i32 = "q4_cuda_k_gdn_decode_step";
+    priv fn k_gdn_wy_prefill(stream: u64, qkv: u64, z: u64, a_proj: u64, b_proj: u64, conv_w: u64, a_log: u64, dt_bias: u64, norm_w: u64, suh_o: u64, conv_state: u64, ssm_state: u64, y_out: u64, mx_fp8: u64, mx_sc: u64, workspace: u64, t: u32, eps: f32, flags: u32) -> i32 = "q4_cuda_k_gdn_wy_prefill";
+    priv fn k_attn_decode_gqa(stream: u64, q: u64, q_gate: u64, k_cache: u64, v_cache: u64, page_table: u64, y_out: u64, m: u32, seq_len: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, scale: f32, flags: u32) -> i32 = "q4_cuda_k_attn_decode_gqa";
+    priv fn k_attn_prefill_union4(stream: u64, q: u64, q_gate: u64, k: u64, v: u64, block_mask: u64, y_out: u64, t: u32, s: u32, q_offset: u32, nq: u32, nkv: u32, hd: u32, scale: f32, flags: u32) -> i32 = "q4_cuda_k_attn_prefill_union4";
+    priv fn k_moe_decode(stream: u64, w: MoeWeightsDesc, x_bf16: u64, y_bf16: u64, scratch: u64, scratch_bytes: u64, m: u32, flags: u32) -> i32 = "q4_cuda_k_moe_decode";
+    priv fn k_head_screen_and_rescore(stream: u64, head: HeadScreenDesc, x_bf16: u64, out_tokens_i32: u64, out_scores_f32: u64, logits_opt: u64, head_scratch: u64, m: u32, flags: u32) -> i32 = "q4_cuda_k_head_screen_and_rescore";
+    priv fn k_argmax_bf16(stream: u64, logits_bf16: u64, out_tokens_i32: u64, out_scores_f32: u64, m: u32, v: u32, flags: u32) -> i32 = "q4_cuda_k_argmax_bf16";
+}

@@ -1,0 +1,647 @@
+/// Core Qwen4-35B-A3B inference engine: upfront scratch arena, CUDA Graph capture/replay,
+/// PDL + L2::evict_first decode, chunked WY/union4 prefill, ReplaySSM speculative verify,
+/// and 5-layer DFlash2 hidden-state taps.
+namespace model
+
+pub const DFLASH_TAP_COUNT: u32 = 5u32
+pub const GRAPH_BUCKET_COUNT: u64 = 7u64
+
+@derive(Eq, Show)
+pub struct EngineConfig {
+    pub max_decode_rows: u32
+    pub max_prefill_chunk: u32
+    pub enable_pdl: bool
+    pub enable_cuda_graph: bool
+    pub kv_tier: KvTierConfig
+}
+
+pub fn EngineConfig.default() -> EngineConfig {
+    EngineConfig {
+        max_decode_rows: 16u32,
+        max_prefill_chunk: 4096u32,
+        enable_pdl: true,
+        enable_cuda_graph: true,
+        kv_tier: KvTierConfig.default(),
+    }
+}
+
+pub fn EngineConfig.compact_test() -> EngineConfig {
+    EngineConfig {
+        max_decode_rows: 16u32,
+        max_prefill_chunk: 256u32,
+        enable_pdl: true,
+        enable_cuda_graph: true,
+        kv_tier: KvTierConfig.compact_test(),
+    }
+}
+
+/// Single upfront GPU workspace allocation sized for `max_decode_rows` / `max_prefill_chunk`.
+/// Zero GPU allocations ever occur during decode or speculative verification.
+pub struct ScratchArena {
+    pub base: cuda_ffi.DevPtr
+    pub total_bytes: u64
+    pub h_buf: cuda_ffi.DevPtr
+    pub x_buf: cuda_ffi.DevPtr
+    pub act_buf: cuda_ffi.DevPtr
+    pub inj_buf: cuda_ffi.DevPtr
+    pub qkv_buf: cuda_ffi.DevPtr
+    pub z_buf: cuda_ffi.DevPtr
+    pub a_buf: cuda_ffi.DevPtr
+    pub b_buf: cuda_ffi.DevPtr
+    pub attn_out: cuda_ffi.DevPtr
+    pub moe_out: cuda_ffi.DevPtr
+    pub split_z: cuda_ffi.DevPtr
+    pub counters: cuda_ffi.DevPtr
+    pub moe_scratch: cuda_ffi.DevPtr
+    pub moe_scratch_bytes: u64
+    pub head_scratch: cuda_ffi.DevPtr
+    pub gdn_wy_ws: cuda_ffi.DevPtr
+    pub token_ids_dev: cuda_ffi.DevPtr
+    pub pos_ids_dev: cuda_ffi.DevPtr
+    pub out_tokens_dev: cuda_ffi.DevPtr
+    pub out_scores_dev: cuda_ffi.DevPtr
+    pub dflash_taps: [cuda_ffi.DevPtr; 5]
+    pub tap_row_stride_bytes: u64
+}
+
+priv fn align256(x: u64) -> u64 {
+    (x + 255u64) & ~255u64
+}
+
+pub fn ScratchArena.alloc(model_config: weights.Qwen4Config, engine_config: EngineConfig) -> ScratchArena needs { cuda_ffi.Cuda } fails { Error } {
+    let max_m = if engine_config.max_prefill_chunk > engine_config.max_decode_rows {
+        engine_config.max_prefill_chunk.to_u64()
+    } else {
+        engine_config.max_decode_rows.to_u64()
+    }
+    let dec_m = engine_config.max_decode_rows.to_u64()
+    let d = model_config.hidden_size.to_u64()
+    let hc_w = d * model_config.hc_count.to_u64()
+
+    let ws_req = try {
+        cuda_ffi.Cuda.k_workspace_query(engine_config.max_decode_rows.to_i32(), engine_config.max_prefill_chunk.to_i32())?
+    } catch {
+        cuda_ffi.CudaError.KernelError { .. } => cuda_ffi.WorkspaceReq {
+            scratch_bytes: 16_777_216u64,
+            mxfp8_act_bytes: 16_777_216u64,
+            head_screen_bytes: 4_194_304u64,
+            gdn_wy_bytes: 16_777_216u64,
+            total_bytes: 54_525_952u64,
+        },
+        e => fail from_cuda(move e),
+    }
+
+    let h_sz = align256(max_m * hc_w * 2u64)
+    let x_sz = align256(max_m * d * 2u64)
+    let act_sz = align256(max_m * model_config.hc_lowrank.to_u64() * 2u64)
+    let inj_sz = align256(max_m * 16u64 * 2u64)
+    let qkv_sz = align256(max_m * 8192u64 * 2u64)
+    let z_sz = align256(max_m * 4096u64 * 2u64)
+    let ab_sz = align256(max_m * 32u64 * 2u64)
+    let attn_out_sz = align256(max_m * 4096u64 * 2u64)
+    let moe_out_sz = align256(max_m * d * 2u64)
+    let split_z_sz = align256(ws_req.scratch_bytes)
+    let cnt_sz = align256(65536u64)
+    let moe_sc_sz = align256(16_777_216u64)
+    let head_sc_sz = align256(ws_req.head_screen_bytes)
+    let gdn_ws_sz = align256(ws_req.gdn_wy_bytes)
+    let tok_sz = align256(max_m * 4u64)
+    let pos_sz = align256(max_m * 4u64)
+    let out_tok_sz = align256(dec_m * 4u64)
+    let out_sc_sz = align256(dec_m * 4u64)
+    let tap_sz = align256(dec_m * d * 2u64)
+
+    let total = h_sz + x_sz + act_sz + inj_sz + qkv_sz + z_sz + ab_sz * 2u64
+        + attn_out_sz + moe_out_sz + split_z_sz + cnt_sz + moe_sc_sz
+        + head_sc_sz + gdn_ws_sz + tok_sz + pos_sz + out_tok_sz + out_sc_sz + tap_sz * 5u64
+
+    let base = try { cuda_ffi.Cuda.mem_alloc(total)? } catch { e => fail from_cuda(move e) }
+    let off: u64 = 0u64
+    let h_buf = base.offset(off); off += h_sz
+    let x_buf = base.offset(off); off += x_sz
+    let act_buf = base.offset(off); off += act_sz
+    let inj_buf = base.offset(off); off += inj_sz
+    let qkv_buf = base.offset(off); off += qkv_sz
+    let z_buf = base.offset(off); off += z_sz
+    let a_buf = base.offset(off); off += ab_sz
+    let b_buf = base.offset(off); off += ab_sz
+    let attn_out = base.offset(off); off += attn_out_sz
+    let moe_out = base.offset(off); off += moe_out_sz
+    let split_z = base.offset(off); off += split_z_sz
+    let counters = base.offset(off); off += cnt_sz
+    let moe_scratch = base.offset(off); off += moe_sc_sz
+    let head_scratch = base.offset(off); off += head_sc_sz
+    let gdn_wy_ws = base.offset(off); off += gdn_ws_sz
+    let token_ids_dev = base.offset(off); off += tok_sz
+    let pos_ids_dev = base.offset(off); off += pos_sz
+    let out_tokens_dev = base.offset(off); off += out_tok_sz
+    let out_scores_dev = base.offset(off); off += out_sc_sz
+    let t0 = base.offset(off); off += tap_sz
+    let t1 = base.offset(off); off += tap_sz
+    let t2 = base.offset(off); off += tap_sz
+    let t3 = base.offset(off); off += tap_sz
+    let t4 = base.offset(off)
+
+    ScratchArena {
+        base,
+        total_bytes: total,
+        h_buf,
+        x_buf,
+        act_buf,
+        inj_buf,
+        qkv_buf,
+        z_buf,
+        a_buf,
+        b_buf,
+        attn_out,
+        moe_out,
+        split_z,
+        counters,
+        moe_scratch,
+        moe_scratch_bytes: moe_sc_sz,
+        head_scratch,
+        gdn_wy_ws,
+        token_ids_dev,
+        pos_ids_dev,
+        out_tokens_dev,
+        out_scores_dev,
+        dflash_taps: [t0, t1, t2, t3, t4],
+        tap_row_stride_bytes: d * 2u64,
+    }
+}
+
+pub fn ScratchArena.free_all(move arena: ScratchArena) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    try { cuda_ffi.Cuda.mem_free(arena.base)? } catch { e => fail from_cuda(move e) }
+}
+
+/// Cached instantiated CUDA Graphs keyed by decode/verify width `M in {1, 2, 4, 6, 8, 12, 16}`.
+pub struct DecodeGraphCache {
+    pub widths: [u32; 7]
+    pub handles: [u64; 7]
+    pub captured_count: u64
+    pub replay_count: u64
+}
+
+pub fn DecodeGraphCache.new() -> DecodeGraphCache {
+    DecodeGraphCache {
+        widths: [1u32, 2u32, 4u32, 6u32, 8u32, 12u32, 16u32],
+        handles: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        captured_count: 0u64,
+        replay_count: 0u64,
+    }
+}
+
+pub fn DecodeGraphCache.bucket_index(cache: DecodeGraphCache, m: u32) -> Option<u64> {
+    for i in 0u64..GRAPH_BUCKET_COUNT {
+        if cache.widths[i] == m { return .Some(i) }
+    }
+    .None
+}
+
+/// Zero-alloc lookup + replay of an already-captured CUDA Graph bucket.
+@budget(max_heap_allocs: 0)
+pub fn DecodeGraphCache.launch_cached(mut cache: DecodeGraphCache, bucket: u64, stream: cuda_ffi.StreamHandle) -> bool needs { cuda_ffi.Cuda } fails { cuda_ffi.CudaError } {
+    if bucket >= GRAPH_BUCKET_COUNT { return false }
+    let raw = cache.handles[bucket]
+    if raw == 0u64 { return false }
+    cuda_ffi.Cuda.graph_launch(cuda_ffi.GraphExecHandle { raw }, stream)?
+    cache.replay_count += 1u64
+    true
+}
+
+pub fn DecodeGraphCache.destroy_all(mut cache: DecodeGraphCache) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    for i in 0u64..GRAPH_BUCKET_COUNT {
+        let raw = cache.handles[i]
+        if raw != 0u64 {
+            try { cuda_ffi.Cuda.graph_exec_destroy(cuda_ffi.GraphExecHandle { raw })? } catch { e => fail from_cuda(move e) }
+            cache.handles[i] = 0u64
+        }
+    }
+}
+
+/// End-to-end Qwen4-35B-A3B EXL3 4.08bpw inference engine.
+pub struct Qwen4Engine {
+    pub config: EngineConfig
+    pub model_config: weights.Qwen4Config
+    pub model_weights: weights.Qwen4Weights
+    pub ple_table: Option<weights.PleNgramTable>
+    pub kv_pool: PagedKvPool
+    pub gdn_pool: GdnStatePool
+    pub arena: ScratchArena
+    pub graphs: DecodeGraphCache
+    pub stream: cuda_ffi.StreamHandle
+    pub dflash_tap_layers: [u32; 5]
+    pub kernels_abi_version: i32
+    pub host_i32_scratch: [u8; 64]
+    pub host_out_scratch: [u8; 64]
+}
+
+priv fn pack_u32_le(mut dst: [u8], idx: u64, val: u32) -> () {
+    let base = idx * 4u64
+    dst[base] = (val & 0xFFu32).to_u8()
+    dst[base + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    dst[base + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    dst[base + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn unpack_u32_le(src: [u8], idx: u64) -> u32 {
+    let base = idx * 4u64
+    src[base].to_u32()
+        | (src[base + 1u64].to_u32() << 8u32)
+        | (src[base + 2u64].to_u32() << 16u32)
+        | (src[base + 3u64].to_u32() << 24u32)
+}
+
+priv fn dflash_tap_slot(tap_layers: [u32; 5], layer_idx: u32) -> Option<u64> {
+    for i in 0u64..5u64 {
+        if tap_layers[i] == layer_idx { return .Some(i) }
+    }
+    .None
+}
+
+/// Loads real Qwen4-35B-A3B checkpoint + optional `libq4_kernels.so` + optional PLE table.
+pub fn Qwen4Engine.load_from_dir(
+    model_dir: str,
+    kernels_so_opt: Option<str>,
+    engine_config: EngineConfig,
+    load_options: weights.LoadOptions,
+    open_ple: bool,
+) -> Qwen4Engine needs { cuda_ffi.Cuda, std.sys.Fs } fails { Error } {
+    try { cuda_ffi.Cuda.init(0i32)? } catch { e => fail from_cuda(move e) }
+    let abi_ver: i32 = 0i32
+    if kernels_so_opt is .Some(so_path) {
+        abi_ver = try { cuda_ffi.Cuda.load_kernels(so_path)? } catch { e => fail from_cuda(move e) }
+    }
+    let stream = try { cuda_ffi.Cuda.stream_create()? } catch { e => fail from_cuda(move e) }
+    let model_config = try { weights.Qwen4Config.load(model_dir)? } catch { e => fail from_weights(move e) }
+    let model_weights = try { weights.Qwen4Weights.load_from_dir(model_dir, model_config, stream, load_options)? } catch { e => fail from_weights(move e) }
+    let ple_table: Option<weights.PleNgramTable> = if open_ple {
+        let tbl = try { weights.PleNgramTable.open(model_dir, model_config)? } catch { e => fail from_weights(move e) }
+        .Some(move tbl)
+    } else {
+        .None
+    }
+
+    let kv_pool = PagedKvPool.alloc(model_config, engine_config.kv_tier)?
+    let gdn_pool = GdnStatePool.alloc(model_config, engine_config.kv_tier.max_slots)?
+    let arena = ScratchArena.alloc(model_config, engine_config)?
+    try { cuda_ffi.Cuda.memset_async(arena.counters, 0u8, 65536u64, stream)? } catch { e => fail from_cuda(move e) }
+    try { cuda_ffi.Cuda.stream_sync(stream)? } catch { e => fail from_cuda(move e) }
+
+    Qwen4Engine {
+        config: engine_config.clone(),
+        model_config,
+        model_weights,
+        ple_table,
+        kv_pool,
+        gdn_pool,
+        arena,
+        graphs: DecodeGraphCache.new(),
+        stream,
+        dflash_tap_layers: [19u32, 23u32, 27u32, 31u32, 35u32],
+        kernels_abi_version: abi_ver,
+        host_i32_scratch: [0u8; 64],
+        host_out_scratch: [0u8; 64],
+    }
+}
+
+/// Allocates a full 40-layer synthetic engine (ideal for `cuda_ffi.Mock` tests).
+pub fn Qwen4Engine.load_synthetic(model_config: weights.Qwen4Config, engine_config: EngineConfig) -> Qwen4Engine needs { cuda_ffi.Cuda } fails { Error } {
+    try { cuda_ffi.Cuda.init(0i32)? } catch { e => fail from_cuda(move e) }
+    let stream = try { cuda_ffi.Cuda.stream_create()? } catch { e => fail from_cuda(move e) }
+    let model_weights = try { weights.Qwen4Weights.alloc_synthetic(model_config)? } catch { e => fail from_weights(move e) }
+    let kv_pool = PagedKvPool.alloc(model_config, engine_config.kv_tier)?
+    let gdn_pool = GdnStatePool.alloc(model_config, engine_config.kv_tier.max_slots)?
+    let arena = ScratchArena.alloc(model_config, engine_config)?
+
+    Qwen4Engine {
+        config: engine_config.clone(),
+        model_config: model_config.clone(),
+        model_weights,
+        ple_table: .None,
+        kv_pool,
+        gdn_pool,
+        arena,
+        graphs: DecodeGraphCache.new(),
+        stream,
+        dflash_tap_layers: [19u32, 23u32, 27u32, 31u32, 35u32],
+        kernels_abi_version: 1i32,
+        host_i32_scratch: [0u8; 64],
+        host_out_scratch: [0u8; 64],
+    }
+}
+
+priv fn Qwen4Engine.decode_flags(engine: Qwen4Engine) -> u32 {
+    let f: u32 = cuda_ffi.FLAG_EVICT_FIRST | cuda_ffi.FLAG_FUSED_ROT_IN
+    if engine.config.enable_pdl { f | cuda_ffi.FLAG_PDL } else { f }
+}
+
+/// Executes the full 40-layer Qwen4 decode/verify forward graph on `engine.stream`.
+/// Zero host heap allocations so it is 100% CUDA Graph capture safe.
+priv fn Qwen4Engine.enqueue_forward_decode(
+    engine: Qwen4Engine,
+    slot: u32,
+    m: u32,
+    seq_len: u32,
+    commit_len: u32,
+    replay_ssm: bool,
+) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    let s = engine.stream
+    let flags = engine.decode_flags()
+    let d = engine.model_config.hidden_size
+    let eps = engine.model_config.rms_norm_eps
+
+    try {
+        cuda_ffi.Cuda.k_embed_gather(s, engine.model_weights.embed_tokens, engine.arena.token_ids_dev, engine.arena.h_buf, m, d, engine.model_config.vocab_size, flags)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+
+    let gdn_idx: u32 = 0u32
+    let attn_idx: u32 = 0u32
+    let attn_scale: f32 = 0.0625f32 // 1 / sqrt(256)
+
+    for l in 0u64..engine.model_weights.layers.len() {
+        let lw = engine.model_weights.layers[l]
+        try {
+            // 1. Attention Hyper-Connection pre-mix (Down+Act -> Up+Mix)
+            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+            cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.h_buf, m, flags)?
+
+            // 2. Attention or GDN block
+            match lw.attn {
+                .Gdn(g) => {
+                    cuda_ffi.Cuda.k_exl3_dense_decode(s, g.in_proj_qkv, engine.arena.x_buf, engine.arena.qkv_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                    cuda_ffi.Cuda.k_exl3_dense_decode(s, g.in_proj_z, engine.arena.x_buf, engine.arena.z_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                    let gdn_flags = if replay_ssm { flags | cuda_ffi.FLAG_REPLAY_SSM } else { flags }
+                    let ssm_p = engine.gdn_pool.ssm_ptr(slot, gdn_idx)
+                    let ssm_c = engine.gdn_pool.ssm_snap_ptr(slot, gdn_idx)
+                    let conv_p = engine.gdn_pool.conv_ptr(slot, gdn_idx)
+                    cuda_ffi.Cuda.k_gdn_decode_step(s, engine.arena.qkv_buf, engine.arena.z_buf, engine.arena.a_buf, engine.arena.b_buf, g.conv1d, g.a_log, g.dt_bias, g.norm, conv_p, ssm_p, ssm_c, engine.arena.attn_out, m, commit_len, eps, gdn_flags)?
+                    cuda_ffi.Cuda.k_exl3_dense_decode(s, g.out_proj, engine.arena.attn_out, engine.arena.x_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                    gdn_idx += 1u32
+                }
+                .Full(fa) => {
+                    cuda_ffi.Cuda.k_exl3_dense_decode(s, fa.q_proj, engine.arena.x_buf, engine.arena.qkv_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                    cuda_ffi.Cuda.k_exl3_dense_decode(s, fa.k_proj, engine.arena.x_buf, engine.arena.z_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                    cuda_ffi.Cuda.k_qk_norm_rope(s, engine.arena.qkv_buf, engine.arena.z_buf, fa.q_norm, fa.k_norm, engine.arena.pos_ids_dev, m, engine.model_config.num_attention_heads, engine.model_config.num_key_value_heads, engine.model_config.head_dim, engine.model_config.rotary_dim, engine.model_config.rope_theta, eps, flags)?
+                    let k_cache = engine.kv_pool.k_layers[attn_idx.to_u64()]
+                    let v_cache = engine.kv_pool.v_layers[attn_idx.to_u64()]
+                    let pt = engine.kv_pool.dev_page_tables[slot.to_u64()]
+                    cuda_ffi.Cuda.k_attn_decode_gqa(s, engine.arena.qkv_buf, cuda_ffi.DevPtr.null(), k_cache, v_cache, pt, engine.arena.attn_out, m, seq_len, engine.kv_pool.config.page_size, engine.model_config.num_attention_heads, engine.model_config.num_key_value_heads, engine.model_config.head_dim, attn_scale, flags | cuda_ffi.FLAG_CAUSAL)?
+                    cuda_ffi.Cuda.k_exl3_dense_decode(s, fa.o_proj, engine.arena.attn_out, engine.arena.x_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                    attn_idx += 1u32
+                }
+            }
+
+            // 3. MLP Hyper-Connection + Routed/Shared MoE
+            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+            cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.h_buf, m, flags)?
+            cuda_ffi.Cuda.k_moe_decode(s, lw.moe, engine.arena.x_buf, engine.arena.moe_out, engine.arena.moe_scratch, engine.arena.moe_scratch_bytes, m, flags)?
+
+            // 4. DFlash2 hidden-state tap capture at target layers [19, 23, 27, 31, 35]
+            if dflash_tap_slot(engine.dflash_tap_layers, lw.layer_idx) is .Some(ti) {
+                let tap_bytes = m.to_u64() * engine.arena.tap_row_stride_bytes
+                cuda_ffi.Cuda.memcpy_dtod_async(engine.arena.dflash_taps[ti], engine.arena.moe_out, tap_bytes, s)?
+            }
+        } catch {
+            e => fail from_cuda(move e)
+        }
+    }
+
+    // 5. Final HC mixer + certified 4-bit shadow LM-head screen + exact EXL3 8-bit rescore
+    try {
+        cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+        cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, cuda_ffi.DevPtr.null(), m, flags)?
+        cuda_ffi.Cuda.k_head_screen_and_rescore(s, engine.model_weights.head_screen, engine.arena.x_buf, engine.arena.out_tokens_dev, engine.arena.out_scores_dev, cuda_ffi.DevPtr.null(), engine.arena.head_scratch, m, flags)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+}
+
+/// Chunked prefill for `tokens` into `slot`. Uses GDN WY scan on linear layers and union4 on full-attention layers.
+pub fn Qwen4Engine.prefill_chunk(mut engine: Qwen4Engine, slot: u32, tokens: [u32]) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
+    if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+    if tokens.is_empty() { fail Error.InvalidArgument { msg: "empty prefill chunk" } }
+    let t = tokens.len().to_u32()
+    if t > engine.config.max_prefill_chunk {
+        fail Error.InvalidArgument { msg: "chunk exceeds max_prefill_chunk" }
+    }
+    let start_pos = engine.kv_pool.slot_seq_lens[slot.to_u64()]
+    let end_pos = start_pos + t
+    engine.kv_pool.ensure_capacity(slot, end_pos, engine.stream)?
+
+    // Pack tokens & positions on host and upload
+    let tok_bytes = std.bytes.Bytes.with_capacity(tokens.len() * 4u64)
+    let pos_bytes = std.bytes.Bytes.with_capacity(tokens.len() * 4u64)
+    for i in 0u64..tokens.len() {
+        tok_bytes.push_u32_le(tokens[i])
+        pos_bytes.push_u32_le(start_pos + i.to_u32())
+    }
+    let s = engine.stream
+    let flags = cuda_ffi.FLAG_EVICT_FIRST | cuda_ffi.FLAG_CAUSAL
+    let d = engine.model_config.hidden_size
+    let eps = engine.model_config.rms_norm_eps
+
+    try {
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.token_ids_dev, tok_bytes.view_of(), s)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.pos_ids_dev, pos_bytes.view_of(), s)?
+        cuda_ffi.Cuda.k_embed_gather(s, engine.model_weights.embed_tokens, engine.arena.token_ids_dev, engine.arena.h_buf, t, d, engine.model_config.vocab_size, flags)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+
+    let gdn_idx: u32 = 0u32
+    let attn_idx: u32 = 0u32
+    for l in 0u64..engine.model_weights.layers.len() {
+        let lw = engine.model_weights.layers[l]
+        try {
+            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, t, flags)?
+            cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.h_buf, t, flags)?
+            match lw.attn {
+                .Gdn(g) => {
+                    cuda_ffi.Cuda.k_gdn_wy_prefill(s, engine.arena.qkv_buf, engine.arena.z_buf, engine.arena.a_buf, engine.arena.b_buf, g.conv1d, g.a_log, g.dt_bias, g.norm, cuda_ffi.DevPtr.null(), engine.gdn_pool.conv_ptr(slot, gdn_idx), engine.gdn_pool.ssm_ptr(slot, gdn_idx), engine.arena.attn_out, cuda_ffi.DevPtr.null(), cuda_ffi.DevPtr.null(), engine.arena.gdn_wy_ws, t, eps, flags)?
+                    gdn_idx += 1u32
+                }
+                .Full(_) => {
+                    let k_cache = engine.kv_pool.k_layers[attn_idx.to_u64()]
+                    let v_cache = engine.kv_pool.v_layers[attn_idx.to_u64()]
+                    cuda_ffi.Cuda.k_attn_prefill_union4(s, engine.arena.qkv_buf, cuda_ffi.DevPtr.null(), k_cache, v_cache, cuda_ffi.DevPtr.null(), engine.arena.attn_out, t, end_pos, start_pos, engine.model_config.num_attention_heads, engine.model_config.num_key_value_heads, engine.model_config.head_dim, 0.0625f32, flags)?
+                    attn_idx += 1u32
+                }
+            }
+            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, t, flags)?
+            cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.h_buf, t, flags)?
+            cuda_ffi.Cuda.k_moe_decode(s, lw.moe, engine.arena.x_buf, engine.arena.moe_out, engine.arena.moe_scratch, engine.arena.moe_scratch_bytes, t, flags)?
+        } catch {
+            e => fail from_cuda(move e)
+        }
+    }
+
+    // Score last token of prefill chunk
+    let last_x = engine.arena.x_buf.offset((t - 1u32).to_u64() * d.to_u64() * 2u64)
+    try {
+        cuda_ffi.Cuda.k_head_screen_and_rescore(s, engine.model_weights.head_screen, last_x, engine.arena.out_tokens_dev, engine.arena.out_scores_dev, cuda_ffi.DevPtr.null(), engine.arena.head_scratch, 1u32, flags)?
+        cuda_ffi.Cuda.memcpy_dtoh_async(mut engine.host_out_scratch[0u64..4u64], engine.arena.out_tokens_dev, s)?
+        cuda_ffi.Cuda.stream_sync(s)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+    engine.kv_pool.slot_seq_lens[slot.to_u64()] = end_pos
+    unpack_u32_le(engine.host_out_scratch, 0u64)
+}
+
+/// Captures and caches the CUDA Graph for decode/verify width `m` (if enabled and not yet captured).
+pub fn Qwen4Engine.ensure_graph_captured(mut engine: Qwen4Engine, slot: u32, m: u32, replay_ssm: bool) -> Option<u64> needs { cuda_ffi.Cuda } fails { Error } {
+    if !engine.config.enable_cuda_graph { return .None }
+    let .Some(b) = engine.graphs.bucket_index(m) else { return .None }
+    if engine.graphs.handles[b] != 0u64 { return .Some(b) }
+
+    let seq_len = engine.kv_pool.slot_seq_lens[slot.to_u64()] + m
+    try {
+        cuda_ffi.Cuda.graph_begin_capture(engine.stream)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+    engine.enqueue_forward_decode(slot, m, seq_len, m, replay_ssm)?
+    let gexec = try {
+        let gh = cuda_ffi.Cuda.graph_end_capture(engine.stream)?
+        let ex = cuda_ffi.Cuda.graph_instantiate(gh)?
+        cuda_ffi.Cuda.graph_destroy(gh)?
+        ex
+    } catch {
+        e => fail from_cuda(move e)
+    }
+    engine.graphs.handles[b] = gexec.raw
+    engine.graphs.captured_count += 1u64
+    .Some(b)
+}
+
+/// Zero-alloc single-token decode step once the `M=1` CUDA Graph is captured and page capacity is reserved.
+@budget(max_heap_allocs: 0)
+pub fn Qwen4Engine.decode_step_graphed(mut engine: Qwen4Engine, slot: u32, token_id: u32) -> u32 needs { cuda_ffi.Cuda } fails { cuda_ffi.CudaError } {
+    let pos = engine.kv_pool.slot_seq_lens[slot.to_u64()]
+    pack_u32_le(mut engine.host_i32_scratch, 0u64, token_id)
+    pack_u32_le(mut engine.host_i32_scratch, 1u64, pos)
+    cuda_ffi.Cuda.memcpy_htod_async(engine.arena.token_ids_dev, engine.host_i32_scratch[0u64..4u64], engine.stream)?
+    cuda_ffi.Cuda.memcpy_htod_async(engine.arena.pos_ids_dev, engine.host_i32_scratch[4u64..8u64], engine.stream)?
+    let _ = engine.graphs.launch_cached(0u64, engine.stream)?
+    cuda_ffi.Cuda.memcpy_dtoh_async(mut engine.host_out_scratch[0u64..4u64], engine.arena.out_tokens_dev, engine.stream)?
+    cuda_ffi.Cuda.stream_sync(engine.stream)?
+    engine.kv_pool.slot_seq_lens[slot.to_u64()] = pos + 1u32
+    unpack_u32_le(engine.host_out_scratch, 0u64)
+}
+
+/// Full single-token decode step (ensures KV pages & graph capture, then runs the zero-alloc graphed replay).
+pub fn Qwen4Engine.decode_step(mut engine: Qwen4Engine, slot: u32, token_id: u32) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
+    if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+    let next_len = engine.kv_pool.slot_seq_lens[slot.to_u64()] + 1u32
+    engine.kv_pool.ensure_capacity(slot, next_len, engine.stream)?
+    if engine.ensure_graph_captured(slot, 1u32, false)? is .Some(_) {
+        return try { engine.decode_step_graphed(slot, token_id)? } catch { e => fail from_cuda(move e) }
+    }
+    let pos = next_len - 1u32
+    pack_u32_le(mut engine.host_i32_scratch, 0u64, token_id)
+    pack_u32_le(mut engine.host_i32_scratch, 1u64, pos)
+    try {
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.token_ids_dev, engine.host_i32_scratch[0u64..4u64], engine.stream)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.pos_ids_dev, engine.host_i32_scratch[4u64..8u64], engine.stream)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+    engine.enqueue_forward_decode(slot, 1u32, next_len, 1u32, false)?
+    try {
+        cuda_ffi.Cuda.memcpy_dtoh_async(mut engine.host_out_scratch[0u64..4u64], engine.arena.out_tokens_dev, engine.stream)?
+        cuda_ffi.Cuda.stream_sync(engine.stream)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+    engine.kv_pool.slot_seq_lens[slot.to_u64()] = next_len
+    unpack_u32_le(engine.host_out_scratch, 0u64)
+}
+
+/// Multi-row speculative verification (`[anchor_token, draft_tokens...]`, total `M <= 16`).
+/// Snapshots 30-layer GDN state (`ReplaySSM`), runs one batched verify pass, and writes `M` target argmax
+/// tokens into `out_argmax[0..M]`. Caller then calls `commit_gdn(slot, accepted)` or `rollback_gdn(slot)`.
+pub fn Qwen4Engine.verify_drafts(
+    mut engine: Qwen4Engine,
+    slot: u32,
+    anchor_token: u32,
+    draft_tokens: [u32],
+    mut out_argmax: [u32],
+) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
+    if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+    let m = (1u64 + draft_tokens.len()).to_u32()
+    if m > engine.config.max_decode_rows || out_argmax.len() < m.to_u64() {
+        fail Error.InvalidArgument { msg: "verify window exceeds max_decode_rows or out_argmax capacity" }
+    }
+    let base_pos = engine.kv_pool.slot_seq_lens[slot.to_u64()]
+    let end_pos = base_pos + m
+    engine.kv_pool.ensure_capacity(slot, end_pos, engine.stream)?
+    engine.gdn_pool.snapshot_slot(slot, engine.stream)?
+
+    pack_u32_le(mut engine.host_i32_scratch, 0u64, anchor_token)
+    for i in 0u64..draft_tokens.len() {
+        pack_u32_le(mut engine.host_i32_scratch, i + 1u64, draft_tokens[i])
+    }
+    let pos_buf = [0u8; 64]
+    for i in 0u64..m.to_u64() {
+        pack_u32_le(mut pos_buf, i, base_pos + i.to_u32())
+    }
+    let byte_len = m.to_u64() * 4u64
+
+    try {
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.token_ids_dev, engine.host_i32_scratch[0u64..byte_len], engine.stream)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.pos_ids_dev, pos_buf[0u64..byte_len], engine.stream)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+
+    if engine.ensure_graph_captured(slot, m, true)? is .Some(b) {
+        try { let _ = engine.graphs.launch_cached(b, engine.stream)? } catch { e => fail from_cuda(move e) }
+    } else {
+        engine.enqueue_forward_decode(slot, m, end_pos, m, true)?
+    }
+
+    try {
+        cuda_ffi.Cuda.memcpy_dtoh_async(mut engine.host_out_scratch[0u64..byte_len], engine.arena.out_tokens_dev, engine.stream)?
+        cuda_ffi.Cuda.stream_sync(engine.stream)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+    for i in 0u64..m.to_u64() {
+        out_argmax[i] = unpack_u32_le(engine.host_out_scratch, i)
+    }
+    m
+}
+
+/// Commits `accepted_len` verified tokens for `slot` after `verify_drafts`.
+pub fn Qwen4Engine.commit_gdn(mut engine: Qwen4Engine, slot: u32, accepted_len: u32) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    engine.gdn_pool.commit_slot(slot, engine.stream)?
+    engine.kv_pool.slot_seq_lens[slot.to_u64()] += accepted_len
+}
+
+/// Rolls back `slot`'s 30-layer GDN state to the pre-verify snapshot.
+pub fn Qwen4Engine.rollback_gdn(mut engine: Qwen4Engine, slot: u32) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    engine.gdn_pool.rollback_slot(slot, engine.stream)?
+}
+
+/// Device pointer to captured DFlash2 target hidden-state tap `tap_idx in 0..5` (layers `[19, 23, 27, 31, 35]`).
+pub fn Qwen4Engine.dflash_tap_ptr(engine: Qwen4Engine, tap_idx: u32) -> cuda_ffi.DevPtr fails { Error } {
+    if tap_idx >= DFLASH_TAP_COUNT {
+        fail Error.InvalidArgument { msg: "dflash tap index out of range 0..5" }
+    }
+    engine.arena.dflash_taps[tap_idx.to_u64()]
+}
+
+pub fn Qwen4Engine.free_all(move engine: Qwen4Engine) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    engine.graphs.destroy_all()?
+    ScratchArena.free_all(move engine.arena)?
+    GdnStatePool.free_all(move engine.gdn_pool)?
+    PagedKvPool.free_all(move engine.kv_pool)?
+    try { weights.Qwen4Weights.free_all(move engine.model_weights)? } catch { e => fail from_weights(move e) }
+    if engine.ple_table is .Some(tbl) {
+        try { weights.PleNgramTable.close(move tbl)? } catch { e => fail from_weights(move e) }
+    }
+    try { cuda_ffi.Cuda.stream_destroy(engine.stream)? } catch { e => fail from_cuda(move e) }
+}

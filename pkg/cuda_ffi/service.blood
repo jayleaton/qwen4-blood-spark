@@ -1,0 +1,545 @@
+/// `Cuda` service contract, `Live` GPU provider, `Mock` CPU provider, and linear resource handles.
+namespace cuda_ffi
+
+pub service Cuda {
+    fn init(device_ordinal: i32) -> () fails { CudaError }
+    fn device_info() -> DeviceInfo fails { CudaError }
+
+    fn mem_alloc(bytes: u64) -> DevPtr fails { CudaError }
+    fn mem_free(ptr: DevPtr) -> () fails { CudaError }
+    fn memcpy_htod_sync(dst: DevPtr, src: [u8]) -> () fails { CudaError }
+    fn memcpy_htod_async(dst: DevPtr, src: [u8], stream: StreamHandle) -> () fails { CudaError }
+    fn memcpy_htod_raw_async(dst: DevPtr, host_ptr: u64, len: u64, stream: StreamHandle) -> () fails { CudaError }
+    fn memcpy_dtoh_sync(mut dst: [u8], src: DevPtr) -> () fails { CudaError }
+    fn memcpy_dtoh_async(mut dst: [u8], src: DevPtr, stream: StreamHandle) -> () fails { CudaError }
+    fn memcpy_dtod_async(dst: DevPtr, src: DevPtr, len: u64, stream: StreamHandle) -> () fails { CudaError }
+    fn memset_async(dst: DevPtr, val: u8, len: u64, stream: StreamHandle) -> () fails { CudaError }
+
+    fn stream_create() -> StreamHandle fails { CudaError }
+    fn stream_destroy(stream: StreamHandle) -> () fails { CudaError }
+    fn stream_sync(stream: StreamHandle) -> () fails { CudaError }
+
+    fn event_create(timing: bool) -> EventHandle fails { CudaError }
+    fn event_destroy(ev: EventHandle) -> () fails { CudaError }
+    fn event_record(ev: EventHandle, stream: StreamHandle) -> () fails { CudaError }
+    fn event_elapsed_ms(start_ev: EventHandle, end_ev: EventHandle) -> f32 fails { CudaError }
+
+    fn graph_begin_capture(stream: StreamHandle) -> () fails { CudaError }
+    fn graph_end_capture(stream: StreamHandle) -> GraphHandle fails { CudaError }
+    fn graph_instantiate(graph: GraphHandle) -> GraphExecHandle fails { CudaError }
+    fn graph_launch(exec: GraphExecHandle, stream: StreamHandle) -> () fails { CudaError }
+    fn graph_exec_destroy(exec: GraphExecHandle) -> () fails { CudaError }
+    fn graph_destroy(graph: GraphHandle) -> () fails { CudaError }
+
+    fn module_load_data(image: [u8]) -> ModuleHandle fails { CudaError }
+    fn module_unload(mod_h: ModuleHandle) -> () fails { CudaError }
+    fn module_get_func(mod_h: ModuleHandle, name: str) -> FunctionHandle fails { CudaError }
+    fn launch_u64_ex(
+        fn_h: FunctionHandle,
+        gx: u32, gy: u32, gz: u32,
+        bx: u32, by: u32, bz: u32,
+        smem_bytes: u32,
+        stream: StreamHandle,
+        enable_pdl: bool,
+        args: [u64],
+    ) -> () fails { CudaError }
+
+    fn host_mmap_ro(path: str) -> HostMapHandle fails { CudaError }
+    fn host_munmap(h: HostMapHandle) -> () fails { CudaError }
+    fn host_read_slice(h: HostMapHandle, offset: u64, mut dst: [u8]) -> () fails { CudaError }
+    fn prewarm_mmap(h: HostMapHandle, threads: u32) -> u64 fails { CudaError }
+    fn host_register(h: HostMapHandle) -> DevPtr fails { CudaError }
+    fn host_unregister(h: HostMapHandle) -> () fails { CudaError }
+    fn drop_page_cache(path: str) -> () fails { CudaError }
+    fn host_f16_to_mxfp8_tiled(
+        host_f16_a: u64, rows_a: u32,
+        host_f16_b: u64, rows_b: u32,
+        k: u32, dst_fp8: DevPtr, dst_sc: DevPtr, stream: StreamHandle,
+    ) -> () fails { CudaError }
+
+    // Lane 2 libq4_kernels.so (ABI v1) entrypoints
+    fn load_kernels(so_path: str) -> i32 fails { CudaError }
+    fn k_workspace_query(max_decode_rows: i32, max_prefill_rows: i32) -> WorkspaceReq fails { CudaError }
+    fn k_build_head_screen(stream: StreamHandle, exact_head: Exl3MatDesc, dst_screen: HeadScreenDesc) -> () fails { CudaError }
+    fn k_embed_gather(stream: StreamHandle, embed_bf16: DevPtr, token_ids_i32: DevPtr, out_bf16: DevPtr, m: u32, hidden_size: u32, vocab_size: u32, flags: u32) -> () fails { CudaError }
+    fn k_rmsnorm(stream: StreamHandle, x: DevPtr, w: DevPtr, y: DevPtr, m: u32, d: u32, w_dtype: i32, eps: f32, flags: u32) -> () fails { CudaError }
+    fn k_qk_norm_rope(stream: StreamHandle, q: DevPtr, k: DevPtr, q_norm_w: DevPtr, k_norm_w: DevPtr, positions: DevPtr, m: u32, nq: u32, nkv: u32, hd: u32, rope_dim: u32, rope_theta: f32, eps: f32, flags: u32) -> () fails { CudaError }
+    fn k_hc_down_act(stream: StreamHandle, h_in: DevPtr, w: HcWeightsDesc, act_out: DevPtr, inj_out: DevPtr, split_part: DevPtr, counters: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
+    fn k_hc_up_mix(stream: StreamHandle, h_in: DevPtr, w: HcWeightsDesc, act_in: DevPtr, inj_in: DevPtr, x_out: DevPtr, h_out: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
+    fn k_exl3_dense_decode(stream: StreamHandle, w: Exl3MatDesc, x_bf16: DevPtr, y_bf16: DevPtr, split_z: DevPtr, counters: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
+    fn k_exl3_dequant_to_mxfp8(stream: StreamHandle, w: Exl3MatDesc, dst: Mxfp8MatDesc, flags: u32) -> () fails { CudaError }
+    fn k_mxfp8_quantize(stream: StreamHandle, x_bf16: DevPtr, suh_opt: DevPtr, x_fp8: DevPtr, x_sc: DevPtr, m: u32, k: u32, apply_fwht: bool, flags: u32) -> () fails { CudaError }
+    fn k_mxfp8_gemm_prefill(stream: StreamHandle, a_fp8: DevPtr, a_sc: DevPtr, w: Mxfp8MatDesc, y_bf16: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
+    fn k_gdn_decode_step(stream: StreamHandle, qkv: DevPtr, z: DevPtr, a_proj: DevPtr, b_proj: DevPtr, conv_w: DevPtr, a_log: DevPtr, dt_bias: DevPtr, norm_w: DevPtr, conv_state: DevPtr, ssm_state: DevPtr, ssm_commit: DevPtr, y_out: DevPtr, m: u32, commit_len: u32, eps: f32, flags: u32) -> () fails { CudaError }
+    fn k_gdn_wy_prefill(stream: StreamHandle, qkv: DevPtr, z: DevPtr, a_proj: DevPtr, b_proj: DevPtr, conv_w: DevPtr, a_log: DevPtr, dt_bias: DevPtr, norm_w: DevPtr, suh_o: DevPtr, conv_state: DevPtr, ssm_state: DevPtr, y_out: DevPtr, mx_fp8: DevPtr, mx_sc: DevPtr, workspace: DevPtr, t: u32, eps: f32, flags: u32) -> () fails { CudaError }
+    fn k_attn_decode_gqa(stream: StreamHandle, q: DevPtr, q_gate: DevPtr, k_cache: DevPtr, v_cache: DevPtr, page_table: DevPtr, y_out: DevPtr, m: u32, seq_len: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, scale: f32, flags: u32) -> () fails { CudaError }
+    fn k_attn_prefill_union4(stream: StreamHandle, q: DevPtr, q_gate: DevPtr, k: DevPtr, v: DevPtr, block_mask: DevPtr, y_out: DevPtr, t: u32, s: u32, q_offset: u32, nq: u32, nkv: u32, hd: u32, scale: f32, flags: u32) -> () fails { CudaError }
+    fn k_moe_decode(stream: StreamHandle, w: MoeWeightsDesc, x_bf16: DevPtr, y_bf16: DevPtr, scratch: DevPtr, scratch_bytes: u64, m: u32, flags: u32) -> () fails { CudaError }
+    fn k_head_screen_and_rescore(stream: StreamHandle, head: HeadScreenDesc, x_bf16: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, logits_opt: DevPtr, head_scratch: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
+    fn k_argmax_bf16(stream: StreamHandle, logits_bf16: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, m: u32, v: u32, flags: u32) -> () fails { CudaError }
+}
+
+priv fn check_drv(rc: i32, op: str) -> () fails { CudaError } {
+    if rc == 0i32 { return }
+    if rc == -1i32 { fail CudaError.NotAvailable }
+    fail CudaError.DriverError { code: rc, op: op.clone() }
+}
+
+priv fn check_kern(rc: i32, op: str) -> () fails { CudaError } {
+    if rc == 0i32 { return }
+    fail CudaError.KernelError { code: rc, op: op.clone() }
+}
+
+/// Real GPU provider backed by `libcuda.so.1` and `libq4_kernels.so` (ABI v1).
+pub layer Live: Cuda needs { Sys } {
+    fn init(device_ordinal: i32) -> () fails { CudaError } {
+        check_drv(Sys.init(device_ordinal), "cuInit")?
+    }
+
+    fn device_info() -> DeviceInfo fails { CudaError } {
+        let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+        let nlen: u64 = 0u64
+        let sm_maj: i32 = 0i32
+        let sm_min: i32 = 0i32
+        let sm_cnt: i32 = 0i32
+        let free_m: u64 = 0u64
+        let tot_m: u64 = 0u64
+        let rc = Sys.device_info(mut buf.items.slice_mut(0u64, 256u64), mut nlen, mut sm_maj, mut sm_min, mut sm_cnt, mut free_m, mut tot_m)
+        check_drv(rc, "cuDeviceInfo")?
+        let clamped = if nlen > 256u64 { 256u64 } else { nlen }
+        let name = try { std.text.from_utf8_slice(buf.view_of()[0u64..clamped])? } catch { std.Malformed { .. } => "unknown" }
+        DeviceInfo { name, sm_major: sm_maj, sm_minor: sm_min, sm_count: sm_cnt, free_mem: free_m, total_mem: tot_m }
+    }
+
+    fn mem_alloc(bytes: u64) -> DevPtr fails { CudaError } {
+        let ptr: u64 = 0u64
+        let rc = Sys.mem_alloc(bytes, mut ptr)
+        if rc == 2i32 { fail CudaError.OutOfMemory { requested: bytes } }
+        check_drv(rc, "cuMemAlloc")?
+        DevPtr { raw: ptr }
+    }
+
+    fn mem_free(ptr: DevPtr) -> () fails { CudaError } {
+        check_drv(Sys.mem_free(ptr.raw), "cuMemFree")?
+    }
+
+    fn memcpy_htod_sync(dst: DevPtr, src: [u8]) -> () fails { CudaError } {
+        check_drv(Sys.memcpy_htod_sync(dst.raw, src), "cuMemcpyHtoD")?
+    }
+
+    fn memcpy_htod_async(dst: DevPtr, src: [u8], stream: StreamHandle) -> () fails { CudaError } {
+        check_drv(Sys.memcpy_htod_async(dst.raw, src, stream.raw), "cuMemcpyHtoDAsync")?
+    }
+
+    fn memcpy_htod_raw_async(dst: DevPtr, host_ptr: u64, len: u64, stream: StreamHandle) -> () fails { CudaError } {
+        check_drv(Sys.memcpy_htod_raw_async(dst.raw, host_ptr, len, stream.raw), "cuMemcpyHtoDRawAsync")?
+    }
+
+    fn memcpy_dtoh_sync(mut dst: [u8], src: DevPtr) -> () fails { CudaError } {
+        check_drv(Sys.memcpy_dtoh_sync(mut dst, src.raw), "cuMemcpyDtoH")?
+    }
+
+    fn memcpy_dtoh_async(mut dst: [u8], src: DevPtr, stream: StreamHandle) -> () fails { CudaError } {
+        check_drv(Sys.memcpy_dtoh_async(mut dst, src.raw, stream.raw), "cuMemcpyDtoHAsync")?
+    }
+
+    fn memcpy_dtod_async(dst: DevPtr, src: DevPtr, len: u64, stream: StreamHandle) -> () fails { CudaError } {
+        check_drv(Sys.memcpy_dtod_async(dst.raw, src.raw, len, stream.raw), "cuMemcpyDtoDAsync")?
+    }
+
+    fn memset_async(dst: DevPtr, val: u8, len: u64, stream: StreamHandle) -> () fails { CudaError } {
+        check_drv(Sys.memset_async(dst.raw, val, len, stream.raw), "cuMemsetD8Async")?
+    }
+
+    fn stream_create() -> StreamHandle fails { CudaError } {
+        let s: u64 = 0u64
+        check_drv(Sys.stream_create(mut s), "cuStreamCreate")?
+        StreamHandle { raw: s }
+    }
+
+    fn stream_destroy(stream: StreamHandle) -> () fails { CudaError } {
+        check_drv(Sys.stream_destroy(stream.raw), "cuStreamDestroy")?
+    }
+
+    fn stream_sync(stream: StreamHandle) -> () fails { CudaError } {
+        check_drv(Sys.stream_sync(stream.raw), "cuStreamSynchronize")?
+    }
+
+    fn event_create(timing: bool) -> EventHandle fails { CudaError } {
+        let ev: u64 = 0u64
+        let t: u32 = if timing { 1u32 } else { 0u32 }
+        check_drv(Sys.event_create(t, mut ev), "cuEventCreate")?
+        EventHandle { raw: ev }
+    }
+
+    fn event_destroy(ev: EventHandle) -> () fails { CudaError } {
+        check_drv(Sys.event_destroy(ev.raw), "cuEventDestroy")?
+    }
+
+    fn event_record(ev: EventHandle, stream: StreamHandle) -> () fails { CudaError } {
+        check_drv(Sys.event_record(ev.raw, stream.raw), "cuEventRecord")?
+    }
+
+    fn event_elapsed_ms(start_ev: EventHandle, end_ev: EventHandle) -> f32 fails { CudaError } {
+        let ms: f32 = 0.0f32
+        check_drv(Sys.event_elapsed_ms(start_ev.raw, end_ev.raw, mut ms), "cuEventElapsedTime")?
+        ms
+    }
+
+    fn graph_begin_capture(stream: StreamHandle) -> () fails { CudaError } {
+        check_drv(Sys.graph_begin_capture(stream.raw), "cuStreamBeginCapture")?
+    }
+
+    fn graph_end_capture(stream: StreamHandle) -> GraphHandle fails { CudaError } {
+        let g: u64 = 0u64
+        check_drv(Sys.graph_end_capture(stream.raw, mut g), "cuStreamEndCapture")?
+        GraphHandle { raw: g }
+    }
+
+    fn graph_instantiate(graph: GraphHandle) -> GraphExecHandle fails { CudaError } {
+        let ex: u64 = 0u64
+        check_drv(Sys.graph_instantiate(graph.raw, mut ex), "cuGraphInstantiate")?
+        GraphExecHandle { raw: ex }
+    }
+
+    fn graph_launch(exec: GraphExecHandle, stream: StreamHandle) -> () fails { CudaError } {
+        check_drv(Sys.graph_launch(exec.raw, stream.raw), "cuGraphLaunch")?
+    }
+
+    fn graph_exec_destroy(exec: GraphExecHandle) -> () fails { CudaError } {
+        check_drv(Sys.graph_exec_destroy(exec.raw), "cuGraphExecDestroy")?
+    }
+
+    fn graph_destroy(graph: GraphHandle) -> () fails { CudaError } {
+        check_drv(Sys.graph_destroy(graph.raw), "cuGraphDestroy")?
+    }
+
+    fn module_load_data(image: [u8]) -> ModuleHandle fails { CudaError } {
+        let m: u64 = 0u64
+        check_drv(Sys.module_load_data(image, mut m), "cuModuleLoadData")?
+        ModuleHandle { raw: m }
+    }
+
+    fn module_unload(mod_h: ModuleHandle) -> () fails { CudaError } {
+        check_drv(Sys.module_unload(mod_h.raw), "cuModuleUnload")?
+    }
+
+    fn module_get_func(mod_h: ModuleHandle, name: str) -> FunctionHandle fails { CudaError } {
+        let f: u64 = 0u64
+        check_drv(Sys.module_get_func(mod_h.raw, std.bytes.of_str(name), mut f), "cuModuleGetFunction")?
+        FunctionHandle { raw: f }
+    }
+
+    fn launch_u64_ex(
+        fn_h: FunctionHandle,
+        gx: u32, gy: u32, gz: u32,
+        bx: u32, by: u32, bz: u32,
+        smem_bytes: u32,
+        stream: StreamHandle,
+        enable_pdl: bool,
+        args: [u64],
+    ) -> () fails { CudaError } {
+        let pdl: u32 = if enable_pdl { 1u32 } else { 0u32 }
+        check_drv(Sys.launch_u64_ex(fn_h.raw, gx, gy, gz, bx, by, bz, smem_bytes, stream.raw, pdl, args), "cuLaunchKernelEx")?
+    }
+
+    fn host_mmap_ro(path: str) -> HostMapHandle fails { CudaError } {
+        let p: u64 = 0u64
+        let n: u64 = 0u64
+        check_drv(Sys.host_mmap_ro(std.bytes.of_str(path), mut p, mut n), "mmap_ro")?
+        HostMapHandle { ptr: p, len: n }
+    }
+
+    fn host_munmap(h: HostMapHandle) -> () fails { CudaError } {
+        check_drv(Sys.host_munmap(h.ptr, h.len), "munmap")?
+    }
+
+    fn host_read_slice(h: HostMapHandle, offset: u64, mut dst: [u8]) -> () fails { CudaError } {
+        check_drv(Sys.host_read_slice(h.ptr, h.len, offset, mut dst), "host_read_slice")?
+    }
+
+    fn prewarm_mmap(h: HostMapHandle, threads: u32) -> u64 fails { CudaError } {
+        let csum: u64 = 0u64
+        check_drv(Sys.prewarm_mmap(h.ptr, h.len, threads, mut csum), "prewarm_mmap")?
+        csum
+    }
+
+    fn host_register(h: HostMapHandle) -> DevPtr fails { CudaError } {
+        let dp: u64 = 0u64
+        check_drv(Sys.host_register(h.ptr, h.len, mut dp), "cuMemHostRegister")?
+        DevPtr { raw: dp }
+    }
+
+    fn host_unregister(h: HostMapHandle) -> () fails { CudaError } {
+        check_drv(Sys.host_unregister(h.ptr), "cuMemHostUnregister")?
+    }
+
+    fn drop_page_cache(path: str) -> () fails { CudaError } {
+        check_drv(Sys.drop_page_cache(std.bytes.of_str(path)), "drop_page_cache")?
+    }
+
+    fn host_f16_to_mxfp8_tiled(
+        host_f16_a: u64, rows_a: u32,
+        host_f16_b: u64, rows_b: u32,
+        k: u32, dst_fp8: DevPtr, dst_sc: DevPtr, stream: StreamHandle,
+    ) -> () fails { CudaError } {
+        check_drv(Sys.host_f16_to_mxfp8_tiled(host_f16_a, rows_a, host_f16_b, rows_b, k, dst_fp8.raw, dst_sc.raw, stream.raw), "host_f16_to_mxfp8_tiled")?
+    }
+
+    fn load_kernels(so_path: str) -> i32 fails { CudaError } {
+        let ver: i32 = 0i32
+        check_drv(Sys.load_kernels(std.bytes.of_str(so_path), mut ver), "load_kernels")?
+        ver
+    }
+
+    fn k_workspace_query(max_decode_rows: i32, max_prefill_rows: i32) -> WorkspaceReq fails { CudaError } {
+        let req = WorkspaceReq { scratch_bytes: 0u64, mxfp8_act_bytes: 0u64, head_screen_bytes: 0u64, gdn_wy_bytes: 0u64, total_bytes: 0u64 }
+        check_kern(Sys.k_workspace_query(max_decode_rows, max_prefill_rows, mut req), "q4_workspace_query")?
+        req
+    }
+
+    fn k_build_head_screen(stream: StreamHandle, exact_head: Exl3MatDesc, dst_screen: HeadScreenDesc) -> () fails { CudaError } {
+        check_kern(Sys.k_build_head_screen(stream.raw, exact_head, dst_screen), "q4_head_build_shadow_from_exl3")?
+    }
+
+    fn k_embed_gather(stream: StreamHandle, embed_bf16: DevPtr, token_ids_i32: DevPtr, out_bf16: DevPtr, m: u32, hidden_size: u32, vocab_size: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_embed_gather(stream.raw, embed_bf16.raw, token_ids_i32.raw, out_bf16.raw, m, hidden_size, vocab_size, flags), "q4_embed_gather")?
+    }
+
+    fn k_rmsnorm(stream: StreamHandle, x: DevPtr, w: DevPtr, y: DevPtr, m: u32, d: u32, w_dtype: i32, eps: f32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_rmsnorm(stream.raw, x.raw, w.raw, y.raw, m, d, w_dtype, eps, flags), "q4_rmsnorm")?
+    }
+
+    fn k_qk_norm_rope(stream: StreamHandle, q: DevPtr, k: DevPtr, q_norm_w: DevPtr, k_norm_w: DevPtr, positions: DevPtr, m: u32, nq: u32, nkv: u32, hd: u32, rope_dim: u32, rope_theta: f32, eps: f32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_qk_norm_rope(stream.raw, q.raw, k.raw, q_norm_w.raw, k_norm_w.raw, positions.raw, m, nq, nkv, hd, rope_dim, rope_theta, eps, flags), "q4_qk_norm_rope")?
+    }
+
+    fn k_hc_down_act(stream: StreamHandle, h_in: DevPtr, w: HcWeightsDesc, act_out: DevPtr, inj_out: DevPtr, split_part: DevPtr, counters: DevPtr, m: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_hc_down_act(stream.raw, h_in.raw, w, act_out.raw, inj_out.raw, split_part.raw, counters.raw, m, flags), "q4_hc_mxfp8_down_act")?
+    }
+
+    fn k_hc_up_mix(stream: StreamHandle, h_in: DevPtr, w: HcWeightsDesc, act_in: DevPtr, inj_in: DevPtr, x_out: DevPtr, h_out: DevPtr, m: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_hc_up_mix(stream.raw, h_in.raw, w, act_in.raw, inj_in.raw, x_out.raw, h_out.raw, m, flags), "q4_hc_mxfp8_up_mix")?
+    }
+
+    fn k_exl3_dense_decode(stream: StreamHandle, w: Exl3MatDesc, x_bf16: DevPtr, y_bf16: DevPtr, split_z: DevPtr, counters: DevPtr, m: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_exl3_dense_decode(stream.raw, w, x_bf16.raw, y_bf16.raw, split_z.raw, counters.raw, m, flags), "q4_exl3_dense_decode")?
+    }
+
+    fn k_exl3_dequant_to_mxfp8(stream: StreamHandle, w: Exl3MatDesc, dst: Mxfp8MatDesc, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_exl3_dequant_to_mxfp8(stream.raw, w, dst, flags), "q4_exl3_dequant_to_mxfp8")?
+    }
+
+    fn k_mxfp8_quantize(stream: StreamHandle, x_bf16: DevPtr, suh_opt: DevPtr, x_fp8: DevPtr, x_sc: DevPtr, m: u32, k: u32, apply_fwht: bool, flags: u32) -> () fails { CudaError } {
+        let fw: u32 = if apply_fwht { 1u32 } else { 0u32 }
+        check_kern(Sys.k_mxfp8_quantize(stream.raw, x_bf16.raw, suh_opt.raw, x_fp8.raw, x_sc.raw, m, k, fw, flags), "q4_mxfp8_quantize")?
+    }
+
+    fn k_mxfp8_gemm_prefill(stream: StreamHandle, a_fp8: DevPtr, a_sc: DevPtr, w: Mxfp8MatDesc, y_bf16: DevPtr, m: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_mxfp8_gemm_prefill(stream.raw, a_fp8.raw, a_sc.raw, w, y_bf16.raw, m, flags), "q4_mxfp8_gemm_prefill")?
+    }
+
+    fn k_gdn_decode_step(stream: StreamHandle, qkv: DevPtr, z: DevPtr, a_proj: DevPtr, b_proj: DevPtr, conv_w: DevPtr, a_log: DevPtr, dt_bias: DevPtr, norm_w: DevPtr, conv_state: DevPtr, ssm_state: DevPtr, ssm_commit: DevPtr, y_out: DevPtr, m: u32, commit_len: u32, eps: f32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_gdn_decode_step(stream.raw, qkv.raw, z.raw, a_proj.raw, b_proj.raw, conv_w.raw, a_log.raw, dt_bias.raw, norm_w.raw, conv_state.raw, ssm_state.raw, ssm_commit.raw, y_out.raw, m, commit_len, eps, flags), "q4_gdn_decode_step")?
+    }
+
+    fn k_gdn_wy_prefill(stream: StreamHandle, qkv: DevPtr, z: DevPtr, a_proj: DevPtr, b_proj: DevPtr, conv_w: DevPtr, a_log: DevPtr, dt_bias: DevPtr, norm_w: DevPtr, suh_o: DevPtr, conv_state: DevPtr, ssm_state: DevPtr, y_out: DevPtr, mx_fp8: DevPtr, mx_sc: DevPtr, workspace: DevPtr, t: u32, eps: f32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_gdn_wy_prefill(stream.raw, qkv.raw, z.raw, a_proj.raw, b_proj.raw, conv_w.raw, a_log.raw, dt_bias.raw, norm_w.raw, suh_o.raw, conv_state.raw, ssm_state.raw, y_out.raw, mx_fp8.raw, mx_sc.raw, workspace.raw, t, eps, flags), "q4_gdn_wy_prefill")?
+    }
+
+    fn k_attn_decode_gqa(stream: StreamHandle, q: DevPtr, q_gate: DevPtr, k_cache: DevPtr, v_cache: DevPtr, page_table: DevPtr, y_out: DevPtr, m: u32, seq_len: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, scale: f32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_attn_decode_gqa(stream.raw, q.raw, q_gate.raw, k_cache.raw, v_cache.raw, page_table.raw, y_out.raw, m, seq_len, page_size, nq, nkv, hd, scale, flags), "q4_attn_decode_gqa")?
+    }
+
+    fn k_attn_prefill_union4(stream: StreamHandle, q: DevPtr, q_gate: DevPtr, k: DevPtr, v: DevPtr, block_mask: DevPtr, y_out: DevPtr, t: u32, s: u32, q_offset: u32, nq: u32, nkv: u32, hd: u32, scale: f32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_attn_prefill_union4(stream.raw, q.raw, q_gate.raw, k.raw, v.raw, block_mask.raw, y_out.raw, t, s, q_offset, nq, nkv, hd, scale, flags), "q4_attn_prefill_union4")?
+    }
+
+    fn k_moe_decode(stream: StreamHandle, w: MoeWeightsDesc, x_bf16: DevPtr, y_bf16: DevPtr, scratch: DevPtr, scratch_bytes: u64, m: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_moe_decode(stream.raw, w, x_bf16.raw, y_bf16.raw, scratch.raw, scratch_bytes, m, flags), "q4_moe_decode")?
+    }
+
+    fn k_head_screen_and_rescore(stream: StreamHandle, head: HeadScreenDesc, x_bf16: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, logits_opt: DevPtr, head_scratch: DevPtr, m: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_head_screen_and_rescore(stream.raw, head, x_bf16.raw, out_tokens_i32.raw, out_scores_f32.raw, logits_opt.raw, head_scratch.raw, m, flags), "q4_head_screen_and_rescore")?
+    }
+
+    fn k_argmax_bf16(stream: StreamHandle, logits_bf16: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, m: u32, v: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_argmax_bf16(stream.raw, logits_bf16.raw, out_tokens_i32.raw, out_scores_f32.raw, m, v, flags), "q4_argmax_bf16")?
+    }
+}
+
+/// Stateless/zero-alloc CPU mock provider suitable for `@budget(max_heap_allocs: 0)` tests.
+pub layer Mock: Cuda {
+    fn init(_device_ordinal: i32) -> () fails { CudaError } {}
+
+    fn device_info() -> DeviceInfo fails { CudaError } {
+        DeviceInfo {
+            name: "Mock GB10",
+            sm_major: 12i32,
+            sm_minor: 1i32,
+            sm_count: 48i32,
+            free_mem: 100_000_000_000u64,
+            total_mem: 128_000_000_000u64,
+        }
+    }
+
+    fn mem_alloc(bytes: u64) -> DevPtr fails { CudaError } {
+        if bytes == 0u64 { return DevPtr { raw: 4096u64 } }
+        DevPtr { raw: 65536u64 + (bytes & 0xFFFF_FFFFu64) }
+    }
+
+    fn mem_free(_ptr: DevPtr) -> () fails { CudaError } {}
+    fn memcpy_htod_sync(_dst: DevPtr, _src: [u8]) -> () fails { CudaError } {}
+    fn memcpy_htod_async(_dst: DevPtr, _src: [u8], _stream: StreamHandle) -> () fails { CudaError } {}
+    fn memcpy_htod_raw_async(_dst: DevPtr, _host_ptr: u64, _len: u64, _stream: StreamHandle) -> () fails { CudaError } {}
+    fn memcpy_dtoh_sync(mut dst: [u8], _src: DevPtr) -> () fails { CudaError } {
+        for b in mut dst { b = 0u8 }
+    }
+    fn memcpy_dtoh_async(mut dst: [u8], _src: DevPtr, _stream: StreamHandle) -> () fails { CudaError } {
+        for b in mut dst { b = 0u8 }
+    }
+    fn memcpy_dtod_async(_dst: DevPtr, _src: DevPtr, _len: u64, _stream: StreamHandle) -> () fails { CudaError } {}
+    fn memset_async(_dst: DevPtr, _val: u8, _len: u64, _stream: StreamHandle) -> () fails { CudaError } {}
+
+    fn stream_create() -> StreamHandle fails { CudaError } { StreamHandle { raw: 1u64 } }
+    fn stream_destroy(_stream: StreamHandle) -> () fails { CudaError } {}
+    fn stream_sync(_stream: StreamHandle) -> () fails { CudaError } {}
+
+    fn event_create(_timing: bool) -> EventHandle fails { CudaError } { EventHandle { raw: 1u64 } }
+    fn event_destroy(_ev: EventHandle) -> () fails { CudaError } {}
+    fn event_record(_ev: EventHandle, _stream: StreamHandle) -> () fails { CudaError } {}
+    fn event_elapsed_ms(_start_ev: EventHandle, _end_ev: EventHandle) -> f32 fails { CudaError } { 0.1f32 }
+
+    fn graph_begin_capture(_stream: StreamHandle) -> () fails { CudaError } {}
+    fn graph_end_capture(_stream: StreamHandle) -> GraphHandle fails { CudaError } { GraphHandle { raw: 10u64 } }
+    fn graph_instantiate(_graph: GraphHandle) -> GraphExecHandle fails { CudaError } { GraphExecHandle { raw: 20u64 } }
+    fn graph_launch(_exec: GraphExecHandle, _stream: StreamHandle) -> () fails { CudaError } {}
+    fn graph_exec_destroy(_exec: GraphExecHandle) -> () fails { CudaError } {}
+    fn graph_destroy(_graph: GraphHandle) -> () fails { CudaError } {}
+
+    fn module_load_data(image: [u8]) -> ModuleHandle fails { CudaError } {
+        if image.is_empty() { fail CudaError.InvalidArg { msg: "empty fatbin" } }
+        ModuleHandle { raw: 100u64 }
+    }
+    fn module_unload(_mod_h: ModuleHandle) -> () fails { CudaError } {}
+    fn module_get_func(_mod_h: ModuleHandle, name: str) -> FunctionHandle fails { CudaError } {
+        if name.is_empty() { fail CudaError.InvalidArg { msg: "empty kernel name" } }
+        FunctionHandle { raw: 200u64 }
+    }
+    fn launch_u64_ex(_fn_h: FunctionHandle, _gx: u32, _gy: u32, _gz: u32, _bx: u32, _by: u32, _bz: u32, _smem: u32, _stream: StreamHandle, _pdl: bool, _args: [u64]) -> () fails { CudaError } {}
+
+    fn host_mmap_ro(path: str) -> HostMapHandle fails { CudaError } {
+        if path.is_empty() { fail CudaError.InvalidArg { msg: "empty path" } }
+        HostMapHandle { ptr: 0u64, len: 0u64 }
+    }
+    fn host_munmap(_h: HostMapHandle) -> () fails { CudaError } {}
+    fn host_read_slice(_h: HostMapHandle, _offset: u64, mut dst: [u8]) -> () fails { CudaError } {
+        for b in mut dst { b = 0u8 }
+    }
+    fn prewarm_mmap(_h: HostMapHandle, _threads: u32) -> u64 fails { CudaError } { 0u64 }
+    fn host_register(h: HostMapHandle) -> DevPtr fails { CudaError } { DevPtr { raw: h.ptr } }
+    fn host_unregister(_h: HostMapHandle) -> () fails { CudaError } {}
+    fn drop_page_cache(_path: str) -> () fails { CudaError } {}
+    fn host_f16_to_mxfp8_tiled(_a: u64, _ra: u32, _b: u64, _rb: u32, _k: u32, _df: DevPtr, _ds: DevPtr, _s: StreamHandle) -> () fails { CudaError } {}
+
+    fn load_kernels(_so_path: str) -> i32 fails { CudaError } { 1i32 }
+    fn k_workspace_query(_md: i32, _mp: i32) -> WorkspaceReq fails { CudaError } {
+        WorkspaceReq {
+            scratch_bytes: 16_777_216u64,
+            mxfp8_act_bytes: 33_554_432u64,
+            head_screen_bytes: 4_194_304u64,
+            gdn_wy_bytes: 16_777_216u64,
+            total_bytes: 71_303_168u64,
+        }
+    }
+    fn k_build_head_screen(_s: StreamHandle, _eh: Exl3MatDesc, _ds: HeadScreenDesc) -> () fails { CudaError } {}
+    fn k_embed_gather(_s: StreamHandle, _e: DevPtr, _t: DevPtr, _o: DevPtr, _m: u32, _d: u32, _v: u32, _fl: u32) -> () fails { CudaError } {}
+    fn k_rmsnorm(_s: StreamHandle, _x: DevPtr, _w: DevPtr, _y: DevPtr, _m: u32, _d: u32, _dt: i32, _ep: f32, _fl: u32) -> () fails { CudaError } {}
+    fn k_qk_norm_rope(_s: StreamHandle, _q: DevPtr, _k: DevPtr, _qw: DevPtr, _kw: DevPtr, _pos: DevPtr, _m: u32, _nq: u32, _nkv: u32, _hd: u32, _rd: u32, _th: f32, _ep: f32, _fl: u32) -> () fails { CudaError } {}
+    fn k_hc_down_act(_s: StreamHandle, _h: DevPtr, _w: HcWeightsDesc, _act: DevPtr, _inj: DevPtr, _sp: DevPtr, _cnt: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
+    fn k_hc_up_mix(_s: StreamHandle, _h: DevPtr, _w: HcWeightsDesc, _act: DevPtr, _inj: DevPtr, _xo: DevPtr, _ho: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
+    fn k_exl3_dense_decode(_s: StreamHandle, _w: Exl3MatDesc, _x: DevPtr, _y: DevPtr, _sz: DevPtr, _cnt: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
+    fn k_exl3_dequant_to_mxfp8(_s: StreamHandle, _w: Exl3MatDesc, _dst: Mxfp8MatDesc, _fl: u32) -> () fails { CudaError } {}
+    fn k_mxfp8_quantize(_s: StreamHandle, _x: DevPtr, _suh: DevPtr, _fp8: DevPtr, _sc: DevPtr, _m: u32, _k: u32, _fw: bool, _fl: u32) -> () fails { CudaError } {}
+    fn k_mxfp8_gemm_prefill(_s: StreamHandle, _af: DevPtr, _as: DevPtr, _w: Mxfp8MatDesc, _y: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
+    fn k_gdn_decode_step(_s: StreamHandle, _qkv: DevPtr, _z: DevPtr, _a: DevPtr, _b: DevPtr, _cw: DevPtr, _al: DevPtr, _db: DevPtr, _nw: DevPtr, _cs: DevPtr, _ss: DevPtr, _sc: DevPtr, _y: DevPtr, _m: u32, _cl: u32, _ep: f32, _fl: u32) -> () fails { CudaError } {}
+    fn k_gdn_wy_prefill(_s: StreamHandle, _qkv: DevPtr, _z: DevPtr, _a: DevPtr, _b: DevPtr, _cw: DevPtr, _al: DevPtr, _db: DevPtr, _nw: DevPtr, _su: DevPtr, _cs: DevPtr, _ss: DevPtr, _y: DevPtr, _mf: DevPtr, _ms: DevPtr, _ws: DevPtr, _t: u32, _ep: f32, _fl: u32) -> () fails { CudaError } {}
+    fn k_attn_decode_gqa(_s: StreamHandle, _q: DevPtr, _qg: DevPtr, _kc: DevPtr, _vc: DevPtr, _pt: DevPtr, _y: DevPtr, _m: u32, _sl: u32, _ps: u32, _nq: u32, _nkv: u32, _hd: u32, _sc: f32, _fl: u32) -> () fails { CudaError } {}
+    fn k_attn_prefill_union4(_s: StreamHandle, _q: DevPtr, _qg: DevPtr, _k: DevPtr, _v: DevPtr, _bm: DevPtr, _y: DevPtr, _t: u32, _sl: u32, _qo: u32, _nq: u32, _nkv: u32, _hd: u32, _sc: f32, _fl: u32) -> () fails { CudaError } {}
+    fn k_moe_decode(_s: StreamHandle, _w: MoeWeightsDesc, _x: DevPtr, _y: DevPtr, _sc: DevPtr, _sb: u64, _m: u32, _fl: u32) -> () fails { CudaError } {}
+    fn k_head_screen_and_rescore(_s: StreamHandle, _h: HeadScreenDesc, _x: DevPtr, _ot: DevPtr, _os: DevPtr, _lo: DevPtr, _hs: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
+    fn k_argmax_bf16(_s: StreamHandle, _l: DevPtr, _ot: DevPtr, _os: DevPtr, _m: u32, _v: u32, _fl: u32) -> () fails { CudaError } {}
+}
+
+// ---------- Linear RAII Resource Handles ----------
+
+/// Linear device allocation handle: compiler enforces explicit `DevBuf.free(move buf)`.
+pub linear struct DevBuf {
+    pub ptr: DevPtr
+    pub bytes: u64
+}
+
+pub fn DevBuf.alloc(bytes: u64) -> DevBuf needs { Cuda } fails { CudaError } {
+    let ptr = Cuda.mem_alloc(bytes)?
+    DevBuf { ptr, bytes }
+}
+
+pub fn DevBuf.free(move buf: DevBuf) -> () needs { Cuda } fails { CudaError } {
+    let DevBuf { ptr, .. } = move buf
+    Cuda.mem_free(ptr)?
+}
+
+pub fn DevBuf.free_quiet(move buf: DevBuf) -> () needs { Cuda } {
+    let DevBuf { ptr, .. } = move buf
+    let _ = (try Cuda.mem_free(ptr)).ok()
+}
+
+/// Linear CUDA stream handle: compiler enforces explicit `CudaStream.destroy(move s)`.
+pub linear struct CudaStream {
+    pub handle: StreamHandle
+}
+
+pub fn CudaStream.create() -> CudaStream needs { Cuda } fails { CudaError } {
+    let handle = Cuda.stream_create()?
+    CudaStream { handle }
+}
+
+pub fn CudaStream.sync(s: CudaStream) -> () needs { Cuda } fails { CudaError } {
+    Cuda.stream_sync(s.handle)?
+}
+
+pub fn CudaStream.destroy(move s: CudaStream) -> () needs { Cuda } fails { CudaError } {
+    let CudaStream { handle } = move s
+    Cuda.stream_destroy(handle)?
+}
+
+pub fn CudaStream.destroy_quiet(move s: CudaStream) -> () needs { Cuda } {
+    let CudaStream { handle } = move s
+    let _ = (try Cuda.stream_destroy(handle)).ok()
+}
+
+/// Linear instantiated CUDA Graph handle: compiler enforces explicit `CudaGraphExec.destroy(move g)`.
+pub linear struct CudaGraphExec {
+    pub handle: GraphExecHandle
+}
+
+pub fn CudaGraphExec.capture_and_instantiate(stream: StreamHandle, graph: GraphHandle) -> CudaGraphExec needs { Cuda } fails { CudaError } {
+    let _ = stream
+    let exec = Cuda.graph_instantiate(graph)?
+    Cuda.graph_destroy(graph)?
+    CudaGraphExec { handle: exec }
+}
+
+pub fn CudaGraphExec.launch(g: CudaGraphExec, stream: StreamHandle) -> () needs { Cuda } fails { CudaError } {
+    Cuda.graph_launch(g.handle, stream)?
+}
+
+pub fn CudaGraphExec.destroy(move g: CudaGraphExec) -> () needs { Cuda } fails { CudaError } {
+    let CudaGraphExec { handle } = move g
+    Cuda.graph_exec_destroy(handle)?
+}
+
+pub fn CudaGraphExec.destroy_quiet(move g: CudaGraphExec) -> () needs { Cuda } {
+    let CudaGraphExec { handle } = move g
+    let _ = (try Cuda.graph_exec_destroy(handle)).ok()
+}
