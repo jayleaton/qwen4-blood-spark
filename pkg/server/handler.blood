@@ -1,0 +1,308 @@
+/// HTTP/1.1 framing, OpenAI API router, and Scheduler+Tokenizer bridge.
+namespace server
+
+/// Pluggable inference engine service (implemented by real GPU engine or test mocks).
+pub service InferenceEngine {
+    fn model_id() -> str
+    fn health_ready() -> bool
+    fn generate_chat(req: ChatRequest) -> GenerationOutcome fails { Error }
+    fn generate_completion(req: CompletionRequest) -> GenerationOutcome fails { Error }
+    fn teacher_force(req: TeacherForceRequest) -> Vec<TeacherForceRow> fails { Error }
+}
+
+priv fn find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let limit: u64 = buf.len() - 3u64
+    for i in 0u64..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ascii_lower_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn bytes_to_str(bs: [u8]) -> str fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        buf.push_byte(bs[i])
+    }
+    buf.to_str() catch {
+        std.Malformed { .. } => fail .BadRequest,
+    }
+}
+
+/// Parses an HTTP/1.1 request wire buffer into `HttpRequest`.
+pub fn parse_http_request(raw: [u8]) -> HttpRequest fails { Error } {
+    let .Some(hdr_end) = find_crlfcrlf(raw) else { fail .BadRequest }
+    let head_str: str = bytes_to_str(raw[0u64..hdr_end])?
+    let body_start: u64 = hdr_end + 4u64
+    let body_str: str = if body_start < raw.len() {
+        bytes_to_str(raw[body_start..raw.len()])?
+    } else {
+        ""
+    }
+
+    // Parse request line: METHOD SP PATH SP HTTP/1.1
+    let line0_end: u64 = head_str.find("\r\n") ?? head_str.len()
+    let req_line: str = head_str[0u64..line0_end].clone()
+    let sp1: u64 = req_line.find(" ") ?? 0u64
+    if sp1 == 0u64 { fail .BadRequest }
+    let method: str = req_line[0u64..sp1].clone()
+    let rest: str = req_line[(sp1 + 1u64)..req_line.len()].clone()
+    let sp2: u64 = rest.find(" ") ?? rest.len()
+    let full_path: str = rest[0u64..sp2].clone()
+    // Strip query string if present
+    let qpos: u64 = full_path.find("?") ?? full_path.len()
+    let path: str = full_path[0u64..qpos].clone()
+
+    // Parse headers
+    let headers: Vec<(str, str)> = []
+    let pos: u64 = if line0_end + 2u64 <= head_str.len() { line0_end + 2u64 } else { head_str.len() }
+    loop {
+        if pos >= head_str.len() { break }
+        let rem_str: str = head_str[pos..head_str.len()].clone()
+        let rel_end: u64 = rem_str.find("\r\n") ?? rem_str.len()
+        let line: str = rem_str[0u64..rel_end].clone()
+        let colon: u64 = line.find(":") ?? line.len()
+        if colon < line.len() {
+            let k: str = line[0u64..colon].trim()
+            let v: str = line[(colon + 1u64)..line.len()].trim()
+            headers.push((k, v))
+        }
+        pos = if rel_end + 2u64 <= rem_str.len() { pos + rel_end + 2u64 } else { head_str.len() }
+    }
+
+    HttpRequest {
+        method,
+        path,
+        headers,
+        body: body_str,
+    }
+}
+
+pub fn content_length_header(req: HttpRequest) -> u64 {
+    for i in 0u64..req.headers.len() {
+        let (k, v): (str, str) = req.headers[i].clone()
+        if ascii_lower_eq(k, "content-length") {
+            return std.num.parse_u64(v) ?? 0u64
+        }
+    }
+    0u64
+}
+
+priv fn reason_phrase(status: u16) -> str {
+    if status == 200u16 { return "OK" }
+    if status == 400u16 { return "Bad Request" }
+    if status == 404u16 { return "Not Found" }
+    if status == 405u16 { return "Method Not Allowed" }
+    if status == 503u16 { return "Service Unavailable" }
+    "Internal Server Error"
+}
+
+/// Encodes `HttpResponse` into HTTP/1.1 wire bytes (JSON or SSE).
+pub fn encode_http_response(resp: HttpResponse) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(resp.body.len() + 192u64)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_byte(32u8)
+    out.push_str(reason_phrase(resp.status))
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(resp.content_type)
+    if resp.is_sse {
+        out.push_str("\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no")
+    }
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(resp.body.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_str(resp.body)
+    let raw_s: str = out.to_str() ?? ""
+    std.bytes.of_str(raw_s)
+}
+
+priv fn json_response(status: u16, body: str) -> HttpResponse {
+    HttpResponse {
+        status,
+        content_type: "application/json",
+        body: body.clone(),
+        is_sse: false,
+    }
+}
+
+priv fn sse_response(body: str) -> HttpResponse {
+    HttpResponse {
+        status: 200u16,
+        content_type: "text/event-stream",
+        body: body.clone(),
+        is_sse: true,
+    }
+}
+
+/// Pure OpenAI API router handling `/health`, `/v1/models`, `/v1/chat/completions`,
+/// `/v1/completions`, and `/v1/internal/teacher_force`.
+pub fn handle_request(req: HttpRequest) -> HttpResponse needs { InferenceEngine } {
+    if req.path == "/health" {
+        if req.method != "GET" {
+            return json_response(405u16, format_error_json("Method not allowed", "invalid_request_error"))
+        }
+        let ready: bool = InferenceEngine.health_ready()
+        let status: u16 = if ready { 200u16 } else { 503u16 }
+        return json_response(status, format_health_json(ready, InferenceEngine.model_id()))
+    }
+
+    if req.path == "/v1/models" {
+        if req.method != "GET" {
+            return json_response(405u16, format_error_json("Method not allowed", "invalid_request_error"))
+        }
+        return json_response(200u16, format_models_json(InferenceEngine.model_id()))
+    }
+
+    if req.path == "/v1/chat/completions" {
+        if req.method != "POST" {
+            return json_response(405u16, format_error_json("POST required", "invalid_request_error"))
+        }
+        let parsed: ChatRequest = parse_chat_request(req.body) catch {
+            Error.BadRequest | Error.JsonError => return json_response(400u16, format_error_json("Invalid chat completion JSON", "invalid_request_error")),
+            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure => return json_response(400u16, format_error_json("Malformed request", "invalid_request_error")),
+        }
+        let stream: bool = parsed.stream
+        let ret_ids: bool = parsed.return_token_ids
+        let outcome: GenerationOutcome = InferenceEngine.generate_chat(parsed) catch {
+            Error.BadRequest | Error.JsonError => return json_response(400u16, format_error_json("Invalid chat template options", "invalid_request_error")),
+            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure => return json_response(500u16, format_error_json("Inference engine failure", "server_error")),
+        }
+        if stream {
+            return sse_response(format_chat_sse_stream(outcome, ret_ids))
+        }
+        return json_response(200u16, format_chat_response_json(outcome, ret_ids))
+    }
+
+    if req.path == "/v1/completions" {
+        if req.method != "POST" {
+            return json_response(405u16, format_error_json("POST required", "invalid_request_error"))
+        }
+        let parsed: CompletionRequest = parse_completion_request(req.body) catch {
+            Error.BadRequest | Error.JsonError => return json_response(400u16, format_error_json("Invalid completion JSON", "invalid_request_error")),
+            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure => return json_response(400u16, format_error_json("Malformed request", "invalid_request_error")),
+        }
+        let stream: bool = parsed.stream
+        let ret_ids: bool = parsed.return_token_ids
+        let outcome: GenerationOutcome = InferenceEngine.generate_completion(parsed) catch {
+            Error.BadRequest | Error.JsonError => return json_response(400u16, format_error_json("Invalid completion request", "invalid_request_error")),
+            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure => return json_response(500u16, format_error_json("Inference engine failure", "server_error")),
+        }
+        if stream {
+            return sse_response(format_completion_sse_stream(outcome, ret_ids))
+        }
+        return json_response(200u16, format_completion_response_json(outcome, ret_ids))
+    }
+
+    if req.path == "/v1/internal/teacher_force" {
+        if req.method != "POST" {
+            return json_response(405u16, format_error_json("POST required", "invalid_request_error"))
+        }
+        let parsed: TeacherForceRequest = parse_teacher_force_request(req.body) catch {
+            Error.BadRequest | Error.JsonError => return json_response(400u16, format_error_json("Invalid teacher_force JSON", "invalid_request_error")),
+            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure => return json_response(400u16, format_error_json("Malformed request", "invalid_request_error")),
+        }
+        let rows: Vec<TeacherForceRow> = InferenceEngine.teacher_force(parsed) catch {
+            Error.BadRequest | Error.JsonError => return json_response(400u16, format_error_json("Invalid teacher_force input", "invalid_request_error")),
+            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure => return json_response(500u16, format_error_json("Teacher force failed", "server_error")),
+        }
+        return json_response(200u16, format_teacher_force_json(rows.view_of()))
+    }
+
+    json_response(404u16, format_error_json("Route not found", "not_found_error"))
+}
+
+priv fn finish_reason_str(fr: spec.FinishReason) -> str {
+    match fr {
+        .Stop => "stop",
+        .Length => "length",
+        .Cancelled => "cancelled",
+        .None => "stop",
+    }
+}
+
+/// Bridges `tokenizer.Tokenizer` + `spec.Scheduler` (backed by `TargetModel` + `DrafterModel`)
+/// to execute a single chat or completion request end-to-end and split `<think>...</think>` output.
+pub fn run_tokens_via_scheduler(
+    tok: tokenizer.Tokenizer,
+    prompt_ids: [u32],
+    params: spec.SamplingParams,
+    model_name: str,
+    starts_in_thinking: bool,
+) -> GenerationOutcome needs { spec.TargetModel, spec.DrafterModel } fails { Error } {
+    let prec: spec.DrafterPrecision = spec.DrafterModel.precision()
+    let sched: spec.Scheduler = spec.Scheduler.new(spec.SchedulerConfig {}, prec)
+    let (slot_id, req_id): (u32, u64) = sched.enqueue(prompt_ids, params) catch {
+        spec.Error.InvalidArgument | spec.Error.SlotOutOfRange | spec.Error.SlotNotActive | spec.Error.BatchFull | spec.Error.BackendFailure | spec.Error.ReplayMismatch => fail .EngineFailure,
+    }
+    let max_steps: u64 = params.max_tokens + prompt_ids.len() / 512u64 + 32u64
+    loop (steps: u64 = 0u64) {
+        if sched.active_count() == 0u64 || steps >= max_steps { break }
+        let _ = sched.step_once() catch {
+            spec.Error.InvalidArgument | spec.Error.SlotOutOfRange | spec.Error.SlotNotActive | spec.Error.BatchFull | spec.Error.BackendFailure | spec.Error.ReplayMismatch => fail .EngineFailure,
+        }
+        continue(steps + 1u64)
+    }
+
+    let sidx: u64 = slot_id.to_u64()
+    let gen_ids: Vec<u32> = sched.slots[sidx].generated.clone()
+    let fr: str = finish_reason_str(sched.slots[sidx].finish_reason)
+    let stats_copy: spec.Stats = spec.Stats {
+        total_rounds: sched.slots[sidx].stats.total_rounds,
+        copy_rounds: sched.slots[sidx].stats.copy_rounds,
+        dflash2_rounds: sched.slots[sidx].stats.dflash2_rounds,
+        mtp_rounds: sched.slots[sidx].stats.mtp_rounds,
+        plain_rounds: sched.slots[sidx].stats.plain_rounds,
+        drafted_tokens: sched.slots[sidx].stats.drafted_tokens,
+        accepted_draft_tokens: sched.slots[sidx].stats.accepted_draft_tokens,
+        emitted_tokens: sched.slots[sidx].stats.emitted_tokens,
+        prefill_chunks: sched.slots[sidx].stats.prefill_chunks,
+        prefix_cache_hits: sched.slots[sidx].stats.prefix_cache_hits,
+    }
+
+    let splitter: tokenizer.ResponseSplitter = tokenizer.ResponseSplitter.new(tok, starts_in_thinking)
+    let reason_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let content_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..gen_ids.len() {
+        let delta: tokenizer.ChannelDelta = splitter.push_token(tok, gen_ids[i])
+        match delta.channel {
+            .Reasoning => reason_buf.push_str(delta.text),
+            .Content => content_buf.push_str(delta.text),
+            .None => {}
+        }
+    }
+    let tail: tokenizer.ChannelDelta = splitter.flush()
+    match tail.channel {
+        .Reasoning => reason_buf.push_str(tail.text),
+        .Content => content_buf.push_str(tail.text),
+        .None => {}
+    }
+
+    GenerationOutcome {
+        request_id: "cmpl-blood-${req_id}",
+        model: model_name.clone(),
+        prompt_tokens: prompt_ids.len(),
+        generated_tokens: gen_ids,
+        content: content_buf.to_str() ?? "",
+        reasoning_content: reason_buf.to_str() ?? "",
+        finish_reason: fr,
+        prefill_ms: 0.0,
+        decode_ms: 0.0,
+        draft_enabled: params.draft_enabled,
+        spec_stats: stats_copy,
+    }
+}

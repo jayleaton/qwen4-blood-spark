@@ -1,0 +1,242 @@
+namespace server
+
+priv fn make_server_test_tokenizer() -> tokenizer.Tokenizer fails { tokenizer.Error } {
+    let b64_chars: [u8; 64] = [
+        65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8,
+        81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+        103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8,
+        119u8, 120u8, 121u8, 122u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 43u8, 47u8,
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    for b in 0u64..256u64 {
+        let v: u32 = b.to_u32() << 16u32
+        out.push_byte(b64_chars[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(b64_chars[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(61u8)
+        out.push_byte(61u8)
+        out.push_byte(32u8)
+        out.push_u64(b)
+        out.push_byte(10u8)
+    }
+    // 256: "hello", 257: " world", 258: "plan"
+    out.push_str("aGVsbG8= 256\n")
+    out.push_str("IHdvcmxk 257\n")
+    out.push_str("cGxhbg== 258\n")
+    tokenizer.Tokenizer.from_tiktoken_text(out.to_str() ?? "", true)?
+}
+
+/// Deterministic mock target model that emits:
+/// `"plan"` -> `</think>` -> `"hello"` -> `" world"` -> `<|im_end|>`
+priv layer MockServerTarget(think_close_slot: u32, im_end_slot: u32): spec.TargetModel {
+    fn prefill_chunk(_slot_id: u32, _tokens: [u32], _kv_offset: u64) -> u32 fails { spec.Error } {
+        258u32
+    }
+
+    fn verify_batch(
+        _slot_ids: [u32],
+        _kv_offsets: [u64],
+        row_counts: [u32],
+        tokens: [u32],
+        _replay_ssm: bool,
+        mut argmax_out: [u32],
+    ) -> () fails { spec.Error } {
+        let cursor: u64 = 0u64
+        for i in 0u64..row_counts.len() {
+            let rows: u64 = row_counts[i].to_u64()
+            for r in 0u64..rows {
+                let prev: u32 = tokens[cursor + r]
+                let next: u32 = if prev == 258u32 {
+                    think_close_slot
+                } else if prev == think_close_slot {
+                    256u32
+                } else if prev == 256u32 {
+                    257u32
+                } else {
+                    im_end_slot
+                }
+                argmax_out[cursor + r] = next
+            }
+            cursor += rows
+        }
+    }
+
+    fn commit_gdn(_slot_id: u32, _accepted_len: u32) -> () fails { spec.Error } {}
+    fn rollback_gdn(_slot_id: u32) -> () fails { spec.Error } {}
+    fn free_slot(_slot_id: u32) -> () {}
+}
+
+priv layer MockServerDrafter(think_close_slot: u32): spec.DrafterModel {
+    fn draft_dflash2(
+        _slot_id: u32,
+        _seq_pos: u64,
+        anchor_token: u32,
+        max_drafts: u32,
+        mut draft_out: [u32],
+        mut conf_out: [f32],
+    ) -> u32 fails { spec.Error } {
+        if max_drafts == 0u32 || draft_out.len() == 0u64 { return 0u32 }
+        let k: u64 = if max_drafts.to_u64() < 3u64 { max_drafts.to_u64() } else { 3u64 }
+        if anchor_token == 258u32 {
+            if k >= 1u64 { draft_out[0] = think_close_slot; conf_out[0] = 0.95f32 }
+            if k >= 2u64 { draft_out[1] = 256u32; conf_out[1] = 0.92f32 }
+            if k >= 3u64 { draft_out[2] = 257u32; conf_out[2] = 0.90f32 }
+            return k.to_u32()
+        }
+        draft_out[0] = 256u32
+        conf_out[0] = 0.80f32
+        1u32
+    }
+
+    fn draft_mtp(_slot_id: u32, _seq_pos: u64, _anchor_token: u32, mut draft_out: [u32]) -> u32 fails { spec.Error } {
+        if draft_out.len() == 0u64 { return 0u32 }
+        draft_out[0] = 256u32
+        1u32
+    }
+
+    fn precision() -> spec.DrafterPrecision { .Q4 }
+}
+
+/// Full end-to-end InferenceEngine layer wiring `pkg/tokenizer` + `pkg/spec.Scheduler`.
+priv layer MockSchedulerEngine(tok: tokenizer.Tokenizer): InferenceEngine {
+    fn model_id() -> str { "Qwen4-35B-A3B-EXL3-408v2" }
+    fn health_ready() -> bool { true }
+
+    fn generate_chat(req: ChatRequest) -> GenerationOutcome fails { Error } {
+        let prompt_ids: Vec<u32> = tokenizer.encode_chat(tok, req.messages.view_of(), [], req.chat_options) catch {
+            tokenizer.TemplateError.ConflictingThinkingSettings | tokenizer.TemplateError.EmptyToolName => fail .BadRequest,
+            tokenizer.Error.BadModelLine | tokenizer.Error.BadBase64 | tokenizer.Error.BadRank | tokenizer.Error.MissingByteToken | tokenizer.Error.UnknownPiece | tokenizer.Error.IoFailure => fail .EngineFailure,
+        }
+        let effort: tokenizer.ReasoningEffort = tokenizer.resolve_effort(req.chat_options) catch {
+            tokenizer.TemplateError.ConflictingThinkingSettings | tokenizer.TemplateError.EmptyToolName => fail .BadRequest,
+        }
+        let think_close_slot: u32 = tok.first_special + (tokenizer.THINK_CLOSE_ID - tokenizer.ENDOFTEXT_ID)
+        let im_end_slot: u32 = tok.first_special + (tokenizer.IM_END_ID - tokenizer.ENDOFTEXT_ID)
+        let params: spec.SamplingParams = spec.SamplingParams {
+            temperature: req.temperature,
+            top_p: req.top_p,
+            top_k: req.top_k,
+            seed: req.seed,
+            max_tokens: req.max_tokens,
+            ignore_eos: req.ignore_eos,
+            draft_enabled: req.draft,
+        }
+        provide { MockServerTarget(think_close_slot, im_end_slot), MockServerDrafter(think_close_slot) } {
+            run_tokens_via_scheduler(tok, prompt_ids.view_of(), params, req.model, effort != .Off)?
+        }
+    }
+
+    fn generate_completion(req: CompletionRequest) -> GenerationOutcome fails { Error } {
+        let prompt_ids: Vec<u32> = tok.encode(req.prompt, false) catch {
+            tokenizer.Error.BadModelLine | tokenizer.Error.BadBase64 | tokenizer.Error.BadRank | tokenizer.Error.MissingByteToken | tokenizer.Error.UnknownPiece | tokenizer.Error.IoFailure => fail .EngineFailure,
+        }
+        let think_close_slot: u32 = tok.first_special + (tokenizer.THINK_CLOSE_ID - tokenizer.ENDOFTEXT_ID)
+        let im_end_slot: u32 = tok.first_special + (tokenizer.IM_END_ID - tokenizer.ENDOFTEXT_ID)
+        let params: spec.SamplingParams = spec.SamplingParams {
+            temperature: req.temperature,
+            top_p: req.top_p,
+            top_k: req.top_k,
+            seed: req.seed,
+            max_tokens: req.max_tokens,
+            ignore_eos: req.ignore_eos,
+            draft_enabled: req.draft,
+        }
+        provide { MockServerTarget(think_close_slot, im_end_slot), MockServerDrafter(think_close_slot) } {
+            run_tokens_via_scheduler(tok, prompt_ids.view_of(), params, req.model, false)?
+        }
+    }
+
+    fn teacher_force(req: TeacherForceRequest) -> Vec<TeacherForceRow> fails { Error } {
+        let rows: Vec<TeacherForceRow> = Vec.with_capacity<TeacherForceRow>(req.token_ids.len())
+        for i in 0u64..req.token_ids.len() {
+            let base: u32 = (req.token_ids[i] + 1u32) % 256u32
+            rows.push(TeacherForceRow {
+                argmax_id: base,
+                top_ids: [base, (base + 1u32) % 256u32],
+                top_logits: [4.25, 1.50],
+            })
+        }
+        rows
+    }
+}
+
+test "OpenAI /health, /v1/models, /v1/chat/completions plain==drafted, SSE, /v1/completions, and /v1/internal/teacher_force" {
+    let tok: tokenizer.Tokenizer = make_server_test_tokenizer()?
+    provide { MockSchedulerEngine(tok) } {
+        // 1. GET /health
+        let h_resp: HttpResponse = handle_request(HttpRequest { method: "GET", path: "/health", headers: [], body: "" })
+        assert h_resp.status == 200u16
+        assert h_resp.body.contains("\"status\":\"ok\"")
+
+        // 2. GET /v1/models
+        let m_resp: HttpResponse = handle_request(HttpRequest { method: "GET", path: "/v1/models", headers: [], body: "" })
+        assert m_resp.status == 200u16
+        assert m_resp.body.contains("Qwen4-35B-A3B-EXL3-408v2")
+
+        // 3. POST /v1/chat/completions plain (draft=false) vs drafted (draft=true)
+        let body_plain: str = "{\"model\":\"Qwen4-35B-A3B-EXL3-408v2\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"temperature\":0,\"draft\":false,\"return_token_ids\":true}"
+        let body_draft: str = "{\"model\":\"Qwen4-35B-A3B-EXL3-408v2\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"temperature\":0,\"draft\":true,\"return_token_ids\":true}"
+        let r_plain: HttpResponse = handle_request(HttpRequest { method: "POST", path: "/v1/chat/completions", headers: [], body: body_plain })
+        let r_draft: HttpResponse = handle_request(HttpRequest { method: "POST", path: "/v1/chat/completions", headers: [], body: body_draft })
+        assert r_plain.status == 200u16
+        assert r_draft.status == 200u16
+        assert r_plain.body.contains("\"reasoning_content\":\"plan\"")
+        assert r_plain.body.contains("\"content\":\"hello world\"")
+        assert r_draft.body.contains("\"reasoning_content\":\"plan\"")
+        assert r_draft.body.contains("\"content\":\"hello world\"")
+        // Exact token_ids parity between plain and drafted!
+        let p_raw: Vec<u8> = std.bytes.of_str(r_plain.body)
+        let d_raw: Vec<u8> = std.bytes.of_str(r_draft.body)
+        let p_ids_bs: [u8] = std.json.Cursor.new(p_raw.view_of()).field("choices")?.index(0u64)?.field("token_ids")?.raw()?
+        let d_ids_bs: [u8] = std.json.Cursor.new(d_raw.view_of()).field("choices")?.index(0u64)?.field("token_ids")?.raw()?
+        assert p_ids_bs.len() == d_ids_bs.len()
+        for k in 0u64..p_ids_bs.len() {
+            assert p_ids_bs[k] == d_ids_bs[k]
+        }
+
+        // 4. Streaming SSE /v1/chat/completions
+        let body_sse: str = "{\"model\":\"Qwen4-35B-A3B-EXL3-408v2\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8,\"stream\":true,\"draft\":true}"
+        let r_sse: HttpResponse = handle_request(HttpRequest { method: "POST", path: "/v1/chat/completions", headers: [], body: body_sse })
+        assert r_sse.status == 200u16
+        assert r_sse.is_sse
+        assert r_sse.content_type == "text/event-stream"
+        assert r_sse.body.contains("data: [DONE]\n\n")
+        assert r_sse.body.contains("\"reasoning_content\":\"plan\"")
+        assert r_sse.body.contains("\"content\":\"hello world\"")
+
+        // 5. POST /v1/completions
+        let body_cmpl: str = "{\"model\":\"Qwen4-35B-A3B-EXL3-408v2\",\"prompt\":\"hello\",\"max_tokens\":4,\"draft\":true,\"return_token_ids\":true}"
+        let r_cmpl: HttpResponse = handle_request(HttpRequest { method: "POST", path: "/v1/completions", headers: [], body: body_cmpl })
+        assert r_cmpl.status == 200u16
+        assert r_cmpl.body.contains("\"object\":\"text_completion\"")
+
+        // 6. POST /v1/internal/teacher_force
+        let body_tf: str = "{\"token_ids\":[10,20,30],\"top_k\":2}"
+        let r_tf: HttpResponse = handle_request(HttpRequest { method: "POST", path: "/v1/internal/teacher_force", headers: [], body: body_tf })
+        assert r_tf.status == 200u16
+        assert r_tf.body.contains("\"num_rows\":3")
+        assert r_tf.body.contains("\"argmax_id\":11")
+
+        // 7. Error handling & HTTP/1.1 wire encode/decode round-trip
+        let r_404: HttpResponse = handle_request(HttpRequest { method: "GET", path: "/nope", headers: [], body: "" })
+        assert r_404.status == 404u16
+        let r_405: HttpResponse = handle_request(HttpRequest { method: "GET", path: "/v1/chat/completions", headers: [], body: "" })
+        assert r_405.status == 405u16
+        let r_400: HttpResponse = handle_request(HttpRequest { method: "POST", path: "/v1/chat/completions", headers: [], body: "{bad json" })
+        assert r_400.status == 400u16
+
+        let raw_http: str = "POST /v1/internal/teacher_force HTTP/1.1\r\nHost: localhost:8000\r\nContent-Length: 27\r\n\r\n{\"token_ids\":[5,6],\"top_k\":2}"
+        let raw_bytes: Vec<u8> = std.bytes.of_str(raw_http)
+        let parsed_http: HttpRequest = parse_http_request(raw_bytes.view_of())?
+        assert parsed_http.method == "POST"
+        assert parsed_http.path == "/v1/internal/teacher_force"
+        assert content_length_header(parsed_http) == 27u64
+        let wire_resp: Vec<u8> = encode_http_response(handle_request(parsed_http))
+        let wire_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(wire_resp.len())
+        for k in 0u64..wire_resp.len() {
+            wire_b.push_byte(wire_resp[k])
+        }
+        let wire_str: str = wire_b.to_str()?
+        assert wire_str.starts_with("HTTP/1.1 200 OK\r\n")
+        assert wire_str.contains("\"num_rows\":2")
+    }
+}

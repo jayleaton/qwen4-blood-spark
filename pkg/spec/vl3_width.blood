@@ -1,0 +1,115 @@
+/// VL3 Model C adaptive lone-stream verify width controller (mirrors Wave 8 `cuda_dflash_width.zig`).
+/// Uses 16-bin confidence calibration + per-width verify timings to narrow verify width when
+/// drafter tail confidence is low, avoiding wasted verify rows without losing acceptance on high-conf runs.
+namespace spec
+
+pub const VL3_NUM_BINS: u64 = 16u64
+pub const VL3_MAX_DRAFTS: u64 = 7u64
+pub const VL3_LONE_WARMUP_ROUNDS: u64 = 4u64
+pub const VL3_NARROW_MARGIN_TOK: f64 = 0.02
+
+/// Online 16-bin confidence -> acceptance probability calibrator (EMA per bin).
+pub struct Vl3Calibrator {
+    pub bin_accept: Vec<f64>,
+    pub bin_count: Vec<f64>,
+    pub ema_decay: f64,
+    pub lone_rounds: u64,
+}
+
+pub fn Vl3Calibrator.new() -> Vl3Calibrator {
+    let accept: Vec<f64> = Vec.with_capacity<f64>(VL3_NUM_BINS)
+    let count: Vec<f64> = Vec.with_capacity<f64>(VL3_NUM_BINS)
+    // Weakly informative linear prior: bin b (center (b + 0.5) / 16) starts with pseudo-count 2.0
+    for b in 0u64..VL3_NUM_BINS {
+        let p0: f64 = (b.to_f64() + 0.5) / VL3_NUM_BINS.to_f64()
+        accept.push(p0 * 2.0)
+        count.push(2.0)
+    }
+    Vl3Calibrator {
+        bin_accept: accept,
+        bin_count: count,
+        ema_decay: 0.95,
+        lone_rounds: 0u64,
+    }
+}
+
+/// Maps a drafter confidence in `[0.0, 1.0]` to bin index `0..15`. Zero-alloc.
+pub fn conf_to_bin(conf: f32) -> u64 {
+    let c: f64 = conf.to_f64()
+    if c <= 0.0 { return 0u64 }
+    if c >= 1.0 { return VL3_NUM_BINS - 1u64 }
+    let scaled: u64 = (c * VL3_NUM_BINS.to_f64()).to_u64()
+    if scaled >= VL3_NUM_BINS { VL3_NUM_BINS - 1u64 } else { scaled }
+}
+
+/// Returns calibrated single-token acceptance probability for `conf`. Zero-alloc.
+pub fn Vl3Calibrator.prob_for(cal: Vl3Calibrator, conf: f32) -> f64 {
+    let b: u64 = conf_to_bin(conf)
+    let denom: f64 = cal.bin_count[b]
+    if denom <= 0.0 { return 0.5 }
+    let p: f64 = cal.bin_accept[b] / denom
+    if p < 0.02 { 0.02 } else if p > 0.99 { 0.99 } else { p }
+}
+
+/// Updates calibration from one verified DFlash2 round (`proposed` drafts, `accepted` matches before first miss).
+/// Only updates positions `0..min(accepted + 1, proposed)` because positions after the first mismatch
+/// are unobserved conditionally. Zero-alloc.
+pub fn Vl3Calibrator.observe(mut cal: Vl3Calibrator, confs: [f32], proposed: u64, accepted: u64) {
+    let obs: u64 = if accepted < proposed { accepted + 1u64 } else { proposed }
+    let limit: u64 = if obs < confs.len() { obs } else { confs.len() }
+    for i in 0u64..limit {
+        let b: u64 = conf_to_bin(confs[i])
+        let hit: f64 = if i < accepted { 1.0 } else { 0.0 }
+        cal.bin_accept[b] = cal.bin_accept[b] * cal.ema_decay + hit
+        cal.bin_count[b] = cal.bin_count[b] * cal.ema_decay + 1.0
+    }
+    cal.lone_rounds += 1u64
+}
+
+/// Chooses optimal DFlash2 verify draft count `k in 1..=proposed` maximizing expected tokens/ms.
+/// `verify_ms_by_rows` must provide verify latency for `rows = 1..(proposed + 2)` (indexed by `rows - 1`).
+/// Zero-alloc hot path!
+pub fn choose_drafts(
+    cal: Vl3Calibrator,
+    confs: [f32],
+    proposed: u32,
+    verify_ms_by_rows: [f64],
+    draft_ms: f64,
+) -> u32 {
+    if proposed <= 1u32 { return proposed }
+    let cap: u64 = proposed.to_u64()
+    if cal.lone_rounds < VL3_LONE_WARMUP_ROUNDS {
+        return proposed
+    }
+    let full_rows: u64 = cap + 1u64
+    if verify_ms_by_rows.len() < full_rows || confs.len() < cap {
+        return proposed
+    }
+
+    // Compute full-width throughput first for narrow_margin_tok hysteresis
+    let surv: f64 = 1.0
+    let full_exp: f64 = 0.0
+    for j in 0u64..cap {
+        surv = surv * cal.prob_for(confs[j])
+        full_exp = full_exp + surv
+    }
+    let full_ms: f64 = draft_ms + verify_ms_by_rows[full_rows - 1u64]
+    let full_rate: f64 = (1.0 + full_exp) / full_ms
+
+    let best_k: u64 = cap
+    let best_rate: f64 = full_rate
+    let cur_surv: f64 = 1.0
+    let cur_exp: f64 = 0.0
+    for k in 1u64..cap {
+        cur_surv = cur_surv * cal.prob_for(confs[k - 1u64])
+        cur_exp = cur_exp + cur_surv
+        let ms_k: f64 = draft_ms + verify_ms_by_rows[k]
+        let rate_k: f64 = (1.0 + cur_exp) / ms_k
+        // Only narrow if throughput improves AND we don't sacrifice more than narrow_margin_tok at flat cost
+        if rate_k > best_rate && (full_exp - cur_exp <= VL3_NARROW_MARGIN_TOK || rate_k > full_rate * 1.015) {
+            best_rate = rate_k
+            best_k = k
+        }
+    }
+    best_k.to_u32()
+}

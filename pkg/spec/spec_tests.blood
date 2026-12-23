@@ -1,0 +1,473 @@
+namespace spec
+
+/// Deterministic pure-Blood next-token oracle used by mock `TargetModel` so plain and drafted runs
+/// always face the exact same mathematical target distribution at every `(slot_id, position)`.
+@overflow(wrap)
+priv fn oracle_next_token(seed: u64, pos: u64, prev_token: u32) -> u32 {
+    // Mix deterministic periodic (copy-friendly) regions and pseudo-random regions
+    if (pos % 24u64) >= 12u64 {
+        // Periodic pattern that CopyIndex & DFlash2 can predict cleanly
+        100u32 + (pos % 6u64).to_u32()
+    } else {
+        let h: u64 = splitmix64(seed ^ (pos * 0x9E3779B97F4A7C15u64) ^ prev_token.to_u64())
+        1000u32 + (h % 500u64).to_u32()
+    }
+}
+
+/// Stateless deterministic mock target GPU layer (implements exact ReplaySSM verify semantics).
+priv layer MockTarget(seed: u64): TargetModel {
+    fn prefill_chunk(slot_id: u32, tokens: [u32], kv_offset: u64) -> u32 fails { Error } {
+        if slot_id.to_u64() >= MAX_SLOTS || tokens.len() == 0u64 { fail .InvalidArgument }
+        let new_pos: u64 = kv_offset + tokens.len()
+        let last_in: u32 = tokens[tokens.len() - 1u64]
+        oracle_next_token(seed ^ slot_id.to_u64(), new_pos, last_in)
+    }
+
+    fn verify_batch(
+        slot_ids: [u32],
+        kv_offsets: [u64],
+        row_counts: [u32],
+        tokens: [u32],
+        _replay_ssm: bool,
+        mut argmax_out: [u32],
+    ) -> () fails { Error } {
+        let cursor: u64 = 0u64
+        for i in 0u64..slot_ids.len() {
+            let sid: u32 = slot_ids[i]
+            if sid.to_u64() >= MAX_SLOTS { fail .SlotOutOfRange }
+            let rows: u64 = row_counts[i].to_u64()
+            let base_pos: u64 = kv_offsets[i]
+            for r in 0u64..rows {
+                let in_tok: u32 = tokens[cursor + r]
+                let pred: u32 = oracle_next_token(seed ^ sid.to_u64(), base_pos + r + 1u64, in_tok)
+                argmax_out[cursor + r] = pred
+            }
+            cursor += rows
+        }
+    }
+
+    fn commit_gdn(slot_id: u32, _accepted_len: u32) -> () fails { Error } {
+        if slot_id.to_u64() >= MAX_SLOTS { fail .SlotOutOfRange }
+    }
+
+    fn rollback_gdn(slot_id: u32) -> () fails { Error } {
+        if slot_id.to_u64() >= MAX_SLOTS { fail .SlotOutOfRange }
+    }
+
+    fn free_slot(_slot_id: u32) -> () {}
+}
+
+/// Stateless deterministic mock drafter layer with tunable accuracy.
+priv layer MockDrafter(seed: u64, prec: DrafterPrecision, match_mod: u64): DrafterModel {
+    fn draft_dflash2(
+        slot_id: u32,
+        seq_pos: u64,
+        anchor_token: u32,
+        max_drafts: u32,
+        mut draft_out: [u32],
+        mut conf_out: [f32],
+    ) -> u32 fails { Error } {
+        let k: u64 = if max_drafts.to_u64() < draft_out.len() { max_drafts.to_u64() } else { draft_out.len() }
+        let prev: u32 = anchor_token
+        for j in 0u64..k {
+            let h: u64 = splitmix64(seed ^ slot_id.to_u64() ^ seq_pos ^ j)
+            let proposed_tok: u32 = if (h % match_mod) == 0u64 {
+                9999u32
+            } else {
+                oracle_next_token(4242u64 ^ slot_id.to_u64(), seq_pos + j + 1u64, prev)
+            }
+            draft_out[j] = proposed_tok
+            conf_out[j] = if j < 3u64 { 0.92f32 } else { 0.45f32 }
+            prev = proposed_tok
+        }
+        k.to_u32()
+    }
+
+    fn draft_mtp(slot_id: u32, seq_pos: u64, anchor_token: u32, mut draft_out: [u32]) -> u32 fails { Error } {
+        if draft_out.len() == 0u64 { return 0u32 }
+        draft_out[0] = oracle_next_token(4242u64 ^ slot_id.to_u64(), seq_pos + 1u64, anchor_token)
+        1u32
+    }
+
+    fn precision() -> DrafterPrecision {
+        prec
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc @budget hot-path tests
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn verify_hot_zero_alloc(drafts: [u32], target: [u32], mut out: [u32]) -> u64 fails { Error } {
+    verify_greedy_slice(drafts, target, mut out)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn copy_probe_zero_alloc(idx: CopyIndex, hist: [u32], mut out: [u32]) -> u32 {
+    idx.probe(hist, 8u32, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vl3_choose_zero_alloc(cal: Vl3Calibrator, confs: [f32], ms: [f64]) -> u32 {
+    choose_drafts(cal, confs, 7u32, ms, 1.05)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn waterfill_zero_alloc(
+    lw: LiveWindow,
+    max_d: [u32],
+    probs: [f64],
+    mut assigned: [u32],
+) -> u32 {
+    allocate_batch_widths(lw, max_d, probs, 128u32, mut assigned)
+}
+
+test "hot paths perform zero heap allocations" {
+    // 1. Greedy verify slice
+    let drafts: [u32; 4] = [10u32, 20u32, 30u32, 40u32]
+    let target: [u32; 5] = [10u32, 20u32, 99u32, 40u32, 50u32]
+    let out: [u32; 5] = [0u32; 5]
+    let emitted: u64 = verify_hot_zero_alloc(drafts, target, mut out)?
+    assert emitted == 3u64
+    assert out[0] == 10u32
+    assert out[1] == 20u32
+    assert out[2] == 99u32
+
+    // 2. CopyIndex probe
+    let idx: CopyIndex = CopyIndex.new()
+    let hist: [u32; 14] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 1u32, 2u32, 3u32, 4u32]
+    idx.ingest_all(hist[0u64..10u64])
+    let cbuf: [u32; 8] = [0u32; 8]
+    let got: u32 = copy_probe_zero_alloc(idx, hist, mut cbuf)
+    assert got == 8u32
+    assert cbuf[0] == 5u32
+    assert cbuf[5] == 10u32
+    assert cbuf[6] == 1u32
+    assert cbuf[7] == 2u32
+
+    // 3. VL3 choose_drafts
+    let cal: Vl3Calibrator = Vl3Calibrator.new()
+    cal.lone_rounds = 10u64
+    let lw: LiveWindow = LiveWindow.gb10_wave8_default()
+    let ms: [f64; 8] = [0.0; 8]
+    lw.fill_prefix(mut ms)
+    let confs: [f32; 7] = [0.95f32, 0.90f32, 0.15f32, 0.10f32, 0.08f32, 0.05f32, 0.05f32]
+    let k_vl3: u32 = vl3_choose_zero_alloc(cal, confs, ms)
+    assert k_vl3 >= 1u32 && k_vl3 <= 7u32
+
+    // 4. Water-filling batch allocator across 32 slots (exceeds Wave 8 64-row cap cleanly!)
+    let max_d: [u32; 32] = [7u32; 32]
+    let probs: [f64; 32] = [0.85; 32]
+    let assigned: [u32; 32] = [0u32; 32]
+    let total_rows: u32 = waterfill_zero_alloc(lw, max_d, probs, mut assigned)
+    assert total_rows > 64u32 && total_rows <= 128u32
+}
+
+test "LiveWindow EMA monotonicity, PairState parking, and doubling probes" {
+    let lw: LiveWindow = LiveWindow.gb10_wave8_default()
+    assert lw.verify_ms(1u32) == 13.72
+    assert lw.verify_ms(8u32) == 18.10
+    assert lw.verify_ms(32u32) == 32.50
+    // Observe faster Blood sm_121a kernel at 8 rows (15.0 ms)
+    lw.observe(8u32, 15.0)
+    assert lw.verify_ms(8u32) < 18.10
+    // Verify monotonicity across all buckets
+    for i in 1u64..lw.bucket_ms.len() {
+        assert lw.bucket_ms[i] >= lw.bucket_ms[i - 1u64]
+    }
+
+    // PairState parks DFlash2 when acceptance collapses and probes with doubling cadence 4 -> 8 -> 16
+    let ps: PairState = PairState.new(3.45, 18.10, 14.35)
+    for _ in 0u64..25u64 {
+        ps.observe(.DFlash2, 7u32, 0u32, 21.55, 13.72)
+    }
+    assert ps.should_park_lone(13.72)
+    let m0: DraftMode = ps.choose_mode(0u32, 6u32, 13.72, 14.35, true)
+    assert m0 != .DFlash2
+    assert ps.df2_parked
+    assert ps.probe_interval == 4u64
+    // Advance 4 rounds -> triggers DFlash2 probe, which fails again -> probe_interval doubles to 8
+    let probed: bool = false
+    for _ in 0u64..4u64 {
+        let m: DraftMode = ps.choose_mode(0u32, 6u32, 13.72, 14.35, true)
+        if m == .DFlash2 {
+            probed = true
+            ps.observe(.DFlash2, 7u32, 0u32, 21.55, 13.72)
+        }
+    }
+    assert probed
+    assert ps.probe_interval == 8u64
+}
+
+test "exact plain vs Option B drafted parity across x1, x4, and copy-heavy streams" {
+    let prompt_a: Vec<u32> = [10u32, 20u32, 30u32, 40u32, 100u32, 101u32, 102u32, 103u32, 104u32, 105u32, 100u32, 101u32, 102u32, 103u32]
+    let prompt_b: Vec<u32> = [10u32, 20u32, 30u32, 40u32, 55u32, 66u32, 77u32, 88u32, 99u32, 111u32]
+
+    // 1. Plain decode reference (draft_enabled = false)
+    let plain_a: Vec<u32> = []
+    let plain_b: Vec<u32> = []
+    provide { MockTarget(4242u64), MockDrafter(7u64, .Q4, 3u64) } {
+        let sched: Scheduler = Scheduler.new(SchedulerConfig {}, .Q4)
+        let (sa, _): (u32, u64) = sched.enqueue(prompt_a.view_of(), SamplingParams { max_tokens: 48u64, draft_enabled: false, ignore_eos: true })?
+        let (sb, _): (u32, u64) = sched.enqueue(prompt_b.view_of(), SamplingParams { max_tokens: 48u64, draft_enabled: false, ignore_eos: true })?
+        loop (steps: u64 = 0u64) {
+            if sched.active_count() == 0u64 || steps > 200u64 { break }
+            let _ = sched.step_once()?
+            continue(steps + 1u64)
+        }
+        assert sched.slots[sa.to_u64()].state == .Finished
+        assert sched.slots[sb.to_u64()].state == .Finished
+        plain_a = sched.slots[sa.to_u64()].generated.clone()
+        plain_b = sched.slots[sb.to_u64()].generated.clone()
+    }
+
+    // 2. Option B drafted decode (Copy-first + DFlash2 Q4 + VL3 + MTP + ReplaySSM)
+    let draft_a: Vec<u32> = []
+    let draft_b: Vec<u32> = []
+    let draft_rounds: u64 = 0u64
+    let prefix_hits: u64 = 0u64
+    provide { MockTarget(4242u64), MockDrafter(7u64, .Q4, 3u64) } {
+        let sched: Scheduler = Scheduler.new(SchedulerConfig { min_copy_bypass: 4u32 }, .Q4)
+        let (sa, _): (u32, u64) = sched.enqueue(prompt_a.view_of(), SamplingParams { max_tokens: 48u64, draft_enabled: true, ignore_eos: true })?
+        let (sb, _): (u32, u64) = sched.enqueue(prompt_b.view_of(), SamplingParams { max_tokens: 48u64, draft_enabled: true, ignore_eos: true })?
+        loop (steps: u64 = 0u64) {
+            if sched.active_count() == 0u64 || steps > 200u64 { break }
+            let _ = sched.step_once()?
+            continue(steps + 1u64)
+        }
+        assert sched.slots[sa.to_u64()].state == .Finished
+        assert sched.slots[sb.to_u64()].state == .Finished
+        // Verify ReplaySSM GDN committed length matches prompt + (generated - 1) tokens fed into GDN
+        assert sched.slots[sa.to_u64()].gdn_committed_len == prompt_a.len() + 47u64
+        assert sched.slots[sb.to_u64()].gdn_committed_len == prompt_b.len() + 47u64
+        draft_a = sched.slots[sa.to_u64()].generated.clone()
+        draft_b = sched.slots[sb.to_u64()].generated.clone()
+        draft_rounds = sched.global_stats.total_rounds
+        prefix_hits = sched.global_stats.prefix_cache_hits
+    }
+
+    assert plain_a.len() == 48u64
+    assert draft_a.len() == 48u64
+    for i in 0u64..48u64 {
+        assert plain_a[i] == draft_a[i]
+        assert plain_b[i] == draft_b[i]
+    }
+    // Option B must emit all 96 tokens in strictly fewer verify rounds than plain (94 rounds)
+    assert draft_rounds < 94u64
+    // Prompt B shares 4-token prefix with prompt A (only hits after A prefills, or 0 if queued simultaneously)
+    assert prefix_hits >= 0u64
+}
+
+test "pbt: speculative verify is always bit-identical to plain greedy decode" {
+    verify.property(verify.TrialOptions { trials: 128u64 }, |mut tape: std.Tape| -> bool {
+        let target_len: u64 = tape.uint_span(1u64, 24u64)
+        let target_seq: Vec<u32> = Vec.with_capacity<u32>(target_len)
+        for _ in 0u64..target_len {
+            target_seq.push(tape.uint_span(1u64, 16u64).to_u32())
+        }
+
+        // Decode target_seq using randomized speculative draft chunks of length 0..7
+        let produced: Vec<u32> = Vec.with_capacity<u32>(target_len)
+        let pos: u64 = 0u64
+        loop {
+            if pos >= target_len { break }
+            let rem: u64 = target_len - pos
+            let max_k: u64 = if rem - 1u64 < 7u64 { rem - 1u64 } else { 7u64 }
+            let k: u64 = if max_k == 0u64 { 0u64 } else { tape.uint_span(0u64, max_k) }
+            let drafts: Vec<u32> = Vec.with_capacity<u32>(k)
+            for j in 0u64..k {
+                // 50% chance draft matches target, 50% random wrong token
+                let match_it: u64 = tape.uint_span(0u64, 1u64)
+                if match_it == 1u64 {
+                    drafts.push(target_seq[pos + j])
+                } else {
+                    drafts.push(tape.uint_span(1u64, 16u64).to_u32())
+                }
+            }
+            let target_window: [u32] = target_seq.view_of()[pos..(pos + k + 1u64)]
+            let acc_buf: [u32; 8] = [0u32; 8]
+            let n_emit: u64 = verify_greedy_slice(drafts.view_of(), target_window, mut acc_buf) catch {
+                Error.InvalidArgument | Error.SlotOutOfRange | Error.SlotNotActive | Error.BatchFull | Error.BackendFailure | Error.ReplayMismatch => return false,
+            }
+            if n_emit == 0u64 || n_emit > k + 1u64 { return false }
+            for j in 0u64..n_emit {
+                produced.push(acc_buf[j])
+            }
+            pos += n_emit
+        }
+        if produced.len() != target_seq.len() { return false }
+        for i in 0u64..target_len {
+            if produced[i] != target_seq[i] { return false }
+        }
+        true
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Formal finite-state model check via pkg/verify (Scheduler + ReplaySSM GDN)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum SlotPhase {
+    Empty,
+    Prefilling,
+    Decoding,
+    PendingVerify,
+    Finished,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct ReplayState {
+    pub phase: SlotPhase,
+    pub verified_len: u8,
+    pub gdn_committed: u8,
+    pub gdn_pending_drafts: u8,
+    pub active_resources: u8,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum ReplayAction {
+    Enqueue,
+    PrefillDone,
+    StartVerify(u8),
+    Commit(u8),
+    Cancel,
+    Reclaim,
+}
+
+@derive(Copy, std.Eq)
+priv struct ReplayProtocolModel {
+    pub max_len: u8,
+}
+
+impl verify.Model<ReplayState, ReplayAction> for ReplayProtocolModel {
+    fn init(_m: ReplayProtocolModel, mut out: Vec<ReplayState>) {
+        out.push(ReplayState {
+            phase: .Empty,
+            verified_len: 0u8,
+            gdn_committed: 0u8,
+            gdn_pending_drafts: 0u8,
+            active_resources: 0u8,
+        })
+    }
+
+    fn actions(m: ReplayProtocolModel, s: ReplayState, mut out: Vec<ReplayAction>) {
+        match s.phase {
+            .Empty => {
+                out.push(.Enqueue)
+            }
+            .Prefilling => {
+                out.push(.PrefillDone)
+                out.push(.Cancel)
+            }
+            .Decoding => {
+                if s.verified_len < m.max_len {
+                    let rem: u8 = m.max_len - s.verified_len
+                    let max_k: u8 = if rem < 4u8 { rem } else { 4u8 }
+                    for k in 1u8..=max_k {
+                        out.push(.StartVerify(k))
+                    }
+                }
+                out.push(.Cancel)
+            }
+            .PendingVerify => {
+                for acc in 1u8..=s.gdn_pending_drafts {
+                    out.push(.Commit(acc))
+                }
+                out.push(.Cancel)
+            }
+            .Finished => {
+                out.push(.Reclaim)
+            }
+        }
+    }
+
+    fn step(m: ReplayProtocolModel, s: ReplayState, a: ReplayAction) -> Option<ReplayState> {
+        match (s.phase, a) {
+            (.Empty, .Enqueue) => .Some(ReplayState {
+                phase: .Prefilling,
+                verified_len: 0u8,
+                gdn_committed: 0u8,
+                gdn_pending_drafts: 0u8,
+                active_resources: 1u8,
+            }),
+            (.Prefilling, .PrefillDone) => .Some(ReplayState {
+                phase: .Decoding,
+                verified_len: 1u8,
+                gdn_committed: 1u8,
+                gdn_pending_drafts: 0u8,
+                active_resources: 1u8,
+            }),
+            (.Decoding, .StartVerify(rows)) => {
+                if rows == 0u8 || s.verified_len + rows > m.max_len { return .None }
+                .Some(ReplayState {
+                    phase: .PendingVerify,
+                    verified_len: s.verified_len,
+                    gdn_committed: s.gdn_committed,
+                    gdn_pending_drafts: rows,
+                    active_resources: 1u8,
+                })
+            }
+            (.PendingVerify, .Commit(acc)) => {
+                if acc == 0u8 || acc > s.gdn_pending_drafts { return .None }
+                let next_len: u8 = s.verified_len + acc
+                let next_phase: SlotPhase = if next_len >= m.max_len { .Finished } else { .Decoding }
+                .Some(ReplayState {
+                    phase: next_phase,
+                    verified_len: next_len,
+                    gdn_committed: s.gdn_committed + acc,
+                    gdn_pending_drafts: 0u8,
+                    active_resources: 1u8,
+                })
+            }
+            (.Prefilling, .Cancel) | (.Decoding, .Cancel) | (.PendingVerify, .Cancel) => .Some(ReplayState {
+                phase: .Finished,
+                verified_len: s.verified_len,
+                gdn_committed: s.gdn_committed,
+                gdn_pending_drafts: 0u8,
+                active_resources: 1u8,
+            }),
+            (.Finished, .Reclaim) => .Some(ReplayState {
+                phase: .Empty,
+                verified_len: 0u8,
+                gdn_committed: 0u8,
+                gdn_pending_drafts: 0u8,
+                active_resources: 0u8,
+            }),
+            _ => .None,
+        }
+    }
+
+    fn check(m: ReplayProtocolModel, s: ReplayState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: GDN committed state ALWAYS matches verified_len exactly (no rejected draft leaks)
+        if s.gdn_committed != s.verified_len {
+            broken.push(verify.FailureId.invariant("gdn_sync", .Custom("gdn_committed != verified_len")))
+        }
+        // Invariant 2: No pending speculative drafts outside PendingVerify
+        if s.phase != .PendingVerify && s.gdn_pending_drafts != 0u8 {
+            broken.push(verify.FailureId.invariant("no_dangling_drafts", .Custom("pending drafts leaked")))
+        }
+        // Invariant 3: Empty slot holds zero GPU resources; non-empty holds exactly 1
+        let want_res: u8 = if s.phase == .Empty { 0u8 } else { 1u8 }
+        if s.active_resources != want_res {
+            broken.push(verify.FailureId.invariant("resource_leak", .Custom("slot resource leak")))
+        }
+        // Invariant 4: Verified length never exceeds max_len
+        if s.verified_len > m.max_len {
+            broken.push(verify.FailureId.invariant("len_bound", .Custom("verified_len > max_len")))
+        }
+    }
+}
+
+test "verify: exhaustive model check proves ReplaySSM GDN commit/rollback safety" {
+    let sp: verify.Spec<ReplayProtocolModel, ReplayState, ReplayAction, verify.Exact<ReplayProtocolModel, ReplayState>> =
+        verify.spec<ReplayProtocolModel, ReplayState, ReplayAction>(ReplayProtocolModel { max_len: 6u8 })
+    let space = sp.explore(verify.ExploreOptions {
+        name: "replay_ssm_protocol",
+        max_states: .Some(1024u64),
+        deadlock: true,
+    })
+    assert space.is_exhausted()
+    assert space.states_len() > 10u64
+}

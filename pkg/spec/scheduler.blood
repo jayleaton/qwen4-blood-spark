@@ -1,0 +1,627 @@
+/// Continuous-batch speculative scheduler (up to 32 concurrent slots) with:
+/// - Chunked prefill (8192 solo / 1536 interleaved so incoming prefills never starve decode)
+/// - Prefix KV cache matching across requests
+/// - Option B (Copy-first bypass + DFlash2 + copy-graft tail + VL3 narrowing + MTP + Plain)
+/// - Dynamic marginal-dE/dT water-filling batch widths up to `max_batch_rows`
+/// - ReplaySSM deferred GDN commit/rollback via `TargetModel` service
+namespace spec
+
+pub const MAX_SLOTS: u64 = 32u64
+pub const CHUNK_SOLO: u64 = 8192u64
+pub const CHUNK_INTERLEAVED: u64 = 1536u64
+pub const MAX_DRAFTS_PER_SLOT: u64 = 16u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SlotState {
+    Empty,
+    Queued,
+    Prefilling,
+    Decoding,
+    Finished,
+    Cancelled,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FinishReason {
+    None,
+    Stop,
+    Length,
+    Cancelled,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Stats {
+    pub total_rounds: u64 = 0u64,
+    pub copy_rounds: u64 = 0u64,
+    pub dflash2_rounds: u64 = 0u64,
+    pub mtp_rounds: u64 = 0u64,
+    pub plain_rounds: u64 = 0u64,
+    pub drafted_tokens: u64 = 0u64,
+    pub accepted_draft_tokens: u64 = 0u64,
+    pub emitted_tokens: u64 = 0u64,
+    pub prefill_chunks: u64 = 0u64,
+    pub prefix_cache_hits: u64 = 0u64,
+}
+
+pub fn Stats.mean_accept_len(s: Stats) -> f64 {
+    if s.total_rounds == 0u64 { return 1.0 }
+    s.emitted_tokens.to_f64() / s.total_rounds.to_f64()
+}
+
+pub struct RequestSlot {
+    pub slot_id: u32,
+    pub req_id: u64,
+    pub state: SlotState,
+    pub finish_reason: FinishReason,
+    pub params: SamplingParams,
+    pub prompt_tokens: Vec<u32>,
+    pub prefill_pos: u64,
+    pub generated: Vec<u32>,
+    pub full_history: Vec<u32>,
+    pub anchor_token: u32,
+    pub has_anchor: bool,
+    pub gdn_committed_len: u64,
+    pub copy_index: CopyIndex,
+    pub pair: PairState,
+    pub vl3: Vl3Calibrator,
+    pub stats: Stats,
+}
+
+priv fn RequestSlot.empty(slot_id: u32, lw: LiveWindow, draft_ms: f64) -> RequestSlot {
+    RequestSlot {
+        slot_id,
+        req_id: 0u64,
+        state: .Empty,
+        finish_reason: .None,
+        params: SamplingParams {},
+        prompt_tokens: [],
+        prefill_pos: 0u64,
+        generated: [],
+        full_history: [],
+        anchor_token: 0u32,
+        has_anchor: false,
+        gdn_committed_len: 0u64,
+        copy_index: CopyIndex.new(),
+        pair: PairState.new(draft_ms, lw.verify_ms(8u32), lw.verify_ms(2u32)),
+        vl3: Vl3Calibrator.new(),
+        stats: Stats {},
+    }
+}
+
+pub struct PrefixEntry {
+    pub tokens: Vec<u32>,
+}
+
+/// Simple longest-prefix KV cache tracker (stores recently prefilled prompt prefixes).
+pub struct PrefixCache {
+    pub entries: Vec<PrefixEntry>,
+    pub max_entries: u64,
+}
+
+pub fn PrefixCache.new(max_entries: u64) -> PrefixCache {
+    PrefixCache {
+        entries: [],
+        max_entries,
+    }
+}
+
+/// Returns longest shared prefix length (at least 1 token left to prefill so anchor logits are produced).
+pub fn PrefixCache.match_len(pc: PrefixCache, prompt: [u32]) -> u64 {
+    if prompt.len() <= 1u64 { return 0u64 }
+    let best: u64 = 0u64
+    let max_hit: u64 = prompt.len() - 1u64
+    for e in 0u64..pc.entries.len() {
+        let cached: [u32] = pc.entries[e].tokens.view_of()
+        let limit: u64 = if cached.len() < max_hit { cached.len() } else { max_hit }
+        let matched: u64 = loop (k: u64 = 0u64) {
+            if k >= limit || cached[k] != prompt[k] { break k }
+            continue(k + 1u64)
+        }
+        if matched > best { best = matched }
+    }
+    best
+}
+
+pub fn PrefixCache.insert(mut pc: PrefixCache, prompt: [u32]) {
+    if prompt.len() < 8u64 { return }
+    let copy: Vec<u32> = Vec.with_capacity<u32>(prompt.len())
+    for i in 0u64..prompt.len() {
+        copy.push(prompt[i])
+    }
+    if pc.entries.len() >= pc.max_entries && pc.max_entries > 0u64 {
+        // Evict oldest entry (slot 0)
+        let n: u64 = pc.entries.len()
+        for i in 0u64..(n - 1u64) {
+            pc.entries[i] = pc.entries[i + 1u64].clone()
+        }
+        let _ = pc.entries.pop() ?? PrefixEntry { tokens: [] }
+    }
+    pc.entries.push(PrefixEntry { tokens: move copy })
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SchedulerConfig {
+    pub max_slots: u64 = MAX_SLOTS,
+    pub max_batch_rows: u32 = DEFAULT_MAX_BATCH_ROWS,
+    pub min_copy_bypass: u32 = COPY_DEFAULT_MIN_BYPASS,
+    pub eos_token_id: u32 = 248046u32,
+    pub eot_token_id: u32 = 248044u32,
+    pub chunk_solo: u64 = CHUNK_SOLO,
+    pub chunk_interleaved: u64 = CHUNK_INTERLEAVED,
+    pub enable_copy_draft: bool = true,
+    pub enable_vl3: bool = true,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct StepSummary {
+    pub did_prefill: bool,
+    pub decode_slots: u32,
+    pub total_verify_rows: u32,
+    pub tokens_emitted: u32,
+}
+
+/// Continuous-batch speculative scheduler owning up to 32 active request slots.
+pub struct Scheduler {
+    pub config: SchedulerConfig,
+    pub live_window: LiveWindow,
+    pub prefix_cache: PrefixCache,
+    pub slots: Vec<RequestSlot>,
+    pub next_req_id: u64,
+    pub global_stats: Stats,
+}
+
+pub fn Scheduler.new(config: SchedulerConfig, draft_precision: DrafterPrecision) -> Scheduler {
+    let lw: LiveWindow = LiveWindow.gb10_wave8_default()
+    let cap: u64 = if config.max_slots > MAX_SLOTS { MAX_SLOTS } else { config.max_slots }
+    let draft_ms: f64 = draft_precision.default_draft_ms()
+    let slots: Vec<RequestSlot> = Vec.with_capacity<RequestSlot>(cap)
+    for i in 0u64..cap {
+        slots.push(RequestSlot.empty(i.to_u32(), lw, draft_ms))
+    }
+    Scheduler {
+        config,
+        live_window: lw,
+        prefix_cache: PrefixCache.new(32u64),
+        slots,
+        next_req_id: 1u64,
+        global_stats: Stats {},
+    }
+}
+
+pub fn Scheduler.active_count(sched: Scheduler) -> u64 {
+    let c: u64 = 0u64
+    for i in 0u64..sched.slots.len() {
+        let st: SlotState = sched.slots[i].state
+        if st == .Queued || st == .Prefilling || st == .Decoding {
+            c += 1u64
+        }
+    }
+    c
+}
+
+/// Enqueues a new request into the first free slot and returns `(slot_id, req_id)`.
+pub fn Scheduler.enqueue(
+    mut sched: Scheduler,
+    prompt_tokens: [u32],
+    params: SamplingParams,
+) -> (u32, u64) fails { Error } {
+    if prompt_tokens.len() == 0u64 { fail .InvalidArgument }
+    let free_idx: u64 = sched.slots.len()
+    for i in 0u64..sched.slots.len() {
+        if sched.slots[i].state == .Empty {
+            free_idx = i
+            break
+        }
+    }
+    if free_idx >= sched.slots.len() { fail .BatchFull }
+
+    let req_id: u64 = sched.next_req_id
+    sched.next_req_id += 1u64
+    let hit: u64 = sched.prefix_cache.match_len(prompt_tokens)
+    sched.slots[free_idx].req_id = req_id
+    sched.slots[free_idx].state = .Queued
+    sched.slots[free_idx].finish_reason = .None
+    sched.slots[free_idx].params = params
+    sched.slots[free_idx].prompt_tokens = Vec.with_capacity<u32>(prompt_tokens.len())
+    sched.slots[free_idx].full_history = Vec.with_capacity<u32>(prompt_tokens.len() + params.max_tokens)
+    for i in 0u64..prompt_tokens.len() {
+        let t: u32 = prompt_tokens[i]
+        sched.slots[free_idx].prompt_tokens.push(t)
+        sched.slots[free_idx].full_history.push(t)
+    }
+    sched.slots[free_idx].prefill_pos = hit
+    sched.slots[free_idx].generated = Vec.with_capacity<u32>(params.max_tokens)
+    sched.slots[free_idx].anchor_token = 0u32
+    sched.slots[free_idx].has_anchor = false
+    sched.slots[free_idx].gdn_committed_len = hit
+    sched.slots[free_idx].copy_index.reset()
+    sched.slots[free_idx].copy_index.ingest_all(prompt_tokens)
+    sched.slots[free_idx].vl3 = Vl3Calibrator.new()
+    sched.slots[free_idx].stats = Stats { prefix_cache_hits: hit }
+    sched.global_stats.prefix_cache_hits += hit
+    (free_idx.to_u32(), req_id)
+}
+
+/// Cancels a live slot, rolls back uncommitted GDN state, and releases GPU slot resources.
+pub fn Scheduler.cancel_slot(mut sched: Scheduler, slot_id: u32) -> () needs { TargetModel } fails { Error } {
+    let idx: u64 = slot_id.to_u64()
+    if idx >= sched.slots.len() { fail .SlotOutOfRange }
+    let st: SlotState = sched.slots[idx].state
+    if st == .Empty { return }
+    TargetModel.rollback_gdn(slot_id)?
+    TargetModel.free_slot(slot_id)
+    sched.slots[idx].state = .Cancelled
+    sched.slots[idx].finish_reason = .Cancelled
+}
+
+/// Reclaims a finished or cancelled slot back to `Empty` after caller reads generated output.
+pub fn Scheduler.reclaim_slot(mut sched: Scheduler, slot_id: u32) -> () needs { TargetModel } fails { Error } {
+    let idx: u64 = slot_id.to_u64()
+    if idx >= sched.slots.len() { fail .SlotOutOfRange }
+    let st: SlotState = sched.slots[idx].state
+    if st == .Finished || st == .Cancelled {
+        TargetModel.free_slot(slot_id)
+        sched.slots[idx].state = .Empty
+        sched.slots[idx].prompt_tokens = []
+        sched.slots[idx].generated = []
+        sched.slots[idx].full_history = []
+    }
+}
+
+priv fn is_stop_token(cfg: SchedulerConfig, params: SamplingParams, tok: u32) -> bool {
+    if params.ignore_eos { return false }
+    tok == cfg.eos_token_id || tok == cfg.eot_token_id
+}
+
+/// Advances one scheduler tick:
+/// - Prefills one chunk of a Queued/Prefilling request (using `chunk_interleaved` if decode slots exist), OR
+/// - Runs one batched speculative verify step across all active Decoding slots.
+pub fn Scheduler.step_once(
+    mut sched: Scheduler,
+) -> StepSummary needs { TargetModel, DrafterModel } fails { Error } {
+    let decode_indices: Vec<u64> = Vec.with_capacity<u64>(MAX_SLOTS)
+    let prefill_idx: u64 = sched.slots.len()
+    for i in 0u64..sched.slots.len() {
+        let st: SlotState = sched.slots[i].state
+        if st == .Decoding {
+            decode_indices.push(i)
+        } else if (st == .Queued || st == .Prefilling) && prefill_idx >= sched.slots.len() {
+            prefill_idx = i
+        }
+    }
+
+    // 1. Chunked prefill pass (interleaved chunk size when decode slots are waiting)
+    if prefill_idx < sched.slots.len() {
+        let chunk_cap: u64 = if decode_indices.len() > 0u64 {
+            sched.config.chunk_interleaved
+        } else {
+            sched.config.chunk_solo
+        }
+        let slot_id: u32 = sched.slots[prefill_idx].slot_id
+        let pos: u64 = sched.slots[prefill_idx].prefill_pos
+        let total: u64 = sched.slots[prefill_idx].prompt_tokens.len()
+        let rem: u64 = total - pos
+        let take: u64 = if rem < chunk_cap { rem } else { chunk_cap }
+        let chunk_slice: [u32] = sched.slots[prefill_idx].prompt_tokens.view_of()[pos..(pos + take)]
+        sched.slots[prefill_idx].state = .Prefilling
+        let next_tok: u32 = TargetModel.prefill_chunk(slot_id, chunk_slice, pos)?
+        sched.slots[prefill_idx].prefill_pos = pos + take
+        sched.slots[prefill_idx].gdn_committed_len = pos + take
+        sched.slots[prefill_idx].stats.prefill_chunks += 1u64
+        sched.global_stats.prefill_chunks += 1u64
+
+        if sched.slots[prefill_idx].prefill_pos >= total {
+            sched.prefix_cache.insert(sched.slots[prefill_idx].prompt_tokens.view_of())
+            // First generated token arrives directly from prefill logits!
+            let emitted: u32 = 0u32
+            if sched.slots[prefill_idx].params.max_tokens == 0u64 {
+                sched.slots[prefill_idx].state = .Finished
+                sched.slots[prefill_idx].finish_reason = .Length
+            } else {
+                sched.slots[prefill_idx].generated.push(next_tok)
+                sched.slots[prefill_idx].full_history.push(next_tok)
+                let new_end: u64 = sched.slots[prefill_idx].full_history.len() - 1u64
+                let hist_view: [u32] = sched.slots[prefill_idx].full_history.view_of()
+                sched.slots[prefill_idx].copy_index.ingest_at(hist_view, new_end)
+                sched.slots[prefill_idx].anchor_token = next_tok
+                sched.slots[prefill_idx].has_anchor = true
+                sched.slots[prefill_idx].stats.emitted_tokens += 1u64
+                sched.global_stats.emitted_tokens += 1u64
+                emitted = 1u32
+                if is_stop_token(sched.config, sched.slots[prefill_idx].params, next_tok) {
+                    sched.slots[prefill_idx].state = .Finished
+                    sched.slots[prefill_idx].finish_reason = .Stop
+                } else if sched.slots[prefill_idx].generated.len() >= sched.slots[prefill_idx].params.max_tokens {
+                    sched.slots[prefill_idx].state = .Finished
+                    sched.slots[prefill_idx].finish_reason = .Length
+                } else {
+                    sched.slots[prefill_idx].state = .Decoding
+                }
+            }
+            return StepSummary {
+                did_prefill: true,
+                decode_slots: decode_indices.len().to_u32(),
+                total_verify_rows: take.to_u32(),
+                tokens_emitted: emitted,
+            }
+        }
+        return StepSummary {
+            did_prefill: true,
+            decode_slots: decode_indices.len().to_u32(),
+            total_verify_rows: take.to_u32(),
+            tokens_emitted: 0u32,
+        }
+    }
+
+    // 2. Continuous-batch speculative decode round across all Decoding slots
+    let n_dec: u64 = decode_indices.len()
+    if n_dec == 0u64 {
+        return StepSummary {
+            did_prefill: false,
+            decode_slots: 0u32,
+            total_verify_rows: 0u32,
+            tokens_emitted: 0u32,
+        }
+    }
+
+    let plain_1r_ms: f64 = sched.live_window.verify_ms(1u32)
+    let mtp_2r_ms: f64 = sched.live_window.verify_ms(2u32)
+    let draft_ms: f64 = DrafterModel.precision().default_draft_ms()
+    let prefix_ms: [f64; 16] = [0.0; 16]
+    sched.live_window.fill_prefix(mut prefix_ms)
+
+    // Stage A: Draft proposal per active decode slot
+    let slot_modes: Vec<DraftMode> = Vec.with_capacity<DraftMode>(n_dec)
+    let raw_counts: Vec<u32> = Vec.with_capacity<u32>(n_dec)
+    let slot_probs: Vec<f64> = Vec.with_capacity<f64>(n_dec)
+    let all_drafts: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n_dec)
+    let all_confs: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_dec)
+
+    for di in 0u64..n_dec {
+        let sidx: u64 = decode_indices[di]
+        let slot_id: u32 = sched.slots[sidx].slot_id
+        let rem_tokens: u64 = sched.slots[sidx].params.max_tokens - sched.slots[sidx].generated.len()
+        // Never propose more drafts than `rem_tokens - 1` (since bonus token adds +1)
+        let cap_by_max: u32 = if rem_tokens <= 1u64 {
+            0u32
+        } else if rem_tokens - 1u64 > MAX_DRAFTS_PER_SLOT {
+            MAX_DRAFTS_PER_SLOT.to_u32()
+        } else {
+            (rem_tokens - 1u64).to_u32()
+        }
+
+        let buf: [u32; 16] = [0u32; 16]
+        let conf_buf: [f32; 16] = [0.85f32; 16]
+        let copy_avail: u32 = if sched.config.enable_copy_draft && cap_by_max > 0u32 {
+            sched.slots[sidx].copy_index.probe(
+                sched.slots[sidx].full_history.view_of(),
+                cap_by_max,
+                mut buf,
+            )
+        } else {
+            0u32
+        }
+
+        let chosen_mode: DraftMode = if cap_by_max == 0u32 {
+            .Plain
+        } else {
+            sched.slots[sidx].pair.choose_mode(
+                copy_avail,
+                sched.config.min_copy_bypass,
+                plain_1r_ms,
+                mtp_2r_ms,
+                sched.slots[sidx].params.draft_enabled,
+            )
+        }
+
+        let proposed: u32 = 0u32
+        let surv_p: f64 = 0.0
+        match chosen_mode {
+            .Plain => {
+                proposed = 0u32
+                surv_p = 0.0
+            }
+            .Copy => {
+                let marg: f64 = sched.live_window.marginal_ms(1u32)
+                let opt_k: u32 = choose_copy_depth(copy_avail, sched.slots[sidx].pair.copy_acc_rate, plain_1r_ms, marg)
+                proposed = if opt_k > 0u32 { opt_k } else { copy_avail }
+                if proposed > cap_by_max { proposed = cap_by_max }
+                surv_p = sched.slots[sidx].pair.copy_acc_rate
+            }
+            .Mtp => {
+                let mtp_k: u32 = DrafterModel.draft_mtp(
+                    slot_id,
+                    sched.slots[sidx].gdn_committed_len,
+                    sched.slots[sidx].anchor_token,
+                    mut buf,
+                )?
+                proposed = if mtp_k > cap_by_max { cap_by_max } else { mtp_k }
+                surv_p = sched.slots[sidx].pair.mtp_acc_ema
+            }
+            .DFlash2 => {
+                let df2_cap: u32 = if cap_by_max > 7u32 { 7u32 } else { cap_by_max }
+                let df2_k: u32 = DrafterModel.draft_dflash2(
+                    slot_id,
+                    sched.slots[sidx].gdn_committed_len,
+                    sched.slots[sidx].anchor_token,
+                    df2_cap,
+                    mut buf,
+                    mut conf_buf,
+                )?
+                // Apply VL3 adaptive width narrowing on lone stream (n_dec == 1)
+                let after_vl3: u32 = if n_dec == 1u64 && sched.config.enable_vl3 && df2_k > 1u32 {
+                    choose_drafts(sched.slots[sidx].vl3, conf_buf, df2_k, prefix_ms, draft_ms)
+                } else {
+                    df2_k
+                }
+                // Copy-graft tail extension when VL3/drafter left room below df2_cap
+                let after_graft: u32 = if sched.config.enable_copy_draft && after_vl3 < df2_cap && after_vl3 > 0u32 {
+                    sched.slots[sidx].copy_index.graft_tail(
+                        sched.slots[sidx].full_history.view_of(),
+                        after_vl3,
+                        df2_cap,
+                        mut buf,
+                    )
+                } else {
+                    after_vl3
+                }
+                proposed = after_graft
+                // Geometric mean proxy for batch water-filling
+                if proposed > 0u32 {
+                    let sum_p: f64 = 0.0
+                    for j in 0u32..proposed {
+                        sum_p = sum_p + sched.slots[sidx].vl3.prob_for(conf_buf[j.to_u64()])
+                    }
+                    surv_p = sum_p / proposed.to_f64()
+                }
+            }
+        }
+
+        let d_vec: Vec<u32> = Vec.with_capacity<u32>(proposed.to_u64())
+        let c_vec: Vec<f32> = Vec.with_capacity<f32>(proposed.to_u64())
+        for j in 0u32..proposed {
+            d_vec.push(buf[j.to_u64()])
+            c_vec.push(conf_buf[j.to_u64()])
+        }
+        slot_modes.push(chosen_mode)
+        raw_counts.push(proposed)
+        slot_probs.push(surv_p)
+        all_drafts.push(move d_vec)
+        all_confs.push(move c_vec)
+    }
+
+    // Stage B: Water-filling batch width allocation (respects `max_batch_rows` without 64-row cliff)
+    let assigned: [u32; 32] = [0u32; 32]
+    for di in 0u64..n_dec {
+        assigned[di] = raw_counts[di]
+    }
+    let total_rows: u32 = if n_dec > 1u64 {
+        allocate_batch_widths(
+            sched.live_window,
+            raw_counts.view_of(),
+            slot_probs.view_of(),
+            sched.config.max_batch_rows,
+            mut assigned[0u64..n_dec],
+        )
+    } else {
+        1u32 + raw_counts[0]
+    }
+
+    // Stage C: Pack flat verify batch `[anchor, draft_0, ..., draft_{k-1}]` per slot
+    let batch_slot_ids: Vec<u32> = Vec.with_capacity<u32>(n_dec)
+    let batch_kv_offsets: Vec<u64> = Vec.with_capacity<u64>(n_dec)
+    let batch_row_counts: Vec<u32> = Vec.with_capacity<u32>(n_dec)
+    let batch_tokens: Vec<u32> = Vec.with_capacity<u32>(total_rows.to_u64())
+    for di in 0u64..n_dec {
+        let sidx: u64 = decode_indices[di]
+        let k: u32 = assigned[di]
+        batch_slot_ids.push(sched.slots[sidx].slot_id)
+        batch_kv_offsets.push(sched.slots[sidx].gdn_committed_len)
+        batch_row_counts.push(k + 1u32)
+        batch_tokens.push(sched.slots[sidx].anchor_token)
+        for j in 0u32..k {
+            batch_tokens.push(all_drafts[di][j.to_u64()])
+        }
+    }
+
+    let argmax_arr: [u32; 512] = [0u32; 512]
+    let total_rows_u64: u64 = total_rows.to_u64()
+    if total_rows_u64 > 512u64 { fail .InvalidArgument }
+    TargetModel.verify_batch(
+        batch_slot_ids.view_of(),
+        batch_kv_offsets.view_of(),
+        batch_row_counts.view_of(),
+        batch_tokens.view_of(),
+        true,
+        mut argmax_arr[0u64..total_rows_u64],
+    )?
+
+    // Stage D: Exact verification, ReplaySSM commit at exact verified boundary, and controller updates
+    let cursor: u64 = 0u64
+    let step_emitted: u32 = 0u32
+    let round_verify_ms: f64 = sched.live_window.verify_ms(total_rows)
+
+    for di in 0u64..n_dec {
+        let sidx: u64 = decode_indices[di]
+        let slot_id: u32 = sched.slots[sidx].slot_id
+        let k: u32 = assigned[di]
+        let rows_i: u64 = k.to_u64() + 1u64
+        let target_slice: [u32] = argmax_arr[cursor..(cursor + rows_i)]
+        let draft_slice: [u32] = all_drafts[di].view_of()[0u64..k.to_u64()]
+        cursor += rows_i
+
+        let accepted_buf: [u32; 17] = [0u32; 17]
+        let emitted_n: u64 = verify_greedy_slice(draft_slice, target_slice, mut accepted_buf)?
+        let accepted_drafts: u32 = (emitted_n - 1u64).to_u32()
+
+        // Append verified tokens & update CopyIndex, checking stop conditions per token
+        let mode_i: DraftMode = slot_modes[di]
+        let actual_emitted: u32 = 0u32
+        for t in 0u64..emitted_n {
+            let tok: u32 = accepted_buf[t]
+            sched.slots[sidx].generated.push(tok)
+            sched.slots[sidx].full_history.push(tok)
+            let new_end: u64 = sched.slots[sidx].full_history.len() - 1u64
+            let hist_v: [u32] = sched.slots[sidx].full_history.view_of()
+            sched.slots[sidx].copy_index.ingest_at(hist_v, new_end)
+            sched.slots[sidx].anchor_token = tok
+            actual_emitted += 1u32
+            if is_stop_token(sched.config, sched.slots[sidx].params, tok) {
+                sched.slots[sidx].state = .Finished
+                sched.slots[sidx].finish_reason = .Stop
+                break
+            }
+            if sched.slots[sidx].generated.len() >= sched.slots[sidx].params.max_tokens {
+                sched.slots[sidx].state = .Finished
+                sched.slots[sidx].finish_reason = .Length
+                break
+            }
+        }
+
+        // Commit GDN recurrent state to exact emitted verified length (anchor + accepted_drafts up to stop)
+        TargetModel.commit_gdn(slot_id, actual_emitted)?
+        sched.slots[sidx].gdn_committed_len += actual_emitted.to_u64()
+
+        // Update VL3 + PairState + telemetry
+        let eff_round_ms: f64 = if mode_i == .DFlash2 { draft_ms + round_verify_ms } else { round_verify_ms }
+        if mode_i == .DFlash2 && k > 0u32 {
+            sched.slots[sidx].vl3.observe(all_confs[di].view_of(), k.to_u64(), accepted_drafts.to_u64())
+        }
+        sched.slots[sidx].pair.observe(mode_i, k, accepted_drafts, eff_round_ms, plain_1r_ms)
+
+        sched.slots[sidx].stats.total_rounds += 1u64
+        sched.slots[sidx].stats.drafted_tokens += k.to_u64()
+        sched.slots[sidx].stats.accepted_draft_tokens += accepted_drafts.to_u64()
+        sched.slots[sidx].stats.emitted_tokens += actual_emitted.to_u64()
+        sched.global_stats.total_rounds += 1u64
+        sched.global_stats.drafted_tokens += k.to_u64()
+        sched.global_stats.accepted_draft_tokens += accepted_drafts.to_u64()
+        sched.global_stats.emitted_tokens += actual_emitted.to_u64()
+        match mode_i {
+            .Plain => {
+                sched.slots[sidx].stats.plain_rounds += 1u64
+                sched.global_stats.plain_rounds += 1u64
+            }
+            .Copy => {
+                sched.slots[sidx].stats.copy_rounds += 1u64
+                sched.global_stats.copy_rounds += 1u64
+            }
+            .Mtp => {
+                sched.slots[sidx].stats.mtp_rounds += 1u64
+                sched.global_stats.mtp_rounds += 1u64
+            }
+            .DFlash2 => {
+                sched.slots[sidx].stats.dflash2_rounds += 1u64
+                sched.global_stats.dflash2_rounds += 1u64
+            }
+        }
+        step_emitted += actual_emitted
+    }
+
+    StepSummary {
+        did_prefill: false,
+        decode_slots: n_dec.to_u32(),
+        total_verify_rows: total_rows,
+        tokens_emitted: step_emitted,
+    }
+}

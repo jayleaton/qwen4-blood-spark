@@ -1,0 +1,486 @@
+/// OpenAI-compatible request/response types, JSON cursor parsers, and SSE/JSON encoders
+/// (includes Wave-8 receipt fields: `token_ids`, `draft`, `tensorfold`, and `/v1/internal/teacher_force`).
+namespace server
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    BadRequest,
+    NotFound,
+    MethodNotAllowed,
+    EngineFailure,
+    IoFailure,
+    JsonError,
+}
+
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub headers: Vec<(str, str)>,
+    pub body: str,
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: str,
+    pub body: str,
+    pub is_sse: bool,
+}
+
+pub struct ChatRequest {
+    pub model: str,
+    pub messages: Vec<tokenizer.ChatMessage>,
+    pub stream: bool,
+    pub max_tokens: u64,
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: u32,
+    pub seed: u64,
+    pub ignore_eos: bool,
+    pub draft: bool,
+    pub return_token_ids: bool,
+    pub chat_options: tokenizer.ChatOptions,
+}
+
+pub struct CompletionRequest {
+    pub model: str,
+    pub prompt: str,
+    pub stream: bool,
+    pub max_tokens: u64,
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: u32,
+    pub seed: u64,
+    pub ignore_eos: bool,
+    pub draft: bool,
+    pub return_token_ids: bool,
+}
+
+pub struct TeacherForceRequest {
+    pub token_ids: Vec<u32>,
+    pub top_k: u32,
+}
+
+pub struct TeacherForceRow {
+    pub argmax_id: u32,
+    pub top_ids: Vec<u32>,
+    pub top_logits: Vec<f64>,
+}
+
+pub struct GenerationOutcome {
+    pub request_id: str,
+    pub model: str,
+    pub prompt_tokens: u64,
+    pub generated_tokens: Vec<u32>,
+    pub content: str,
+    pub reasoning_content: str,
+    pub finish_reason: str,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub draft_enabled: bool,
+    pub spec_stats: spec.Stats,
+}
+
+// ---------------------------------------------------------------------------
+// JSON string escaping & numeric formatting helpers
+// ---------------------------------------------------------------------------
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8) // '"'
+    let n: u64 = s.len()
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit((b >> 4u8) & 15u8))
+            out.push_byte(hex_digit(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn push_f64(mut out: std.bytes.Bytes, v: f64) {
+    let s: str = "${v}"
+    out.push_str(s)
+}
+
+priv fn push_u32_array(mut out: std.bytes.Bytes, xs: [u32]) {
+    out.push_byte(91u8) // '['
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_u64(xs[i].to_u64())
+    }
+    out.push_byte(93u8) // ']'
+}
+
+priv fn push_f64_array(mut out: std.bytes.Bytes, xs: [f64]) {
+    out.push_byte(91u8)
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        push_f64(mut out, xs[i])
+    }
+    out.push_byte(93u8)
+}
+
+priv fn parse_role(s: str) -> tokenizer.Role fails { Error } {
+    if s == "system" { return .System }
+    if s == "developer" { return .Developer }
+    if s == "user" { return .User }
+    if s == "assistant" { return .Assistant }
+    if s == "tool" { return .Tool }
+    fail .BadRequest
+}
+
+priv fn parse_effort_opt(s_opt: Option<str>) -> Option<tokenizer.ReasoningEffort> fails { Error } {
+    match s_opt {
+        .None => .None,
+        .Some(s) => {
+            if s == "off" || s == "none" { return .Some(.Off) }
+            if s == "low" { return .Some(.Low) }
+            if s == "high" || s == "medium" { return .Some(.High) }
+            if s == "xhigh" { return .Some(.XHigh) }
+            fail .BadRequest
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON request parsers (via std.json.Cursor)
+// ---------------------------------------------------------------------------
+
+pub fn parse_chat_request(body: str) -> ChatRequest fails { Error } {
+    let raw_vec: Vec<u8> = std.bytes.of_str(body)
+    let cur: std.json.Cursor = std.json.Cursor.new(raw_vec.view_of())
+    let kind: std.json.Kind = cur.kind() catch { std.json.Bad { .. } => fail .JsonError }
+    if kind != .Object { fail .BadRequest }
+
+    let model: str = cur.str_or("model", "qwen4-35b-a3b-exl3") catch { std.json.Bad { .. } => fail .JsonError }
+    let stream: bool = cur.bool_or("stream", false) catch { std.json.Bad { .. } => fail .JsonError }
+    let max_tok_a: Option<u64> = cur.opt_u64("max_tokens") catch { std.json.Bad { .. } => fail .JsonError }
+    let max_tok_b: Option<u64> = cur.opt_u64("max_completion_tokens") catch { std.json.Bad { .. } => fail .JsonError }
+    let max_tokens: u64 = max_tok_b ?? (max_tok_a ?? 256u64)
+    let temperature: f64 = cur.f64_or("temperature", 0.0) catch { std.json.Bad { .. } => fail .JsonError }
+    let top_p: f64 = cur.f64_or("top_p", 1.0) catch { std.json.Bad { .. } => fail .JsonError }
+    let top_k: u32 = (cur.u64_or("top_k", 0u64) catch { std.json.Bad { .. } => fail .JsonError }).to_u32()
+    let seed: u64 = cur.u64_or("seed", 0u64) catch { std.json.Bad { .. } => fail .JsonError }
+    let ignore_eos: bool = cur.bool_or("ignore_eos", false) catch { std.json.Bad { .. } => fail .JsonError }
+    let draft: bool = cur.bool_or("draft", true) catch { std.json.Bad { .. } => fail .JsonError }
+    let return_token_ids: bool = cur.bool_or("return_token_ids", false) catch { std.json.Bad { .. } => fail .JsonError }
+    let effort_str: Option<str> = cur.opt_str("reasoning_effort") catch { std.json.Bad { .. } => fail .JsonError }
+    let effort: Option<tokenizer.ReasoningEffort> = parse_effort_opt(effort_str)?
+
+    let enable_thinking: Option<bool> = .None
+    let kwargs_opt: Option<std.json.Cursor> = cur.opt_field("chat_template_kwargs") catch { std.json.Bad { .. } => fail .JsonError }
+    if kwargs_opt is .Some(kc) {
+        enable_thinking = kc.opt_bool("enable_thinking") catch { std.json.Bad { .. } => fail .JsonError }
+    }
+
+    let msgs_cur: std.json.Cursor = cur.field("messages") catch { std.json.Bad { .. } => fail .BadRequest }
+    let mk: std.json.Kind = msgs_cur.kind() catch { std.json.Bad { .. } => fail .JsonError }
+    if mk != .Array { fail .BadRequest }
+    let messages: Vec<tokenizer.ChatMessage> = []
+    loop (idx: u64 = 0u64) {
+        let elem_opt: Option<std.json.Cursor> = try {
+            .Some(msgs_cur.index(idx)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(mc) = elem_opt else { break }
+        let role_s: str = mc.str_or("role", "") catch { std.json.Bad { .. } => fail .JsonError }
+        let role: tokenizer.Role = parse_role(role_s)?
+        let content: str = mc.str_or("content", "") catch { std.json.Bad { .. } => fail .JsonError }
+        let reasoning: str = mc.str_or("reasoning_content", "") catch { std.json.Bad { .. } => fail .JsonError }
+        let tool_call_id: str = mc.str_or("tool_call_id", "") catch { std.json.Bad { .. } => fail .JsonError }
+        messages.push(tokenizer.ChatMessage {
+            role,
+            content,
+            reasoning,
+            tool_calls: [],
+            tool_call_id,
+        })
+        continue(idx + 1u64)
+    }
+    if messages.len() == 0u64 { fail .BadRequest }
+
+    ChatRequest {
+        model,
+        messages,
+        stream,
+        max_tokens,
+        temperature,
+        top_p,
+        top_k,
+        seed,
+        ignore_eos,
+        draft,
+        return_token_ids,
+        chat_options: tokenizer.ChatOptions {
+            enable_thinking,
+            reasoning_effort: effort,
+            preserve_thinking: true,
+            add_generation_prompt: true,
+        },
+    }
+}
+
+pub fn parse_completion_request(body: str) -> CompletionRequest fails { Error } {
+    let raw_vec: Vec<u8> = std.bytes.of_str(body)
+    let cur: std.json.Cursor = std.json.Cursor.new(raw_vec.view_of())
+    let kind: std.json.Kind = cur.kind() catch { std.json.Bad { .. } => fail .JsonError }
+    if kind != .Object { fail .BadRequest }
+    let model: str = cur.str_or("model", "qwen4-35b-a3b-exl3") catch { std.json.Bad { .. } => fail .JsonError }
+    let prompt_opt: Option<str> = cur.opt_str("prompt") catch { std.json.Bad { .. } => fail .JsonError }
+    let .Some(prompt) = prompt_opt else { fail .BadRequest }
+    let stream: bool = cur.bool_or("stream", false) catch { std.json.Bad { .. } => fail .JsonError }
+    let max_tokens: u64 = cur.u64_or("max_tokens", 256u64) catch { std.json.Bad { .. } => fail .JsonError }
+    let temperature: f64 = cur.f64_or("temperature", 0.0) catch { std.json.Bad { .. } => fail .JsonError }
+    let top_p: f64 = cur.f64_or("top_p", 1.0) catch { std.json.Bad { .. } => fail .JsonError }
+    let top_k: u32 = (cur.u64_or("top_k", 0u64) catch { std.json.Bad { .. } => fail .JsonError }).to_u32()
+    let seed: u64 = cur.u64_or("seed", 0u64) catch { std.json.Bad { .. } => fail .JsonError }
+    let ignore_eos: bool = cur.bool_or("ignore_eos", false) catch { std.json.Bad { .. } => fail .JsonError }
+    let draft: bool = cur.bool_or("draft", true) catch { std.json.Bad { .. } => fail .JsonError }
+    let return_token_ids: bool = cur.bool_or("return_token_ids", false) catch { std.json.Bad { .. } => fail .JsonError }
+
+    CompletionRequest {
+        model,
+        prompt,
+        stream,
+        max_tokens,
+        temperature,
+        top_p,
+        top_k,
+        seed,
+        ignore_eos,
+        draft,
+        return_token_ids,
+    }
+}
+
+pub fn parse_teacher_force_request(body: str) -> TeacherForceRequest fails { Error } {
+    let raw_vec: Vec<u8> = std.bytes.of_str(body)
+    let cur: std.json.Cursor = std.json.Cursor.new(raw_vec.view_of())
+    let kind: std.json.Kind = cur.kind() catch { std.json.Bad { .. } => fail .JsonError }
+    if kind != .Object { fail .BadRequest }
+    let top_k: u32 = (cur.u64_or("top_k", 32u64) catch { std.json.Bad { .. } => fail .JsonError }).to_u32()
+    let arr_cur: std.json.Cursor = cur.field("token_ids") catch { std.json.Bad { .. } => fail .BadRequest }
+    let ak: std.json.Kind = arr_cur.kind() catch { std.json.Bad { .. } => fail .JsonError }
+    if ak != .Array { fail .BadRequest }
+    let ids: Vec<u32> = []
+    loop (idx: u64 = 0u64) {
+        let elem_opt: Option<std.json.Cursor> = try {
+            .Some(arr_cur.index(idx)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(ec) = elem_opt else { break }
+        let v: u64 = ec.as_u64() catch { std.json.Bad { .. } => fail .BadRequest }
+        ids.push(v.to_u32())
+        continue(idx + 1u64)
+    }
+    if ids.len() == 0u64 { fail .BadRequest }
+    TeacherForceRequest { token_ids: ids, top_k }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI JSON & SSE Response Encoders
+// ---------------------------------------------------------------------------
+
+priv fn push_telemetry_fields(mut out: std.bytes.Bytes, g: GenerationOutcome) {
+    let comp_toks: u64 = g.generated_tokens.len()
+    let total_toks: u64 = g.prompt_tokens + comp_toks
+    out.push_str(",\"usage\":{\"prompt_tokens\":")
+    out.push_u64(g.prompt_tokens)
+    out.push_str(",\"completion_tokens\":")
+    out.push_u64(comp_toks)
+    out.push_str(",\"total_tokens\":")
+    out.push_u64(total_toks)
+    out.push_str("},\"tensorfold\":{\"engine\":\"qwen4-blood-spark\",\"draft_enabled\":")
+    out.push_str(if g.draft_enabled { "true" } else { "false" })
+    out.push_str(",\"prefill_ms\":")
+    push_f64(mut out, g.prefill_ms)
+    out.push_str(",\"decode_ms\":")
+    push_f64(mut out, g.decode_ms)
+    out.push_str(",\"spec_rounds\":")
+    out.push_u64(g.spec_stats.total_rounds)
+    out.push_str(",\"copy_rounds\":")
+    out.push_u64(g.spec_stats.copy_rounds)
+    out.push_str(",\"dflash2_rounds\":")
+    out.push_u64(g.spec_stats.dflash2_rounds)
+    out.push_str(",\"mtp_rounds\":")
+    out.push_u64(g.spec_stats.mtp_rounds)
+    out.push_str(",\"plain_rounds\":")
+    out.push_u64(g.spec_stats.plain_rounds)
+    out.push_str(",\"mean_accept_len\":")
+    push_f64(mut out, g.spec_stats.mean_accept_len())
+    out.push_str("}")
+}
+
+pub fn format_chat_response_json(g: GenerationOutcome, return_token_ids: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"id\":")
+    push_json_str(mut out, g.request_id)
+    out.push_str(",\"object\":\"chat.completion\",\"model\":")
+    push_json_str(mut out, g.model)
+    out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    push_json_str(mut out, g.content)
+    if !g.reasoning_content.is_empty() {
+        out.push_str(",\"reasoning_content\":")
+        push_json_str(mut out, g.reasoning_content)
+    }
+    out.push_str("},\"finish_reason\":")
+    push_json_str(mut out, g.finish_reason)
+    if return_token_ids {
+        out.push_str(",\"token_ids\":")
+        push_u32_array(mut out, g.generated_tokens.view_of())
+    }
+    out.push_str("}]")
+    push_telemetry_fields(mut out, g)
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn format_chat_sse_stream(g: GenerationOutcome, return_token_ids: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(768u64)
+    // Chunk 1: role + optional reasoning_content delta
+    if !g.reasoning_content.is_empty() {
+        out.push_str("data: {\"id\":")
+        push_json_str(mut out, g.request_id)
+        out.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
+        push_json_str(mut out, g.model)
+        out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":")
+        push_json_str(mut out, g.reasoning_content)
+        out.push_str("},\"finish_reason\":null}]}\n\n")
+    }
+    // Chunk 2: content delta
+    out.push_str("data: {\"id\":")
+    push_json_str(mut out, g.request_id)
+    out.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
+    push_json_str(mut out, g.model)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":")
+    push_json_str(mut out, g.content)
+    out.push_str("},\"finish_reason\":null}]}\n\n")
+    // Chunk 3: final finish_reason + usage + telemetry (+ optional token_ids)
+    out.push_str("data: {\"id\":")
+    push_json_str(mut out, g.request_id)
+    out.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
+    push_json_str(mut out, g.model)
+    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
+    push_json_str(mut out, g.finish_reason)
+    if return_token_ids {
+        out.push_str(",\"token_ids\":")
+        push_u32_array(mut out, g.generated_tokens.view_of())
+    }
+    out.push_str("}]")
+    push_telemetry_fields(mut out, g)
+    out.push_str("}\n\ndata: [DONE]\n\n")
+    out.to_str() ?? ""
+}
+
+pub fn format_completion_response_json(g: GenerationOutcome, return_token_ids: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"id\":")
+    push_json_str(mut out, g.request_id)
+    out.push_str(",\"object\":\"text_completion\",\"model\":")
+    push_json_str(mut out, g.model)
+    out.push_str(",\"choices\":[{\"index\":0,\"text\":")
+    push_json_str(mut out, g.content)
+    out.push_str(",\"finish_reason\":")
+    push_json_str(mut out, g.finish_reason)
+    if return_token_ids {
+        out.push_str(",\"token_ids\":")
+        push_u32_array(mut out, g.generated_tokens.view_of())
+    }
+    out.push_str("}]")
+    push_telemetry_fields(mut out, g)
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn format_completion_sse_stream(g: GenerationOutcome, return_token_ids: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("data: {\"id\":")
+    push_json_str(mut out, g.request_id)
+    out.push_str(",\"object\":\"text_completion\",\"model\":")
+    push_json_str(mut out, g.model)
+    out.push_str(",\"choices\":[{\"index\":0,\"text\":")
+    push_json_str(mut out, g.content)
+    out.push_str(",\"finish_reason\":null}]}\n\n")
+    out.push_str("data: {\"id\":")
+    push_json_str(mut out, g.request_id)
+    out.push_str(",\"object\":\"text_completion\",\"model\":")
+    push_json_str(mut out, g.model)
+    out.push_str(",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":")
+    push_json_str(mut out, g.finish_reason)
+    if return_token_ids {
+        out.push_str(",\"token_ids\":")
+        push_u32_array(mut out, g.generated_tokens.view_of())
+    }
+    out.push_str("}]")
+    push_telemetry_fields(mut out, g)
+    out.push_str("}\n\ndata: [DONE]\n\n")
+    out.to_str() ?? ""
+}
+
+pub fn format_teacher_force_json(rows: [TeacherForceRow]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"object\":\"teacher_force\",\"num_rows\":")
+    out.push_u64(rows.len())
+    out.push_str(",\"rows\":[")
+    for i in 0u64..rows.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"argmax_id\":")
+        out.push_u64(rows[i].argmax_id.to_u64())
+        out.push_str(",\"top_ids\":")
+        push_u32_array(mut out, rows[i].top_ids.view_of())
+        out.push_str(",\"top_logits\":")
+        push_f64_array(mut out, rows[i].top_logits.view_of())
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn format_models_json(model_id: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"object\":\"list\",\"data\":[{\"id\":")
+    push_json_str(mut out, model_id)
+    out.push_str(",\"object\":\"model\",\"owned_by\":\"qwen4-blood-spark\"}]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn format_health_json(ready: bool, model_id: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"status\":\"")
+    out.push_str(if ready { "ok" } else { "loading" })
+    out.push_str("\",\"ready\":")
+    out.push_str(if ready { "true" } else { "false" })
+    out.push_str(",\"engine\":\"qwen4-blood-spark\",\"model\":")
+    push_json_str(mut out, model_id)
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
+
+pub fn format_error_json(message: str, err_type: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"error\":{\"message\":")
+    push_json_str(mut out, message)
+    out.push_str(",\"type\":")
+    push_json_str(mut out, err_type)
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}

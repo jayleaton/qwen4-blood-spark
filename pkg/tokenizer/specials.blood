@@ -1,0 +1,133 @@
+/// Qwen4-35B-A3B exact vocabulary and special token constants (248,044 base + 276 special = 248,320).
+namespace tokenizer
+
+pub const VOCAB_SIZE: u64 = 248320u64
+pub const BASE_VOCAB_SIZE: u64 = 248044u64
+pub const NUM_RESERVED_SPECIAL: u64 = 276u64
+
+pub const ENDOFTEXT_ID: u32 = 248044u32
+pub const IM_START_ID: u32 = 248045u32
+pub const IM_END_ID: u32 = 248046u32
+pub const OBJECT_REF_START_ID: u32 = 248047u32
+pub const OBJECT_REF_END_ID: u32 = 248048u32
+pub const BOX_START_ID: u32 = 248049u32
+pub const BOX_END_ID: u32 = 248050u32
+pub const QUAD_START_ID: u32 = 248051u32
+pub const QUAD_END_ID: u32 = 248052u32
+pub const VISION_START_ID: u32 = 248053u32
+pub const VISION_END_ID: u32 = 248054u32
+pub const VISION_PAD_ID: u32 = 248055u32
+pub const IMAGE_PAD_ID: u32 = 248056u32
+pub const VIDEO_PAD_ID: u32 = 248057u32
+pub const TOOL_CALL_OPEN_ID: u32 = 248058u32
+pub const TOOL_CALL_CLOSE_ID: u32 = 248059u32
+pub const FIM_PREFIX_ID: u32 = 248060u32
+pub const FIM_MIDDLE_ID: u32 = 248061u32
+pub const FIM_SUFFIX_ID: u32 = 248062u32
+pub const FIM_PAD_ID: u32 = 248063u32
+pub const REPO_NAME_ID: u32 = 248064u32
+pub const FILE_SEP_ID: u32 = 248065u32
+pub const TOOL_RESPONSE_OPEN_ID: u32 = 248066u32
+pub const TOOL_RESPONSE_CLOSE_ID: u32 = 248067u32
+pub const THINK_OPEN_ID: u32 = 248068u32
+pub const THINK_CLOSE_ID: u32 = 248069u32
+pub const AUDIO_START_ID: u32 = 248070u32
+pub const AUDIO_END_ID: u32 = 248071u32
+pub const TTS_PAD_ID: u32 = 248072u32
+pub const TTS_TEXT_BOS_ID: u32 = 248073u32
+pub const TTS_TEXT_EOD_ID: u32 = 248074u32
+pub const TTS_TEXT_BOS_SINGLE_ID: u32 = 248075u32
+pub const AUDIO_PAD_ID: u32 = 248076u32
+pub const DFLASH_MASK_ID: u32 = 248077u32
+
+pub fn is_stop_token(id: u32) -> bool {
+    id == ENDOFTEXT_ID || id == IM_END_ID
+}
+
+pub fn is_special_id(id: u32) -> bool {
+    id.to_u64() >= BASE_VOCAB_SIZE && id.to_u64() < VOCAB_SIZE
+}
+
+pub fn special_token_text(id: u32) -> Option<str> {
+    match id {
+        248044u32 => .Some("<|endoftext|>"),
+        248045u32 => .Some("<|im_start|>"),
+        248046u32 => .Some("<|im_end|>"),
+        248047u32 => .Some("<|object_ref_start|>"),
+        248048u32 => .Some("<|object_ref_end|>"),
+        248049u32 => .Some("<|box_start|>"),
+        248050u32 => .Some("<|box_end|>"),
+        248051u32 => .Some("<|quad_start|>"),
+        248052u32 => .Some("<|quad_end|>"),
+        248053u32 => .Some("<|vision_start|>"),
+        248054u32 => .Some("<|vision_end|>"),
+        248055u32 => .Some("<|vision_pad|>"),
+        248056u32 => .Some("<|image_pad|>"),
+        248057u32 => .Some("<|video_pad|>"),
+        248058u32 => .Some("<tool_call>"),
+        248059u32 => .Some("</tool_call>"),
+        248060u32 => .Some("<|fim_prefix|>"),
+        248061u32 => .Some("<|fim_middle|>"),
+        248062u32 => .Some("<|fim_suffix|>"),
+        248063u32 => .Some("<|fim_pad|>"),
+        248064u32 => .Some("<|repo_name|>"),
+        248065u32 => .Some("<|file_sep|>"),
+        248066u32 => .Some("<tool_response>"),
+        248067u32 => .Some("</tool_response>"),
+        248068u32 => .Some("<think>"),
+        248069u32 => .Some("</think>"),
+        248070u32 => .Some("<|audio_start|>"),
+        248071u32 => .Some("<|audio_end|>"),
+        248072u32 => .Some("<tts_pad>"),
+        248073u32 => .Some("<tts_text_bos>"),
+        248074u32 => .Some("<tts_text_eod>"),
+        248075u32 => .Some("<tts_text_bos_single>"),
+        248076u32 => .Some("<|audio_pad|>"),
+        248077u32 => .Some("<|MASK|>"),
+        _ => {
+            if id.to_u64() >= 248078u64 && id.to_u64() < VOCAB_SIZE {
+                .Some("<|reserved_token_${id}|>")
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+pub fn lookup_named_special(s: str) -> Option<u32> {
+    if s == "<|endoftext|>" { return .Some(ENDOFTEXT_ID) }
+    if s == "<|im_start|>" { return .Some(IM_START_ID) }
+    if s == "<|im_end|>" { return .Some(IM_END_ID) }
+    if s == "<|object_ref_start|>" { return .Some(OBJECT_REF_START_ID) }
+    if s == "<|object_ref_end|>" { return .Some(OBJECT_REF_END_ID) }
+    if s == "<|box_start|>" { return .Some(BOX_START_ID) }
+    if s == "<|box_end|>" { return .Some(BOX_END_ID) }
+    if s == "<|quad_start|>" { return .Some(QUAD_START_ID) }
+    if s == "<|quad_end|>" { return .Some(QUAD_END_ID) }
+    if s == "<|vision_start|>" { return .Some(VISION_START_ID) }
+    if s == "<|vision_end|>" { return .Some(VISION_END_ID) }
+    if s == "<|vision_pad|>" { return .Some(VISION_PAD_ID) }
+    if s == "<|image_pad|>" { return .Some(IMAGE_PAD_ID) }
+    if s == "<|video_pad|>" { return .Some(VIDEO_PAD_ID) }
+    if s == "<tool_call>" { return .Some(TOOL_CALL_OPEN_ID) }
+    if s == "</tool_call>" { return .Some(TOOL_CALL_CLOSE_ID) }
+    if s == "<|fim_prefix|>" { return .Some(FIM_PREFIX_ID) }
+    if s == "<|fim_middle|>" { return .Some(FIM_MIDDLE_ID) }
+    if s == "<|fim_suffix|>" { return .Some(FIM_SUFFIX_ID) }
+    if s == "<|fim_pad|>" { return .Some(FIM_PAD_ID) }
+    if s == "<|repo_name|>" { return .Some(REPO_NAME_ID) }
+    if s == "<|file_sep|>" { return .Some(FILE_SEP_ID) }
+    if s == "<tool_response>" { return .Some(TOOL_RESPONSE_OPEN_ID) }
+    if s == "</tool_response>" { return .Some(TOOL_RESPONSE_CLOSE_ID) }
+    if s == "<think>" { return .Some(THINK_OPEN_ID) }
+    if s == "</think>" { return .Some(THINK_CLOSE_ID) }
+    if s == "<|audio_start|>" { return .Some(AUDIO_START_ID) }
+    if s == "<|audio_end|>" { return .Some(AUDIO_END_ID) }
+    if s == "<tts_pad>" { return .Some(TTS_PAD_ID) }
+    if s == "<tts_text_bos>" { return .Some(TTS_TEXT_BOS_ID) }
+    if s == "<tts_text_eod>" { return .Some(TTS_TEXT_EOD_ID) }
+    if s == "<tts_text_bos_single>" { return .Some(TTS_TEXT_BOS_SINGLE_ID) }
+    if s == "<|audio_pad|>" { return .Some(AUDIO_PAD_ID) }
+    if s == "<|MASK|>" { return .Some(DFLASH_MASK_ID) }
+    .None
+}

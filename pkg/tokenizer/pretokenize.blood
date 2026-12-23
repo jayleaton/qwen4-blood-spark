@@ -1,0 +1,255 @@
+/// Zero-allocation Qwen4 pre-tokenizer matching tokenizer_config.json `pretokenize_regex`:
+/// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+namespace tokenizer
+
+@derive(Copy, std.Eq)
+priv struct DecodedCp {
+    priv cp: u32,
+    priv len: u64,
+}
+
+priv fn decode_utf8_at(src: [u8], at: u64) -> DecodedCp {
+    let n: u64 = src.len()
+    let b0: u8 = src[at]
+    if b0 < 0x80u8 {
+        return DecodedCp { cp: b0.to_u32(), len: 1u64 }
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && at + 1u64 < n {
+        let b1: u8 = src[at + 1u64]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x1Fu8).to_u32()) << 6u32) | ((b1 & 0x3Fu8).to_u32())
+            if cp >= 0x80u32 {
+                return DecodedCp { cp, len: 2u64 }
+            }
+        }
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && at + 2u64 < n {
+        let b1: u8 = src[at + 1u64]
+        let b2: u8 = src[at + 2u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x0Fu8).to_u32()) << 12u32) | (((b1 & 0x3Fu8).to_u32()) << 6u32) | ((b2 & 0x3Fu8).to_u32())
+            if cp >= 0x800u32 {
+                return DecodedCp { cp, len: 3u64 }
+            }
+        }
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && at + 3u64 < n {
+        let b1: u8 = src[at + 1u64]
+        let b2: u8 = src[at + 2u64]
+        let b3: u8 = src[at + 3u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x07u8).to_u32()) << 18u32) | (((b1 & 0x3Fu8).to_u32()) << 12u32) | (((b2 & 0x3Fu8).to_u32()) << 6u32) | ((b3 & 0x3Fu8).to_u32())
+            if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                return DecodedCp { cp, len: 4u64 }
+            }
+        }
+    }
+    DecodedCp { cp: 0xFFFDu32, len: 1u64 }
+}
+
+priv fn is_ascii_alpha(cp: u32) -> bool {
+    (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32)
+}
+
+priv fn is_letter(cp: u32) -> bool {
+    if cp < 0x80u32 { return is_ascii_alpha(cp) }
+    if cp >= 0x00C0u32 && cp <= 0x02AFu32 && cp != 0x00D7u32 && cp != 0x00F7u32 { return true }
+    if cp >= 0x0370u32 && cp <= 0x052Fu32 { return true }
+    if cp >= 0x0590u32 && cp <= 0x06FFu32 { return true }
+    if cp >= 0x0900u32 && cp <= 0x109Fu32 { return true }
+    if cp >= 0x1100u32 && cp <= 0x137Fu32 { return true }
+    if cp >= 0x1E00u32 && cp <= 0x1FFFu32 { return true }
+    if cp >= 0x3040u32 && cp <= 0x30FFu32 { return true }
+    if cp >= 0x3400u32 && cp <= 0x4DBFu32 { return true }
+    if cp >= 0x4E00u32 && cp <= 0x9FFFu32 { return true }
+    if cp >= 0xAC00u32 && cp <= 0xD7AFu32 { return true }
+    if cp >= 0xF900u32 && cp <= 0xFAFFu32 { return true }
+    if cp >= 0x20000u32 && cp <= 0x2FA1Fu32 { return true }
+    false
+}
+
+priv fn is_mark(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32) ||
+        (cp >= 0x1AB0u32 && cp <= 0x1AFFu32) ||
+        (cp >= 0x1DC0u32 && cp <= 0x1DFFu32) ||
+        (cp >= 0x20D0u32 && cp <= 0x20FFu32) ||
+        (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+}
+
+priv fn is_number(cp: u32) -> bool {
+    if cp >= 0x30u32 && cp <= 0x39u32 { return true }
+    if cp >= 0x0660u32 && cp <= 0x0669u32 { return true }
+    if cp >= 0x06F0u32 && cp <= 0x06F9u32 { return true }
+    if cp >= 0xFF10u32 && cp <= 0xFF19u32 { return true }
+    false
+}
+
+priv fn is_space(cp: u32) -> bool {
+    cp == 0x20u32 ||
+        (cp >= 0x09u32 && cp <= 0x0Du32) ||
+        cp == 0x85u32 ||
+        cp == 0xA0u32 ||
+        cp == 0x1680u32 ||
+        (cp >= 0x2000u32 && cp <= 0x200Au32) ||
+        cp == 0x2028u32 ||
+        cp == 0x2029u32 ||
+        cp == 0x202Fu32 ||
+        cp == 0x205Fu32 ||
+        cp == 0x3000u32
+}
+
+priv fn is_newline(cp: u32) -> bool {
+    cp == 0x0Au32 || cp == 0x0Du32
+}
+
+priv fn is_letter_or_mark(cp: u32) -> bool {
+    is_letter(cp) || is_mark(cp)
+}
+
+priv fn is_punct(cp: u32) -> bool {
+    !is_space(cp) && !is_letter(cp) && !is_mark(cp) && !is_number(cp)
+}
+
+priv fn is_word_lead(cp: u32) -> bool {
+    !is_newline(cp) && !is_letter(cp) && !is_number(cp)
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+/// Matches (?i:'s|'t|'re|'ve|'m|'ll|'d) at `at`. Returns end offset if matched, else `at`.
+priv fn match_contraction(src: [u8], at: u64) -> u64 {
+    let n: u64 = src.len()
+    if at + 1u64 >= n || src[at] != 0x27u8 { return at }
+    let c1: u8 = ascii_lower(src[at + 1u64])
+    if c1 == 0x73u8 || c1 == 0x74u8 || c1 == 0x6Du8 || c1 == 0x64u8 {
+        return at + 2u64
+    }
+    if at + 2u64 < n {
+        let c2: u8 = ascii_lower(src[at + 2u64])
+        if (c1 == 0x72u8 && c2 == 0x65u8) ||
+            (c1 == 0x76u8 && c2 == 0x65u8) ||
+            (c1 == 0x6Cu8 && c2 == 0x6Cu8) {
+            return at + 3u64
+        }
+    }
+    at
+}
+
+priv fn run_letters_marks(src: [u8], start: u64) -> u64 {
+    let n: u64 = src.len()
+    loop (i: u64 = start) {
+        if i >= n { break i }
+        let d: DecodedCp = decode_utf8_at(src, i)
+        if !is_letter_or_mark(d.cp) { break i }
+        continue(i + d.len)
+    }
+}
+
+priv fn run_punct(src: [u8], start: u64) -> u64 {
+    let n: u64 = src.len()
+    loop (i: u64 = start) {
+        if i >= n { break i }
+        let d: DecodedCp = decode_utf8_at(src, i)
+        if !is_punct(d.cp) { break i }
+        continue(i + d.len)
+    }
+}
+
+priv fn run_newlines(src: [u8], start: u64) -> u64 {
+    let n: u64 = src.len()
+    loop (i: u64 = start) {
+        if i >= n { break i }
+        let b: u8 = src[i]
+        if b != 0x0Au8 && b != 0x0Du8 { break i }
+        continue(i + 1u64)
+    }
+}
+
+priv fn run_spaces(src: [u8], start: u64) -> u64 {
+    let n: u64 = src.len()
+    loop (i: u64 = start) {
+        if i >= n { break i }
+        let d: DecodedCp = decode_utf8_at(src, i)
+        if !is_space(d.cp) { break i }
+        continue(i + d.len)
+    }
+}
+
+/// Returns the exclusive end byte index of the next Qwen4 pre-token piece starting at `at`.
+/// Zero heap allocations.
+pub fn next_piece_end(src: [u8], at: u64) -> u64 {
+    let n: u64 = src.len()
+    if at >= n { return n }
+
+    // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    let c_end: u64 = match_contraction(src, at)
+    if c_end > at { return c_end }
+
+    let d0: DecodedCp = decode_utf8_at(src, at)
+
+    // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+    if is_letter_or_mark(d0.cp) {
+        return run_letters_marks(src, at + d0.len)
+    }
+    if is_word_lead(d0.cp) && at + d0.len < n {
+        let d1: DecodedCp = decode_utf8_at(src, at + d0.len)
+        if is_letter_or_mark(d1.cp) {
+            return run_letters_marks(src, at + d0.len + d1.len)
+        }
+    }
+
+    // 3. \p{N} (single digit)
+    if is_number(d0.cp) {
+        return at + d0.len
+    }
+
+    // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+    if d0.cp == 0x20u32 && at + 1u64 < n {
+        let d1: DecodedCp = decode_utf8_at(src, at + 1u64)
+        if is_punct(d1.cp) {
+            let pe: u64 = run_punct(src, at + 1u64 + d1.len)
+            return run_newlines(src, pe)
+        }
+    }
+    if is_punct(d0.cp) {
+        let pe: u64 = run_punct(src, at + d0.len)
+        return run_newlines(src, pe)
+    }
+
+    // 5. \s*[\r\n]+ | \s+(?!\S) | \s+
+    if is_space(d0.cp) {
+        let ws_end: u64 = run_spaces(src, at)
+        let last_nl_end: u64 = 0u64
+        let has_nl: bool = false
+        loop (j: u64 = at) {
+            if j >= ws_end { break }
+            let dj: DecodedCp = decode_utf8_at(src, j)
+            if is_newline(dj.cp) {
+                last_nl_end = j + dj.len
+                has_nl = true
+            }
+            continue(j + dj.len)
+        }
+        if has_nl {
+            return last_nl_end
+        }
+        if ws_end == n {
+            return ws_end
+        }
+        // \s+(?!\S): keep all spaces except the final one before a non-space
+        let prev: u64 = at
+        loop (j: u64 = at) {
+            if j >= ws_end { break }
+            let dj: DecodedCp = decode_utf8_at(src, j)
+            if j + dj.len >= ws_end { break }
+            prev = j + dj.len
+            continue(j + dj.len)
+        }
+        if prev > at { return prev }
+        return ws_end
+    }
+
+    at + d0.len
+}

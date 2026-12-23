@@ -1,0 +1,333 @@
+/// Option B speculative controller:
+/// - `LiveWindow`: online EMA verify cost table (seeded with GB10 Wave 8 1r=13.72ms profile,
+///   auto-adapts to faster sm_121a kernels up to 256 batch rows).
+/// - `PairState`: Wave 8 renewal-reward selector across DFlash2, MTP, Copy, and Plain
+///   (decay=0.9, switch_margin=1.05, doubling probes 4..16, `should_park_lone`).
+/// - `allocate_batch_widths`: dynamic marginal-dE(k)/dT water-filling row allocator for c=1..32
+///   avoiding Wave 8's hard 64-row cliff.
+namespace spec
+
+pub const LIVE_BUCKETS: u64 = 10u64
+pub const DEFAULT_MAX_BATCH_ROWS: u32 = 128u32
+pub const PAIR_DECAY: f64 = 0.90
+pub const PAIR_SWITCH_MARGIN: f64 = 1.05
+pub const PAIR_MIN_PROBE: u64 = 4u64
+pub const PAIR_MAX_PROBE: u64 = 16u64
+
+/// Calibrated verify latency buckets:
+/// rows = [1, 2, 4, 6, 8, 12, 16, 32, 64, 128]
+/// Seeded from GB10 Wave 8 measured window (1r = 13.72 ms) and updated via online EMA.
+pub struct LiveWindow {
+    pub bucket_rows: Vec<u32>,
+    pub bucket_ms: Vec<f64>,
+    pub alpha: f64,
+    pub observations: u64,
+}
+
+pub fn LiveWindow.gb10_wave8_default() -> LiveWindow {
+    LiveWindow {
+        bucket_rows: [1u32, 2u32, 4u32, 6u32, 8u32, 12u32, 16u32, 32u32, 64u32, 128u32],
+        bucket_ms: [13.72, 14.35, 15.65, 16.88, 18.10, 20.50, 22.90, 32.50, 51.80, 90.40],
+        alpha: 0.20,
+        observations: 0u64,
+    }
+}
+
+/// Interpolates verify latency (ms) for any batch `rows >= 1`. Zero-alloc hot path!
+pub fn LiveWindow.verify_ms(lw: LiveWindow, rows: u32) -> f64 {
+    let r: u32 = if rows == 0u32 { 1u32 } else { rows }
+    let n: u64 = lw.bucket_rows.len()
+    if n == 0u64 { return 13.72 }
+    if r <= lw.bucket_rows[0] { return lw.bucket_ms[0] }
+    for i in 1u64..n {
+        let hi_r: u32 = lw.bucket_rows[i]
+        if r <= hi_r {
+            let lo_r: u32 = lw.bucket_rows[i - 1u64]
+            let lo_ms: f64 = lw.bucket_ms[i - 1u64]
+            let hi_ms: f64 = lw.bucket_ms[i]
+            let span: f64 = (hi_r - lo_r).to_f64()
+            let t: f64 = (r - lo_r).to_f64() / span
+            return lo_ms + t * (hi_ms - lo_ms)
+        }
+    }
+    // Linear extrapolation above 128 rows using slope of last segment
+    let last: u64 = n - 1u64
+    let prev: u64 = n - 2u64
+    let slope: f64 = (lw.bucket_ms[last] - lw.bucket_ms[prev]) / (lw.bucket_rows[last] - lw.bucket_rows[prev]).to_f64()
+    lw.bucket_ms[last] + slope * (r - lw.bucket_rows[last]).to_f64()
+}
+
+/// Marginal verify time (ms) to add one extra verify row starting from `current_rows`. Zero-alloc.
+pub fn LiveWindow.marginal_ms(lw: LiveWindow, current_rows: u32) -> f64 {
+    let base: f64 = lw.verify_ms(current_rows)
+    let next: f64 = lw.verify_ms(current_rows + 1u32)
+    let diff: f64 = next - base
+    if diff < 0.05 { 0.05 } else { diff }
+}
+
+/// Online EMA update from a measured verify step (`rows`, `observed_ms`).
+/// Enforces monotonic non-decreasing cost curve across buckets.
+pub fn LiveWindow.observe(mut lw: LiveWindow, rows: u32, observed_ms: f64) {
+    if rows == 0u32 || observed_ms <= 0.1 { return }
+    let n: u64 = lw.bucket_rows.len()
+    let best_i: u64 = 0u64
+    let best_dist: u32 = std.u32.MAX
+    for i in 0u64..n {
+        let br: u32 = lw.bucket_rows[i]
+        let d: u32 = if br >= rows { br - rows } else { rows - br }
+        if d < best_dist {
+            best_dist = d
+            best_i = i
+        }
+    }
+    // Scale observed measurement to the nearest bucket if slightly offset
+    let pred_obs: f64 = lw.verify_ms(rows)
+    let pred_tgt: f64 = lw.bucket_ms[best_i]
+    let scaled: f64 = if pred_obs > 0.1 { observed_ms * (pred_tgt / pred_obs) } else { observed_ms }
+    lw.bucket_ms[best_i] = lw.bucket_ms[best_i] * (1.0 - lw.alpha) + scaled * lw.alpha
+    // Enforce monotonicity upward and downward
+    for i in (best_i + 1u64)..n {
+        if lw.bucket_ms[i] < lw.bucket_ms[i - 1u64] {
+            lw.bucket_ms[i] = lw.bucket_ms[i - 1u64]
+        }
+    }
+    if best_i > 0u64 {
+        loop (j: u64 = best_i) {
+            if j == 0u64 { break }
+            if lw.bucket_ms[j - 1u64] > lw.bucket_ms[j] {
+                lw.bucket_ms[j - 1u64] = lw.bucket_ms[j]
+            }
+            continue(j - 1u64)
+        }
+    }
+    lw.observations += 1u64
+}
+
+/// Fills a caller-provided slice with `verify_ms(1..=out.len())` for VL3 `choose_drafts`. Zero-alloc.
+pub fn LiveWindow.fill_prefix(lw: LiveWindow, mut out: [f64]) {
+    for i in 0u64..out.len() {
+        out[i] = lw.verify_ms((i + 1u64).to_u32())
+    }
+}
+
+/// Wave 8 Option B `PairState` renewal-reward drafter selector (per-slot).
+@derive(std.Eq, std.Show)
+pub struct PairState {
+    pub active: DraftMode,
+    pub df2_acc_ema: f64,
+    pub df2_ms_ema: f64,
+    pub mtp_acc_ema: f64,
+    pub mtp_ms_ema: f64,
+    pub copy_acc_rate: f64,
+    pub df2_parked: bool,
+    pub probe_interval: u64,
+    pub rounds_since_probe: u64,
+    pub total_rounds: u64,
+}
+
+pub fn PairState.new(draft_ms: f64, verify_8r_ms: f64, verify_2r_ms: f64) -> PairState {
+    PairState {
+        active: .DFlash2,
+        df2_acc_ema: 2.5,
+        df2_ms_ema: draft_ms + verify_8r_ms,
+        mtp_acc_ema: 0.65,
+        mtp_ms_ema: verify_2r_ms,
+        copy_acc_rate: 0.72,
+        df2_parked: false,
+        probe_interval: PAIR_MIN_PROBE,
+        rounds_since_probe: 0u64,
+        total_rounds: 0u64,
+    }
+}
+
+/// Returns true when DFlash2 lone-stream throughput falls below plain 1r decode
+/// (`rate_df2 * switch_margin < rate_plain`) after warmup, matching Wave 8 `should_park_lone`.
+pub fn PairState.should_park_lone(ps: PairState, plain_1r_ms: f64) -> bool {
+    if ps.total_rounds < 4u64 { return false }
+    let rate_df2: f64 = (1.0 + ps.df2_acc_ema) / ps.df2_ms_ema
+    let rate_plain: f64 = 1.0 / plain_1r_ms
+    rate_df2 * PAIR_SWITCH_MARGIN < rate_plain
+}
+
+/// Selects the speculative mode for the next round of a slot:
+/// 1. Copy-first bypass when context suffix match >= `min_copy_bypass` AND copy rate beats plain/DF2.
+/// 2. If DFlash2 is parked, probe on doubling cadence (`4 -> 8 -> 16`), otherwise pick best of MTP vs Plain.
+/// 3. Otherwise compare renewal-reward rates of DFlash2 vs MTP with `switch_margin = 1.05` hysteresis.
+pub fn PairState.choose_mode(
+    mut ps: PairState,
+    copy_avail: u32,
+    min_copy_bypass: u32,
+    plain_1r_ms: f64,
+    mtp_2r_ms: f64,
+    draft_enabled: bool,
+) -> DraftMode {
+    if !draft_enabled { return .Plain }
+    // Lever 1: Copy-first bypass (0 ms GPU draft cost!)
+    if copy_avail >= min_copy_bypass && ps.copy_acc_rate >= 0.45 {
+        return .Copy
+    }
+    let rate_df2: f64 = (1.0 + ps.df2_acc_ema) / ps.df2_ms_ema
+    let rate_mtp: f64 = (1.0 + ps.mtp_acc_ema) / mtp_2r_ms
+    let rate_plain: f64 = 1.0 / plain_1r_ms
+
+    if ps.df2_parked {
+        ps.rounds_since_probe += 1u64
+        if ps.rounds_since_probe >= ps.probe_interval {
+            ps.rounds_since_probe = 0u64
+            return .DFlash2
+        }
+        if rate_mtp > rate_plain * PAIR_SWITCH_MARGIN {
+            return .Mtp
+        }
+        return .Plain
+    }
+
+    if ps.should_park_lone(plain_1r_ms) {
+        ps.df2_parked = true
+        ps.rounds_since_probe = 0u64
+        if rate_mtp > rate_plain * PAIR_SWITCH_MARGIN {
+            ps.active = .Mtp
+            return .Mtp
+        }
+        ps.active = .Plain
+        return .Plain
+    }
+
+    match ps.active {
+        .DFlash2 => {
+            if rate_mtp > rate_df2 * PAIR_SWITCH_MARGIN {
+                ps.active = .Mtp
+                .Mtp
+            } else {
+                .DFlash2
+            }
+        }
+        .Mtp => {
+            if rate_df2 > rate_mtp * PAIR_SWITCH_MARGIN {
+                ps.active = .DFlash2
+                .DFlash2
+            } else if rate_mtp * PAIR_SWITCH_MARGIN < rate_plain {
+                ps.active = .Plain
+                .Plain
+            } else {
+                .Mtp
+            }
+        }
+        .Plain | .Copy => {
+            if rate_df2 >= rate_mtp && rate_df2 > rate_plain * PAIR_SWITCH_MARGIN {
+                ps.active = .DFlash2
+                .DFlash2
+            } else if rate_mtp > rate_plain * PAIR_SWITCH_MARGIN {
+                ps.active = .Mtp
+                .Mtp
+            } else {
+                .Plain
+            }
+        }
+    }
+}
+
+/// Updates EMA stats after one verified round.
+pub fn PairState.observe(
+    mut ps: PairState,
+    mode: DraftMode,
+    proposed: u32,
+    accepted_drafts: u32,
+    round_ms: f64,
+    plain_1r_ms: f64,
+) {
+    let acc: f64 = accepted_drafts.to_f64()
+    ps.total_rounds += 1u64
+    match mode {
+        .DFlash2 => {
+            ps.df2_acc_ema = ps.df2_acc_ema * PAIR_DECAY + acc * (1.0 - PAIR_DECAY)
+            ps.df2_ms_ema = ps.df2_ms_ema * PAIR_DECAY + round_ms * (1.0 - PAIR_DECAY)
+            if ps.df2_parked {
+                let rate_df2: f64 = (1.0 + ps.df2_acc_ema) / ps.df2_ms_ema
+                let rate_plain: f64 = 1.0 / plain_1r_ms
+                if rate_df2 > rate_plain * PAIR_SWITCH_MARGIN {
+                    // Unpark immediately on strong recovery
+                    ps.df2_parked = false
+                    ps.probe_interval = PAIR_MIN_PROBE
+                    ps.active = .DFlash2
+                } else {
+                    // Doubling probe backoff 4 -> 8 -> 16
+                    let doubled: u64 = ps.probe_interval * 2u64
+                    ps.probe_interval = if doubled > PAIR_MAX_PROBE { PAIR_MAX_PROBE } else { doubled }
+                }
+            }
+        }
+        .Mtp => {
+            ps.mtp_acc_ema = ps.mtp_acc_ema * PAIR_DECAY + acc * (1.0 - PAIR_DECAY)
+            ps.mtp_ms_ema = ps.mtp_ms_ema * PAIR_DECAY + round_ms * (1.0 - PAIR_DECAY)
+        }
+        .Copy => {
+            if proposed > 0u32 {
+                let frac: f64 = acc / proposed.to_f64()
+                ps.copy_acc_rate = ps.copy_acc_rate * 0.85 + frac * 0.15
+            }
+        }
+        .Plain => {}
+    }
+}
+
+/// Dynamic marginal-`dE(k)/dT` water-filling batch width allocator for continuous batching (`c=1..32`).
+/// Inputs:
+/// - `max_drafts[i]`: maximum available drafts for active slot `i` (`0..16`).
+/// - `slot_p[i]`: per-step geometric survival probability for slot `i` (`0..1`).
+/// - `max_batch_rows`: hard total verify-row ceiling (default 128 on GB10; avoids Wave 8's 64-row cliff).
+/// Output:
+/// - `assigned_drafts[i]`: optimal draft count (`0..=max_drafts[i]`) for each slot `i`.
+/// Zero heap allocations!
+pub fn allocate_batch_widths(
+    lw: LiveWindow,
+    max_drafts: [u32],
+    slot_p: [f64],
+    max_batch_rows: u32,
+    mut assigned_drafts: [u32],
+) -> u32 {
+    let n: u64 = max_drafts.len()
+    if n == 0u64 || assigned_drafts.len() < n || slot_p.len() < n {
+        return 0u32
+    }
+    let total_rows: u32 = n.to_u32()
+    let total_exp: f64 = n.to_f64()
+    for i in 0u64..n {
+        assigned_drafts[i] = 0u32
+    }
+    let budget: u32 = if max_batch_rows < total_rows { total_rows } else { max_batch_rows }
+
+    // Greedy water-filling: add one draft row at a time to the slot with highest marginal survival
+    // probability p^(k+1), as long as batch throughput (total_exp + marginal) / verify_ms(rows + 1)
+    // improves over current batch throughput.
+    loop {
+        if total_rows >= budget { break }
+        let cur_rate: f64 = total_exp / lw.verify_ms(total_rows)
+        let best_slot: u64 = n
+        let best_gain: f64 = 0.0
+        for i in 0u64..n {
+            let cur_k: u32 = assigned_drafts[i]
+            if cur_k < max_drafts[i] {
+                let p: f64 = slot_p[i]
+                // Compute p^(cur_k + 1) without pow() allocation
+                let surv: f64 = p
+                for _ in 0u32..cur_k {
+                    surv = surv * p
+                }
+                if surv > best_gain {
+                    best_gain = surv
+                    best_slot = i
+                }
+            }
+        }
+        if best_slot >= n || best_gain <= 0.02 { break }
+        // Exact marginal calculus: adding 1 row improves E/T iff dE/dT > E/T (scale-invariant across c=1..32!)
+        let marg_ms: f64 = lw.marginal_ms(total_rows)
+        let marg_rate: f64 = best_gain / marg_ms
+        if marg_rate <= cur_rate * 1.005 { break }
+        assigned_drafts[best_slot] = assigned_drafts[best_slot] + 1u32
+        total_rows += 1u32
+        total_exp = total_exp + best_gain
+    }
+    total_rows
+}

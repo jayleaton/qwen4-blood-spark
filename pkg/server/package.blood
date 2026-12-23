@@ -1,0 +1,10 @@
+Package {
+    name: "server"
+    version: "0.1.0"
+    caps: [.Net, .Clock]
+    test_caps: [.Net, .Clock]
+    deps: [
+        Dep { name: "tokenizer" },
+        Dep { name: "spec" },
+    ]
+}

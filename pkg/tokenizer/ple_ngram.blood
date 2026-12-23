@@ -1,0 +1,195 @@
+/// Qwen4 PLE (Per-Layer Embedding) n-gram hashing matching FlashNext ngram_geometry.zig bit-for-bit.
+namespace tokenizer
+
+@derive(Copy, std.Eq, std.Show)
+pub enum NgramError {
+    InvalidGeometry,
+    TokenOutOfRange,
+    Overflow,
+}
+
+pub fn is_prime(n: u64) -> bool {
+    if n < 2u64 { return false }
+    if n % 2u64 == 0u64 { return n == 2u64 }
+    loop (d: u64 = 3u64) {
+        if d > n / d { break true }
+        if n % d == 0u64 { break false }
+        continue(d + 2u64)
+    }
+}
+
+pub fn next_prime(after: u64) -> u64 fails { NgramError } {
+    if after == std.u64.MAX { fail .Overflow }
+    loop (n: u64 = after + 1u64) {
+        if is_prime(n) { break n }
+        if n == std.u64.MAX { fail .Overflow }
+        continue(n + 1u64)
+    }
+}
+
+/// Computes total rounded table rows for a PLE layer ordinal (matches FlashNext tableRows).
+pub fn table_rows(base: u64, heads: u64, ordinal: u64, divisor: u64) -> u64 fails { NgramError } {
+    if base == 0u64 || heads == 0u64 || divisor == 0u64 {
+        fail .InvalidGeometry
+    }
+    let skip: u64 = heads * ordinal
+    let prime: u64 = base - 1u64
+    for _ in 0u64..skip {
+        prime = next_prime(prime)?
+    }
+    let total: u64 = 0u64
+    for _ in 0u64..heads {
+        prime = next_prime(prime)?
+        if total > std.u64.MAX - prime { fail .Overflow }
+        total += prime
+    }
+    let blocks: u64 = (total + divisor - 1u64) / divisor
+    blocks * divisor
+}
+
+@overflow(wrap)
+pub fn splitmix64(value: u64) -> u64 {
+    let v: u64 = value + 0x9E3779B97F4A7C15u64
+    let v1: u64 = (v ^ (v >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let v2: u64 = (v1 ^ (v1 >> 27u64)) * 0x94D049BB133111EBu64
+    v2 ^ (v2 >> 31u64)
+}
+
+@overflow(wrap)
+priv fn mix_multiplier_input(seed: u64, ordinal: u64, position: u64) -> u64 {
+    let layer: u64 = seed + (ordinal * 10007u64)
+    layer + (0x9E3779B97F4A7C15u64 * (position + 1u64))
+}
+
+/// Deterministic odd multiplier for (seed, ordinal, position, vocab).
+pub fn multiplier(seed: u64, ordinal: u64, position: u64, vocab: u64) -> u64 fails { NgramError } {
+    if vocab == 0u64 { fail .InvalidGeometry }
+    let max_i64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+    let raw_half: u64 = (max_i64 / vocab) / 2u64
+    let half: u64 = if raw_half < 1u64 { 1u64 } else { raw_half }
+    let value: u64 = mix_multiplier_input(seed, ordinal, position)
+    2u64 * (splitmix64(value) % half) + 1u64
+}
+
+/// Exact Euclidean modulo of two's-complement i64(hash) by positive size (< 2^63).
+@overflow(wrap)
+priv fn signed_mod_u64(hash: u64, size: u64) -> u64 {
+    let sign_bit: u64 = 0x8000_0000_0000_0000u64
+    if (hash & sign_bit) == 0u64 {
+        hash % size
+    } else {
+        let neg_abs: u64 = 0u64 - hash
+        let rem: u64 = neg_abs % size
+        if rem == 0u64 { 0u64 } else { size - rem }
+    }
+}
+
+@overflow(wrap)
+priv fn xor_mul_acc(acc: u64, tok: u64, mult: u64) -> u64 {
+    acc ^ (tok * mult)
+}
+
+pub struct NgramPolicy {
+    pub ngram: u64,
+    pub heads_per_ngram: u64,
+    pub vocab: u64,
+    pub eos: u32,
+    pub multipliers: Vec<u64>,
+    pub sizes: Vec<u64>,
+    pub offsets: Vec<u64>,
+}
+
+pub fn NgramPolicy.new(
+    ngram: u64,
+    heads_per_ngram: u64,
+    vocab: u64,
+    eos: u32,
+    base: u64,
+    seed: u64,
+    ordinal: u64,
+) -> NgramPolicy fails { NgramError } {
+    if ngram < 2u64 || ngram > 16u64 || heads_per_ngram == 0u64 || heads_per_ngram > 16u64 || vocab == 0u64 || eos.to_u64() >= vocab || base == 0u64 {
+        fail .InvalidGeometry
+    }
+    let heads: u64 = (ngram - 1u64) * heads_per_ngram
+    let multipliers: Vec<u64> = Vec.with_capacity<u64>(ngram)
+    for i in 0u64..ngram {
+        multipliers.push(multiplier(seed, ordinal, i, vocab)?)
+    }
+    let sizes: Vec<u64> = Vec.with_capacity<u64>(heads)
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(heads)
+    let prime: u64 = base - 1u64
+    let skip: u64 = ordinal * heads
+    for _ in 0u64..skip {
+        prime = next_prime(prime)?
+    }
+    let offset: u64 = 0u64
+    let max_i64: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+    for _ in 0u64..heads {
+        prime = next_prime(prime)?
+        if prime > max_i64 { fail .InvalidGeometry }
+        sizes.push(prime)
+        offsets.push(offset)
+        if offset > std.u64.MAX - prime { fail .Overflow }
+        offset += prime
+    }
+    NgramPolicy {
+        ngram,
+        heads_per_ngram,
+        vocab,
+        eos,
+        multipliers,
+        sizes,
+        offsets,
+    }
+}
+
+/// Qwen4-35B-A3B exact PLE layer-2 geometry: ngram=3, heads_per_ngram=8 (16 heads), base=10_000_000.
+pub fn NgramPolicy.qwen4_default(seed: u64) -> NgramPolicy fails { NgramError } {
+    NgramPolicy.new(3u64, 8u64, VOCAB_SIZE, ENDOFTEXT_ID, 10_000_000u64, seed, 0u64)?
+}
+
+pub fn NgramPolicy.head_count(p: NgramPolicy) -> u64 {
+    p.sizes.len()
+}
+
+/// Zero-allocation hot step: hashes (history, token) into `ids_out` and advances `history` (oldest first).
+pub fn NgramPolicy.step(p: NgramPolicy, mut history: [u32], token: u32, mut ids_out: [u64]) -> () fails { NgramError } {
+    let hist_len: u64 = p.ngram - 1u64
+    if history.len() != hist_len || ids_out.len() != p.sizes.len() {
+        fail .InvalidGeometry
+    }
+    if token.to_u64() >= p.vocab {
+        fail .TokenOutOfRange
+    }
+    for i in 0u64..hist_len {
+        if history[i].to_u64() >= p.vocab {
+            fail .TokenOutOfRange
+        }
+    }
+    let shifted: [u64; 16] = [0u64; 16]
+    shifted[0] = token.to_u64()
+    let cut: bool = false
+    for j in 1u64..p.ngram {
+        let old: u32 = history[hist_len - j]
+        shifted[j] = if cut { p.eos.to_u64() } else { old.to_u64() }
+        if old == p.eos { cut = true }
+    }
+    let mults: [u64] = p.multipliers.view_of()
+    let sizes: [u64] = p.sizes.view_of()
+    let offsets: [u64] = p.offsets.view_of()
+    let n_heads: u64 = sizes.len()
+    for head in 0u64..n_heads {
+        let width: u64 = 2u64 + (head / p.heads_per_ngram)
+        let hash: u64 = 0u64
+        for j in 0u64..width {
+            hash = xor_mul_acc(hash, shifted[j], mults[j])
+        }
+        let rem: u64 = signed_mod_u64(hash, sizes[head])
+        ids_out[head] = offsets[head] + rem
+    }
+    for i in 0u64..(hist_len - 1u64) {
+        history[i] = history[i + 1u64]
+    }
+    history[hist_len - 1u64] = token
+}

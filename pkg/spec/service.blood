@@ -1,0 +1,138 @@
+/// Effect-typed GPU model/drafter services and zero-alloc token verification primitives.
+namespace spec
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Error {
+    InvalidArgument,
+    SlotOutOfRange,
+    SlotNotActive,
+    BatchFull,
+    BackendFailure,
+    ReplayMismatch,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DrafterPrecision {
+    Bf16,
+    Mxfp8,
+    Q4,
+}
+
+/// Estimated GB10 draft forward latency (ms) by drafter weight quantization.
+/// Wave 8 uses BF16 (~3.45 ms on 235.8 GB/s DRAM); Q4 (~1.05 ms) and MXFP8 (~1.85 ms)
+/// are key GAP.md levers with zero quality impact under exact target verification.
+pub fn DrafterPrecision.default_draft_ms(prec: DrafterPrecision) -> f64 {
+    match prec {
+        .Bf16 => 3.45,
+        .Mxfp8 => 1.85,
+        .Q4 => 1.05,
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DraftMode {
+    Plain,
+    Copy,
+    Mtp,
+    DFlash2,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SamplingParams {
+    pub temperature: f64 = 0.0,
+    pub top_p: f64 = 1.0,
+    pub top_k: u32 = 0u32,
+    pub seed: u64 = 0u64,
+    pub max_tokens: u64 = 256u64,
+    pub ignore_eos: bool = false,
+    pub draft_enabled: bool = true,
+}
+
+/// Abstract target model service (implemented by CUDA GPU backend in production or Mock in tests).
+/// Matches CONTRACTS.md ReplaySSM + multi-row verify protocol.
+pub service TargetModel {
+    fn prefill_chunk(slot_id: u32, tokens: [u32], kv_offset: u64) -> u32 fails { Error }
+    fn verify_batch(
+        slot_ids: [u32],
+        kv_offsets: [u64],
+        row_counts: [u32],
+        tokens: [u32],
+        replay_ssm: bool,
+        mut argmax_out: [u32],
+    ) -> () fails { Error }
+    fn commit_gdn(slot_id: u32, accepted_len: u32) -> () fails { Error }
+    fn rollback_gdn(slot_id: u32) -> () fails { Error }
+    fn free_slot(slot_id: u32) -> ()
+}
+
+/// Abstract speculative drafter service (DFlash2 5-layer sliding-window drafter + MTP head).
+pub service DrafterModel {
+    fn draft_dflash2(
+        slot_id: u32,
+        seq_pos: u64,
+        anchor_token: u32,
+        max_drafts: u32,
+        mut draft_out: [u32],
+        mut conf_out: [f32],
+    ) -> u32 fails { Error }
+    fn draft_mtp(slot_id: u32, seq_pos: u64, anchor_token: u32, mut draft_out: [u32]) -> u32 fails { Error }
+    fn precision() -> DrafterPrecision
+}
+
+/// Exact greedy speculative verification (zero heap allocations).
+/// `drafts` has `k` proposed tokens (`k >= 0`).
+/// `target_argmax` has `k + 1` tokens produced by running the target model on `[anchor, drafts[0..k]]`:
+///   - `target_argmax[0]` is target's prediction after `anchor` (compared against `drafts[0]`),
+///   - `target_argmax[j]` is target's prediction after `drafts[j-1]` (compared against `drafts[j]`),
+///   - `target_argmax[k]` is the bonus token if all `k` drafts match.
+/// Writes the exact verified tokens into `accepted_out` and returns the total emitted count (`1..=k+1`).
+/// Theorem: The emitted sequence is ALWAYS bit-for-bit identical to running the target model plainly.
+pub fn verify_greedy_slice(
+    drafts: [u32],
+    target_argmax: [u32],
+    mut accepted_out: [u32],
+) -> u64 fails { Error } {
+    let k: u64 = drafts.len()
+    if target_argmax.len() < k + 1u64 || accepted_out.len() < k + 1u64 {
+        fail .InvalidArgument
+    }
+    let matched: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= k { break }
+        let t_tok: u32 = target_argmax[i]
+        accepted_out[i] = t_tok
+        if t_tok != drafts[i] {
+            return i + 1u64
+        }
+        matched = i + 1u64
+        continue(i + 1u64)
+    }
+    accepted_out[matched] = target_argmax[matched]
+    matched + 1u64
+}
+
+/// Deterministic SplitMix64 mixing step for reproducible seeded stochastic verification.
+@overflow(wrap)
+pub fn splitmix64(x: u64) -> u64 {
+    let z: u64 = x + 0x9E3779B97F4A7C15u64
+    let z2: u64 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z3: u64 = (z2 ^ (z2 >> 27u64)) * 0x94D049BB133111EBu64
+    z3 ^ (z3 >> 31u64)
+}
+
+/// Maps `(seed, position)` to a deterministic uniform `u in [0.0, 1.0)`.
+pub fn uniform_unit(seed: u64, position: u64) -> f64 {
+    let h: u64 = splitmix64(seed ^ splitmix64(position + 1u64))
+    // Use top 53 bits for exact IEEE-754 f64 mantissa resolution
+    let mant: u64 = h >> 11u64
+    mant.to_f64() / 9007199254740992.0
+}
+
+/// Standard Leviathan-et-al. rejection sampling acceptance test for one draft position.
+/// Accepts draft token if `u * q_draft <= p_target` (or `p_target >= q_draft`).
+pub fn accept_stochastic_draft(p_target: f64, q_draft: f64, seed: u64, position: u64) -> bool {
+    if q_draft <= 0.0 { return p_target > 0.0 }
+    if p_target >= q_draft { return true }
+    let u: f64 = uniform_unit(seed, position)
+    u * q_draft <= p_target
+}

@@ -1,0 +1,192 @@
+/// Zero-GPU-cost context copy drafter (n-gram suffix index, copy-first bypass, copy-graft tail,
+/// and Wave-8 copy_rule depth pricing).
+namespace spec
+
+pub const COPY_TABLE_SIZE: u64 = 4096u64
+pub const COPY_TABLE_MASK: u64 = 4095u64
+pub const COPY_NO_ENTRY: u32 = 0xFFFF_FFFFu32
+pub const COPY_DEFAULT_MIN_BYPASS: u32 = 6u32
+pub const COPY_MAX_DRAFT: u64 = 16u64
+
+@overflow(wrap)
+priv fn hash_ngram4(a: u32, b: u32, c: u32, d: u32) -> u64 {
+    let h: u64 = a.to_u64() * 0x9E3779B97F4A7C15u64
+    let h2: u64 = (h ^ (b.to_u64() * 0xBF58476D1CE4E5B9u64)) * 0x94D049BB133111EBu64
+    let h3: u64 = (h2 ^ (c.to_u64() * 0x517CC1B727220A95u64)) * 0x9E3779B97F4A7C15u64
+    let h4: u64 = h3 ^ (d.to_u64() * 0x2545F4914F6CDD1Du64)
+    (h4 ^ (h4 >> 32u64)) & COPY_TABLE_MASK
+}
+
+@overflow(wrap)
+priv fn hash_ngram2(a: u32, b: u32) -> u64 {
+    let h: u64 = (a.to_u64() * 0x9E3779B97F4A7C15u64) ^ (b.to_u64() * 0xBF58476D1CE4E5B9u64)
+    (h ^ (h >> 32u64)) & COPY_TABLE_MASK
+}
+
+/// Fixed-memory per-request n-gram suffix table (indexes 4-grams and 2-grams for O(1) lookup).
+pub struct CopyIndex {
+    pub table4: Vec<u32>,
+    pub table2: Vec<u32>,
+}
+
+pub fn CopyIndex.new() -> CopyIndex {
+    let t4: Vec<u32> = Vec.with_capacity<u32>(COPY_TABLE_SIZE)
+    let t2: Vec<u32> = Vec.with_capacity<u32>(COPY_TABLE_SIZE)
+    for _ in 0u64..COPY_TABLE_SIZE {
+        t4.push(COPY_NO_ENTRY)
+        t2.push(COPY_NO_ENTRY)
+    }
+    CopyIndex { table4: t4, table2: t2 }
+}
+
+pub fn CopyIndex.reset(mut idx: CopyIndex) {
+    for i in 0u64..COPY_TABLE_SIZE {
+        idx.table4[i] = COPY_NO_ENTRY
+        idx.table2[i] = COPY_NO_ENTRY
+    }
+}
+
+/// Indexes all 2-gram and 4-gram prefixes in `tokens` (stores most recent end position).
+pub fn CopyIndex.ingest_all(mut idx: CopyIndex, tokens: [u32]) {
+    let n: u64 = tokens.len()
+    for pos in 1u64..n {
+        let h2: u64 = hash_ngram2(tokens[pos - 1u64], tokens[pos])
+        idx.table2[h2] = pos.to_u32()
+        if pos >= 3u64 {
+            let h4: u64 = hash_ngram4(tokens[pos - 3u64], tokens[pos - 2u64], tokens[pos - 1u64], tokens[pos])
+            idx.table4[h4] = pos.to_u32()
+        }
+    }
+}
+
+/// Incrementally indexes the newly appended suffix ending at `tokens[end_pos]`. Zero-alloc.
+pub fn CopyIndex.ingest_at(mut idx: CopyIndex, tokens: [u32], end_pos: u64) {
+    if end_pos >= tokens.len() { return }
+    if end_pos >= 1u64 {
+        let h2: u64 = hash_ngram2(tokens[end_pos - 1u64], tokens[end_pos])
+        idx.table2[h2] = end_pos.to_u32()
+    }
+    if end_pos >= 3u64 {
+        let h4: u64 = hash_ngram4(
+            tokens[end_pos - 3u64],
+            tokens[end_pos - 2u64],
+            tokens[end_pos - 1u64],
+            tokens[end_pos],
+        )
+        idx.table4[h4] = end_pos.to_u32()
+    }
+}
+
+/// Zero-allocation O(1) probe: looks up the latest exact suffix match in `tokens[0..len]`
+/// (4-gram preferred, falling back to 2-gram) and copies up to `max_drafts` continuation tokens into `out`.
+/// Returns number of copied draft tokens (`0..=max_drafts`).
+pub fn CopyIndex.probe(
+    idx: CopyIndex,
+    tokens: [u32],
+    max_drafts: u32,
+    mut out: [u32],
+) -> u32 {
+    let n: u64 = tokens.len()
+    if n < 2u64 || max_drafts == 0u32 { return 0u32 }
+    let limit: u64 = if max_drafts.to_u64() < out.len() { max_drafts.to_u64() } else { out.len() }
+    if limit == 0u64 { return 0u32 }
+
+    // 1. Prefer exact 4-gram suffix match
+    if n >= 4u64 {
+        let h4: u64 = hash_ngram4(tokens[n - 4u64], tokens[n - 3u64], tokens[n - 2u64], tokens[n - 1u64])
+        let hit: u32 = idx.table4[h4]
+        if hit != COPY_NO_ENTRY {
+            let hp: u64 = hit.to_u64()
+            if hp >= 3u64 && hp + 1u64 < n {
+                if tokens[hp - 3u64] == tokens[n - 4u64]
+                    && tokens[hp - 2u64] == tokens[n - 3u64]
+                    && tokens[hp - 1u64] == tokens[n - 2u64]
+                    && tokens[hp] == tokens[n - 1u64]
+                {
+                    let avail: u64 = n - 1u64 - hp
+                    let take: u64 = if avail < limit { avail } else { limit }
+                    for j in 0u64..take {
+                        out[j] = tokens[hp + 1u64 + j]
+                    }
+                    return take.to_u32()
+                }
+            }
+        }
+    }
+
+    // 2. Fall back to exact 2-gram suffix match
+    let h2: u64 = hash_ngram2(tokens[n - 2u64], tokens[n - 1u64])
+    let hit2: u32 = idx.table2[h2]
+    if hit2 != COPY_NO_ENTRY {
+        let hp2: u64 = hit2.to_u64()
+        if hp2 >= 1u64 && hp2 + 1u64 < n {
+            if tokens[hp2 - 1u64] == tokens[n - 2u64] && tokens[hp2] == tokens[n - 1u64] {
+                let avail: u64 = n - 1u64 - hp2
+                let take: u64 = if avail < limit { avail } else { limit }
+                for j in 0u64..take {
+                    out[j] = tokens[hp2 + 1u64 + j]
+                }
+                return take.to_u32()
+            }
+        }
+    }
+    0u32
+}
+
+/// Grafts copy-indexed continuation tokens onto the tail of an existing DFlash2 draft
+/// when DFlash2/VL3 produced fewer than `target_drafts` tokens. Zero-alloc.
+pub fn CopyIndex.graft_tail(
+    idx: CopyIndex,
+    history: [u32],
+    current_len: u32,
+    target_drafts: u32,
+    mut drafts: [u32],
+) -> u32 {
+    if current_len >= target_drafts || current_len == 0u32 { return current_len }
+    let cap: u64 = if target_drafts.to_u64() < drafts.len() { target_drafts.to_u64() } else { drafts.len() }
+    let cur: u64 = current_len.to_u64()
+    if cur >= cap || history.len() == 0u64 { return current_len }
+    let prev_tok: u32 = if cur >= 2u64 { drafts[cur - 2u64] } else { history[history.len() - 1u64] }
+    let last_tok: u32 = drafts[cur - 1u64]
+    let h2: u64 = hash_ngram2(prev_tok, last_tok)
+    let hit: u32 = idx.table2[h2]
+    if hit == COPY_NO_ENTRY { return current_len }
+    let hp: u64 = hit.to_u64()
+    if hp < 1u64 || hp + 1u64 >= history.len() { return current_len }
+    if history[hp - 1u64] != prev_tok || history[hp] != last_tok { return current_len }
+    let avail: u64 = history.len() - 1u64 - hp
+    let need: u64 = cap - cur
+    let take: u64 = if avail < need { avail } else { need }
+    for j in 0u64..take {
+        drafts[cur + j] = history[hp + 1u64 + j]
+    }
+    (cur + take).to_u32()
+}
+
+/// Copy-depth pricing rule (mirrors Wave 8 `core/lanes/copy_rule.zig`).
+/// Picks optimal verify width `k in 0..=available` maximizing `(1 + E[acc(k)]) / verify_ms(k + 1)`
+/// given rolling geometric acceptance probability `p_accept` (with zero draft GPU cost!).
+pub fn choose_copy_depth(
+    available: u32,
+    p_accept: f64,
+    base_1r_ms: f64,
+    marginal_row_ms: f64,
+) -> u32 {
+    if available == 0u32 || p_accept <= 0.15 { return 0u32 }
+    let best_k: u32 = 0u32
+    let best_rate: f64 = 1.0 / base_1r_ms
+    let surv: f64 = 1.0
+    let exp_acc: f64 = 0.0
+    let max_k: u64 = if available.to_u64() < COPY_MAX_DRAFT { available.to_u64() } else { COPY_MAX_DRAFT }
+    for k in 1u64..=max_k {
+        surv = surv * p_accept
+        exp_acc = exp_acc + surv
+        let ms: f64 = base_1r_ms + marginal_row_ms * k.to_f64()
+        let rate: f64 = (1.0 + exp_acc) / ms
+        if rate > best_rate * 1.02 {
+            best_rate = rate
+            best_k = k.to_u32()
+        }
+    }
+    best_k
+}
