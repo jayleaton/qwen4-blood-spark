@@ -27,9 +27,9 @@ k_exl3_rot_in(const void* __restrict__ x, const half* __restrict__ suh, half* __
     pdl_launch();
 }
 
-// Static .bss L2-resident pre-rotated activation buffer (1.0 MiB .bss, 0 B in .so, 100% CUDA Graph safe!)
-// Eliminates 16x-64x redundant FWHT128 work and ALL K-loop __syncthreads() barriers for M=2..128 dense decode!
-constexpr int Q4_DENSE_XH_MAX_M = 128;
+// Static .bss L2-resident pre-rotated activation buffer (2.0 MiB .bss, 0 B in .so, 100% CUDA Graph safe!)
+// Eliminates 16x-64x redundant FWHT128 work and ALL K-loop __syncthreads() barriers for M=2..256 dense decode!
+constexpr int Q4_DENSE_XH_MAX_M = 256;
 constexpr int Q4_DENSE_XH_MAX_K = 4096;
 __device__ __align__(16) half g_dense_xh[Q4_DENSE_XH_MAX_M * Q4_DENSE_XH_MAX_K];
 
@@ -168,8 +168,8 @@ k_exl3_dense_decode_m1(const void* __restrict__ x_in,
             a2 = *reinterpret_cast<const uint32_t*>(ap + 8);
         } else {
             const half* ap = static_cast<const half*>(x_in) + kt * 16 + 2 * t;
-            a0 = ld_u32_nc(ap);
-            a2 = ld_u32_nc(ap + 8);
+            a0 = ld_u32_pdl(ap);
+            a2 = ld_u32_pdl(ap + 8);
         }
 
 #pragma unroll
@@ -184,7 +184,7 @@ k_exl3_dense_decode_m1(const void* __restrict__ x_in,
         __syncwarp();
     }
 
-    // Early PDL launch right after K-loop: dependent grid prefetches read-only weights during epilogue/atomic reduce!
+    // Early PDL launch right after K-loop: dependent grid prefetches read-only weights during epilogue/split-K reduce!
     pdl_launch();
 
     // Non-aliased `red` -> ZERO pre-write barrier; warps 1..3 exit right after the single epilogue barrier!
@@ -390,8 +390,8 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
 
             const int gk = my_kt * 16 + 2 * t;
             if constexpr (M_CAP <= 8) {
-                const uint32_t a0 = ld_u32_nc(xh_g + static_cast<size_t>(m0 + r0) * k + gk);
-                const uint32_t a2 = ld_u32_nc(xh_g + static_cast<size_t>(m0 + r0) * k + gk + 8);
+                const uint32_t a0 = ld_u32_pdl(xh_g + static_cast<size_t>(m0 + r0) * k + gk);
+                const uint32_t a2 = ld_u32_pdl(xh_g + static_cast<size_t>(m0 + r0) * k + gk + 8);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     uint32_t lw[LW];
@@ -403,10 +403,10 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
                 }
             } else {
                 uint32_t af[4];
-                af[0] = ld_u32_nc(xh_g + static_cast<size_t>(m0 + r0) * k + gk);
-                af[1] = ld_u32_nc(xh_g + static_cast<size_t>(m0 + r1) * k + gk);
-                af[2] = ld_u32_nc(xh_g + static_cast<size_t>(m0 + r0) * k + gk + 8);
-                af[3] = ld_u32_nc(xh_g + static_cast<size_t>(m0 + r1) * k + gk + 8);
+                af[0] = ld_u32_pdl(xh_g + static_cast<size_t>(m0 + r0) * k + gk);
+                af[1] = ld_u32_pdl(xh_g + static_cast<size_t>(m0 + r1) * k + gk);
+                af[2] = ld_u32_pdl(xh_g + static_cast<size_t>(m0 + r0) * k + gk + 8);
+                af[3] = ld_u32_pdl(xh_g + static_cast<size_t>(m0 + r1) * k + gk + 8);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     uint32_t lw[LW];
@@ -501,8 +501,6 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
     float* red = reinterpret_cast<float*>(smem_raw);
     const int col0 = nb * 128;
 
-    if (sk == 1) pdl_launch();
-
     constexpr int N_HALVES = (M_CAP <= 8) ? 1 : 2;
     for (int half_r = 0; half_r < N_HALVES; ++half_r) {
         if (half_r * 8 >= m_loc) break;
@@ -560,7 +558,10 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
         }
     }
 
-    if (sk > 1) {
+    if (sk == 1) {
+        __syncthreads();
+        pdl_launch();
+    } else {
         __threadfence();
         __syncthreads();
         const int cnt_idx = m_blk * nb_cnt + nb;
@@ -571,7 +572,6 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
         }
         __syncthreads();
         if (is_last_split) {
-            pdl_launch();
             float sv[4];
             load4_typed(svh, Q4_DTYPE_F16, col0 + 4 * lane, sv);
             float bv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -600,6 +600,8 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
                 }
                 store4_typed(y_out, y_dtype, static_cast<size_t>(row) * n + col0 + 4 * lane, v);
             }
+            __syncthreads();
+            pdl_launch();
         }
     }
 }
@@ -629,6 +631,7 @@ k_exl3_to_mxfp8(const uint32_t* __restrict__ trellis,
     // Shared memory: 64 K-rows x 128 N-cols in FP32 = 32,768 B (fits cleanly in 48 KiB!)
     extern __shared__ __align__(128) float tile_f32[];
 
+    pdl_wait();
     const int nb = static_cast<int>(blockIdx.x);   // 128-col N-block
     const int kb = static_cast<int>(blockIdx.y);   // 64-row K-block (4 K-tiles of 16)
     const int tid = static_cast<int>(threadIdx.x);
@@ -712,9 +715,10 @@ k_exl3_to_mxfp8(const uint32_t* __restrict__ trellis,
             dst32[i] = pack4_e4m3(vals[i * 4 + 0], vals[i * 4 + 1], vals[i * 4 + 2], vals[i * 4 + 3], inv);
         }
     }
+    pdl_launch();
 }
 
-// Auto-choose GB10 exact-48-SM-wave Split-K (batch-invariant for M=1..128 so row-0 matches M=1 at 0 ULP!)
+// Auto-choose GB10 exact-48-SM-wave Split-K (batch-invariant for M=1..256 so row-0 matches M=1 at 0 ULP!)
 static inline int choose_gb10_sk(int n, int k, int m, bool has_split_z) {
     (void)m;
     if (!has_split_z) return 1;
@@ -869,7 +873,7 @@ int32_t q4_exl3_rot_in(const void* x, const void* suh, void* xh,
 
 int32_t q4_exl3_dense_decode(const Q4Exl3DenseDesc* d, Q4Stream stream) {
     if (!d || !d->x || !d->trellis || !d->svh || !d->y) return Q4_ERR_INVALID_ARG;
-    if (d->m <= 0 || d->m > 128 || (d->n & 127) || (d->k & 127)) return Q4_ERR_INVALID_ARG;
+    if (d->m <= 0 || d->m > 256 || (d->n & 127) || (d->k & 127)) return Q4_ERR_INVALID_ARG;
     if ((d->flags & Q4_FLAG_FUSED_ROT_IN) && !d->suh) return Q4_ERR_INVALID_ARG;
 
     const int sk = (d->sk > 0) ? d->sk : choose_gb10_sk(d->n, d->k, d->m, d->split_z && d->counters);

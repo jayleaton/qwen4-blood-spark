@@ -604,6 +604,231 @@ k_head_screen_fused_tc(const __nv_bfloat16* __restrict__ x,
 }
 
 // ============================================================================
+// 5B-TC-WIDE. Wide Batched FP16 Tensor Core Shadow LM-Head Screen (M=33..256)
+//
+// Single pass over the 255 MiB 4-bit shadow head for up to M=256 concurrent rows!
+//   - 256 threads = 8 warps, 1 N=8 tile/warp = 64 cols/CTA (exact 1 block)
+//   - Only 16 lanes/warp issue 128-bit ld_v4_evict (256 B coalesced, 0 weight SMEM!)
+//   - Single-buffered XOR-swizzled x_s[MAX_M][64] (<= 34 KiB SMEM -> 2 CTAs/SM, 0 spills!)
+//   - Epilogue aliases warp_max[8][MAX_M] onto dead x_s SMEM; bit-exact [ROW0-INV]
+// ============================================================================
+
+template <int M_TILES>
+__global__ void __launch_bounds__(256, 2)
+k_head_screen_fused_tc_wide(const __nv_bfloat16* __restrict__ x,
+                            const uint32_t* __restrict__ q4_w,
+                            const half* __restrict__ q4_sc,
+                            const half* __restrict__ q4_zr,
+                            const float* __restrict__ block_err,
+                            float* __restrict__ bmax_out,
+                            float* __restrict__ bub_out,
+                            float* __restrict__ row_lb,
+                            __nv_bfloat16* __restrict__ logits_out,
+                            int m, int v, int k, uint32_t flags) {
+    constexpr int MAX_M = M_TILES * 16;
+    const int blk = static_cast<int>(blockIdx.x);   // 0..3879
+    const int nb = v >> 6;
+    if (blk >= nb) return;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;                      // 0..7 -> 8 cols/warp (1 N=8 tile)
+    const int lane = tid & 31;
+    const int g    = lane >> 2;                     // 0..7
+    const int t    = lane & 3;                      // 0..3
+    const int kg   = k >> 6;                        // 32 groups of 64 for K=2048
+
+    const uint64_t pol = (flags & Q4_FLAG_EVICT_FIRST) ? l2_evict_first_pol() : 0ull;
+    const float b_err = __ldg(block_err + blk);
+    const bool write_logits = (flags & Q4_FLAG_LOGITS_FULL) && (logits_out != nullptr);
+
+    // Lanes 0..15 load 8 cols x 2 half-groups = 16 x uint4 = 256 B coalesced
+    const int col_ld = warp * 8 + (lane >> 1);
+    const int hk_ld  = lane & 1;
+    const int col_n  = warp * 8 + g;
+
+    auto ld_group = [&](int g_idx, uint4& w4, float& sc, float& zr) {
+        const size_t tile_idx = static_cast<size_t>(blk) * kg + g_idx;
+        if (lane < 16) {
+            const uint32_t* wp = q4_w + (tile_idx * 64 + col_ld) * 8 + hk_ld * 4;
+            w4 = (flags & Q4_FLAG_EVICT_FIRST) ? ld_v4_evict(wp, pol) : __ldg(reinterpret_cast<const uint4*>(wp));
+        }
+        sc = __half2float(__ldg(q4_sc + tile_idx * 64 + col_n));
+        zr = __half2float(__ldg(q4_zr + tile_idx * 64 + col_n));
+    };
+
+    // Weight-first PDL: prefetch g_idx=0 weights BEFORE pdl_wait()!
+    uint4 w_cur = make_uint4(0u, 0u, 0u, 0u);
+    float sc_cur = 0.0f, zr_cur = 0.0f;
+    ld_group(0, w_cur, sc_cur, zr_cur);
+
+    __shared__ float x_norm[MAX_M];
+    __shared__ float x_inv[MAX_M];
+    __shared__ __align__(16) half x_s[MAX_M][64];
+
+    pdl_wait();
+
+    // 1. Compute L2 norms of all m rows in parallel (8 warps x ceil(m/8) rows, 1 barrier!)
+    for (int r = warp; r < m; r += 8) {
+        const __nv_bfloat16* xr = x + static_cast<size_t>(r) * k;
+        float ss = 0.0f;
+        for (int kk = lane * 8; kk < k; kk += 32 * 8) {
+            const uint4 u = __ldg(reinterpret_cast<const uint4*>(xr + kk));
+            const uint32_t raw[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw[j]));
+                ss = __fmaf_rn(f2.x, f2.x, __fmaf_rn(f2.y, f2.y, ss));
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+        if (lane == 0) {
+            x_norm[r] = sqrtf(ss);
+            x_inv[r]  = (ss > 0.0f) ? rsqrtf(ss) : 0.0f;
+        }
+    }
+    // Zero-init padding rows of x_s once so ldmatrix4 never reads garbage
+    for (int idx = tid; idx < (MAX_M - m) * 8; idx += 256) {
+        const int r  = m + (idx >> 3);
+        const int c8 = idx & 7;
+        *reinterpret_cast<uint4*>(&x_s[r][c8 * 8]) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    __syncthreads();
+
+    auto load_x_group = [&](int g_idx) {
+        const int g_k = g_idx * 64;
+        for (int idx = tid; idx < m * 8; idx += 256) {
+            const int r  = idx >> 3;
+            const int c8 = idx & 7;
+            const float inv = x_inv[r];
+            const uint4 u = __ldg(reinterpret_cast<const uint4*>(x + static_cast<size_t>(r) * k + g_k + c8 * 8));
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+            const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+            const half2 h0 = __floats2half2_rn(f0.x * inv, f0.y * inv);
+            const half2 h1 = __floats2half2_rn(f1.x * inv, f1.y * inv);
+            const half2 h2 = __floats2half2_rn(f2.x * inv, f2.y * inv);
+            const half2 h3 = __floats2half2_rn(f3.x * inv, f3.y * inv);
+            uint4 out;
+            out.x = *reinterpret_cast<const uint32_t*>(&h0);
+            out.y = *reinterpret_cast<const uint32_t*>(&h1);
+            out.z = *reinterpret_cast<const uint32_t*>(&h2);
+            out.w = *reinterpret_cast<const uint32_t*>(&h3);
+            *reinterpret_cast<uint4*>(&x_s[r][(c8 ^ (r & 7)) * 8]) = out;
+        }
+    };
+
+    load_x_group(0);
+    __syncthreads();
+
+    float acc[M_TILES][4];
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[mt][e] = 0.0f;
+
+    const int sh_lo = 8 * t;
+    const int sh_hi = 8 * t + 4;
+    const int r_ld  = lane & 15;
+    const int c8_l  = lane >> 4;
+
+    for (int g_idx = 0; g_idx < kg; ++g_idx) {
+        uint4 w_nxt = make_uint4(0u, 0u, 0u, 0u);
+        float sc_nxt = 0.0f, zr_nxt = 0.0f;
+        if (g_idx + 1 < kg) {
+            ld_group(g_idx + 1, w_nxt, sc_nxt, zr_nxt);
+        }
+
+#pragma unroll
+        for (int k16 = 0; k16 < 4; ++k16) {
+            const uint32_t w_src_lo = (k16 & 1) ? w_cur.z : w_cur.x;
+            const uint32_t w_src_hi = (k16 & 1) ? w_cur.w : w_cur.y;
+            const int src_n = g * 2 + (k16 >> 1);
+            const uint32_t wl = __shfl_sync(0xffffffffu, w_src_lo, src_n);
+            const uint32_t wh = __shfl_sync(0xffffffffu, w_src_hi, src_n);
+            const float v0 = __fmaf_rn(static_cast<float>((wl >> sh_lo) & 0xFu), sc_cur, zr_cur);
+            const float v1 = __fmaf_rn(static_cast<float>((wl >> sh_hi) & 0xFu), sc_cur, zr_cur);
+            const float v2 = __fmaf_rn(static_cast<float>((wh >> sh_lo) & 0xFu), sc_cur, zr_cur);
+            const float v3 = __fmaf_rn(static_cast<float>((wh >> sh_hi) & 0xFu), sc_cur, zr_cur);
+            const half2 h0 = __floats2half2_rn(v0, v1);
+            const half2 h1 = __floats2half2_rn(v2, v3);
+            const uint32_t b[2] = {*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1)};
+
+            const int c8_sw = ((k16 * 2 + c8_l) ^ (r_ld & 7)) * 8;
+#pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                uint32_t af[4];
+                ldmatrix4(af, &x_s[mt * 16 + r_ld][c8_sw]);
+                mma_f16_m16n8k16(acc[mt], af, b);
+            }
+        }
+
+        w_cur = w_nxt;
+        sc_cur = sc_nxt;
+        zr_cur = zr_nxt;
+        if (g_idx + 1 < kg) {
+            __syncthreads();
+            load_x_group(g_idx + 1);
+            __syncthreads();
+        }
+    }
+
+    // x_s is now 100% dead -> alias warp_max[8][MAX_M] (32*MAX_M B <= 128*MAX_M B)
+    __syncthreads();
+    float (*warp_max)[MAX_M] = reinterpret_cast<float (*)[MAX_M]>(x_s);
+    const int col_c = blk * 64 + warp * 8 + 2 * t;
+
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        const int r0 = mt * 16 + g;
+        const int r1 = r0 + 8;
+
+        float mx0 = -INFINITY;
+        if (r0 < m) {
+            const float xn0 = x_norm[r0];
+            const float s0 = acc[mt][0] * xn0, s1 = acc[mt][1] * xn0;
+            if (write_logits) {
+                const __nv_bfloat162 p0 = __floats2bfloat162_rn(s0, s1);
+                *reinterpret_cast<uint32_t*>(logits_out + static_cast<size_t>(r0) * v + col_c) =
+                    *reinterpret_cast<const uint32_t*>(&p0);
+            }
+            mx0 = fmaxf(s0, s1);
+        }
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+        if (r0 < m && t == 0) warp_max[warp][r0] = mx0;
+
+        float mx1 = -INFINITY;
+        if (r1 < m) {
+            const float xn1 = x_norm[r1];
+            const float s0 = acc[mt][2] * xn1, s1 = acc[mt][3] * xn1;
+            if (write_logits) {
+                const __nv_bfloat162 p1 = __floats2bfloat162_rn(s0, s1);
+                *reinterpret_cast<uint32_t*>(logits_out + static_cast<size_t>(r1) * v + col_c) =
+                    *reinterpret_cast<const uint32_t*>(&p1);
+            }
+            mx1 = fmaxf(s0, s1);
+        }
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+        if (r1 < m && t == 0) warp_max[warp][r1] = mx1;
+    }
+    __syncthreads();
+
+    if (tid < m) {
+        float bm = warp_max[0][tid];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) bm = fmaxf(bm, warp_max[w][tid]);
+        const float margin = x_norm[tid] * (b_err * 1.005f + 2e-3f) + 0.05f;
+        bmax_out[static_cast<size_t>(tid) * nb + blk] = bm;
+        bub_out[static_cast<size_t>(tid) * nb + blk]  = bm + margin;
+        atomicMaxFloat(&row_lb[tid], bm - margin);
+    }
+    pdl_launch();
+}
+
+// ============================================================================
 // 5C. Single-CTA Certified Candidate Selector & Compactor (0 B spills)
 //
 // Per-row selection (independent across rows -> 0-ULP [ROW0-INV] & zero overflow!):
@@ -1019,9 +1244,9 @@ k_head_rescore_exl3_exact(const __nv_bfloat16* __restrict__ x,
         if (is_last_rescore) g_rescore_done = 0u;
     }
     __syncthreads();
-    if (is_last_rescore && out_tokens && out_scores && tid < m) {
-        unsigned long long best = atomicOr(&g_head_best[tid], 0ull);
-        if (best != 0ull) {
+    if (is_last_rescore && tid < m) {
+        unsigned long long best = atomicExch(&g_head_best[tid], 0ull);
+        if (best != 0ull && out_tokens && out_scores) {
             out_scores[tid] = head_ordered_to_f32(static_cast<uint32_t>(best >> 32));
             out_tokens[tid] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best & 0xFFFFFFFFull));
         }
@@ -1029,16 +1254,16 @@ k_head_rescore_exl3_exact(const __nv_bfloat16* __restrict__ x,
     pdl_launch();
 }
 
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(256)
 k_head_init_bounds(float* __restrict__ row_lb, float* __restrict__ out_scores, int32_t* __restrict__ out_tokens, int m) {
     pdl_wait();
     const int r = static_cast<int>(threadIdx.x);
     if (r < m) {
         row_lb[r] = -INFINITY;
-        g_head_best[r] = 0ull;
         if (out_scores) out_scores[r] = -INFINITY;
         if (out_tokens) out_tokens[r] = 0;
     }
+    if (r < 32) g_head_best[r] = 0ull;
     if (r == 0) g_rescore_done = 0u;
     pdl_launch();
 }
@@ -1071,14 +1296,14 @@ int32_t q4_head_screen_and_rescore(const Q4HeadScreenDesc* d, Q4Stream stream) {
         !d->exl3_trellis || !d->exl3_suh || !d->exl3_svh ||
         !d->bmax || !d->bub || !d->row_lb || !d->uni_blocks || !d->uni_masks || !d->uni_count)
         return Q4_ERR_INVALID_ARG;
-    if (d->m <= 0 || d->m > 32 || d->v <= 0 || (d->v & 127) || d->k <= 0 || (d->k & 127))
+    if (d->m <= 0 || d->m > 256 || d->v <= 0 || (d->v & 127) || d->k <= 0 || (d->k & 127))
         return Q4_ERR_INVALID_ARG;
 
     const int nb = d->v >> 6;
     const int max_hot = d->max_hot > 0 ? d->max_hot : 64;
     const int min_hot = d->min_hot > 0 ? d->min_hot : 16;
 
-    int32_t rc = launch_kernel(k_head_init_bounds, dim3(1), dim3(32), 0, stream, d->flags,
+    int32_t rc = launch_kernel(k_head_init_bounds, dim3(1), dim3(256), 0, stream, d->flags,
                                static_cast<float*>(d->row_lb), static_cast<float*>(d->out_scores),
                                static_cast<int32_t*>(d->out_tokens), d->m);
     if (rc != Q4_OK) return rc;
@@ -1097,8 +1322,29 @@ int32_t q4_head_screen_and_rescore(const Q4HeadScreenDesc* d, Q4Stream stream) {
                            static_cast<const float*>(d->block_err),
                            static_cast<float*>(d->bmax), static_cast<float*>(d->bub), static_cast<float*>(d->row_lb),
                            static_cast<__nv_bfloat16*>(d->logits), d->m, d->v, d->k, d->flags);
-    } else {
+    } else if (d->m <= 32) {
         rc = launch_kernel(k_head_screen_fused_tc<2>, dim3(static_cast<unsigned>(nb)), dim3(128), 0, stream, d->flags,
+                           static_cast<const __nv_bfloat16*>(d->x), static_cast<const uint32_t*>(d->q4_w),
+                           static_cast<const half*>(d->q4_sc), static_cast<const half*>(d->q4_zr),
+                           static_cast<const float*>(d->block_err),
+                           static_cast<float*>(d->bmax), static_cast<float*>(d->bub), static_cast<float*>(d->row_lb),
+                           static_cast<__nv_bfloat16*>(d->logits), d->m, d->v, d->k, d->flags);
+    } else if (d->m <= 64) {
+        rc = launch_kernel(k_head_screen_fused_tc_wide<4>, dim3(static_cast<unsigned>(nb)), dim3(256), 0, stream, d->flags,
+                           static_cast<const __nv_bfloat16*>(d->x), static_cast<const uint32_t*>(d->q4_w),
+                           static_cast<const half*>(d->q4_sc), static_cast<const half*>(d->q4_zr),
+                           static_cast<const float*>(d->block_err),
+                           static_cast<float*>(d->bmax), static_cast<float*>(d->bub), static_cast<float*>(d->row_lb),
+                           static_cast<__nv_bfloat16*>(d->logits), d->m, d->v, d->k, d->flags);
+    } else if (d->m <= 128) {
+        rc = launch_kernel(k_head_screen_fused_tc_wide<8>, dim3(static_cast<unsigned>(nb)), dim3(256), 0, stream, d->flags,
+                           static_cast<const __nv_bfloat16*>(d->x), static_cast<const uint32_t*>(d->q4_w),
+                           static_cast<const half*>(d->q4_sc), static_cast<const half*>(d->q4_zr),
+                           static_cast<const float*>(d->block_err),
+                           static_cast<float*>(d->bmax), static_cast<float*>(d->bub), static_cast<float*>(d->row_lb),
+                           static_cast<__nv_bfloat16*>(d->logits), d->m, d->v, d->k, d->flags);
+    } else {
+        rc = launch_kernel(k_head_screen_fused_tc_wide<16>, dim3(static_cast<unsigned>(nb)), dim3(256), 0, stream, d->flags,
                            static_cast<const __nv_bfloat16*>(d->x), static_cast<const uint32_t*>(d->q4_w),
                            static_cast<const half*>(d->q4_sc), static_cast<const half*>(d->q4_zr),
                            static_cast<const float*>(d->block_err),
@@ -1108,25 +1354,40 @@ int32_t q4_head_screen_and_rescore(const Q4HeadScreenDesc* d, Q4Stream stream) {
     if (rc != Q4_OK) return rc;
 
     const size_t smem_sel = static_cast<size_t>(nb) * sizeof(uint32_t);
-    rc = launch_kernel(k_head_select_compact, dim3(1), dim3(1024), smem_sel, stream, d->flags,
-                       static_cast<const float*>(d->bmax), static_cast<const float*>(d->bub),
-                       static_cast<const float*>(d->row_lb),
-                       static_cast<uint32_t*>(d->uni_blocks), static_cast<uint32_t*>(d->uni_masks),
-                       static_cast<uint32_t*>(d->uni_count), d->m, nb, min_hot, max_hot);
-    if (rc != Q4_OK) return rc;
+    constexpr size_t smem_rescore = 16 * 128 * sizeof(half) + 4 * 128 * sizeof(float);  // 6,144 B
+    const uint32_t slab_flags = (d->m > 32) ? (d->flags & ~Q4_FLAG_PDL) : d->flags;
 
-    const int rescore_grid = (d->m * max_hot < nb) ? (d->m * max_hot) : nb;
-    constexpr size_t smem = 16 * 128 * sizeof(half) + 4 * 128 * sizeof(float);  // 6,144 B
-    return launch_kernel(k_head_rescore_exl3_exact, dim3(static_cast<unsigned>(rescore_grid)), dim3(128), smem,
-                         stream, d->flags,
-                         static_cast<const __nv_bfloat16*>(d->x), static_cast<const half*>(d->xh),
-                         static_cast<const uint32_t*>(d->exl3_trellis),
-                         static_cast<const half*>(d->exl3_suh), static_cast<const half*>(d->exl3_svh),
-                         static_cast<const uint32_t*>(d->uni_blocks), static_cast<const uint32_t*>(d->uni_masks),
-                         static_cast<const uint32_t*>(d->uni_count),
-                         static_cast<__nv_bfloat16*>(d->logits),
-                         static_cast<int32_t*>(d->out_tokens), static_cast<float*>(d->out_scores),
-                         d->m, d->v, d->k, d->flags);
+    for (int r0 = 0; r0 < d->m; r0 += 32) {
+        const int rm = (d->m - r0 < 32) ? (d->m - r0) : 32;
+        const float* bmax_r = static_cast<const float*>(d->bmax) + static_cast<size_t>(r0) * nb;
+        const float* bub_r  = static_cast<const float*>(d->bub)  + static_cast<size_t>(r0) * nb;
+        const float* lb_r   = static_cast<const float*>(d->row_lb) + r0;
+
+        rc = launch_kernel(k_head_select_compact, dim3(1), dim3(1024), smem_sel, stream, slab_flags,
+                           bmax_r, bub_r, lb_r,
+                           static_cast<uint32_t*>(d->uni_blocks), static_cast<uint32_t*>(d->uni_masks),
+                           static_cast<uint32_t*>(d->uni_count), rm, nb, min_hot, max_hot);
+        if (rc != Q4_OK) return rc;
+
+        const int rescore_grid = (rm * max_hot < nb) ? (rm * max_hot) : nb;
+        const __nv_bfloat16* x_r = static_cast<const __nv_bfloat16*>(d->x) + static_cast<size_t>(r0) * d->k;
+        const half* xh_r = d->xh ? (static_cast<const half*>(d->xh) + static_cast<size_t>(r0) * d->k) : nullptr;
+        __nv_bfloat16* logits_r = d->logits ? (static_cast<__nv_bfloat16*>(d->logits) + static_cast<size_t>(r0) * d->v) : nullptr;
+        int32_t* tok_r = d->out_tokens ? (static_cast<int32_t*>(d->out_tokens) + r0) : nullptr;
+        float* sc_r    = d->out_scores ? (static_cast<float*>(d->out_scores) + r0) : nullptr;
+
+        rc = launch_kernel(k_head_rescore_exl3_exact, dim3(static_cast<unsigned>(rescore_grid)), dim3(128), smem_rescore,
+                           stream, slab_flags,
+                           x_r, xh_r,
+                           static_cast<const uint32_t*>(d->exl3_trellis),
+                           static_cast<const half*>(d->exl3_suh), static_cast<const half*>(d->exl3_svh),
+                           static_cast<const uint32_t*>(d->uni_blocks), static_cast<const uint32_t*>(d->uni_masks),
+                           static_cast<const uint32_t*>(d->uni_count),
+                           logits_r, tok_r, sc_r,
+                           rm, d->v, d->k, slab_flags);
+        if (rc != Q4_OK) return rc;
+    }
+    return Q4_OK;
 }
 
 }  // extern "C"

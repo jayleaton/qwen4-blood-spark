@@ -108,6 +108,39 @@ __device__ __forceinline__ uint32_t ld_u32_nc(const void* p) {
     return v;
 }
 
+// Coherent, non-hoistable global loads for buffers written by an upstream PDL kernel
+// (plain `const T* __restrict__` compiles to `ld.global.nc`, which sm_121a ptxas can hoist above `ACQBULK`!).
+__device__ __forceinline__ uint16_t ld_u16_pdl(const void* p) {
+    uint16_t v;
+    asm volatile("ld.global.u16 %0, [%1];\n" : "=h"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint32_t ld_u32_pdl(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint2 ld_v2_pdl(const void* p) {
+    uint2 v;
+    asm volatile("ld.global.v2.u32 {%0,%1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint4 ld_v4_pdl(const void* p) {
+    uint4 v;
+    asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ float ld_f32_pdl(const void* p) {
+    float v;
+    asm volatile("ld.global.f32 %0, [%1];\n" : "=f"(v) : "l"(p));
+    return v;
+}
+
 __device__ __forceinline__ void st_cs_f4(float4* p, float4 v) {
     asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};\n"
                  :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");

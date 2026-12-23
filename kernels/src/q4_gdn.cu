@@ -2,6 +2,8 @@
 
 namespace q4 {
 
+constexpr uint32_t Q4_FLAG_GDN_SIGMOID_GATE = (1u << 17);
+
 // ============================================================================
 // 4A. Fused Single-Launch GDN Decode & Multi-Row ReplaySSM Verify (M=1..16)
 //
@@ -39,6 +41,23 @@ __device__ __forceinline__ float softplus_f32(float x) {
 //   - Double-buffers only 2 float4 rows (8 state regs vs 24 -> high occupancy, 0 B spills)
 //   - Pipelines ld_f4_evict(d+1) with compute(d) + st_cs_f4(d) to overlap LPDDR5X reads & writes
 //   - Half the duplicate Conv1D/L2-norm work vs SPLITS=6
+__device__ __forceinline__ float bf16_u16_to_f32(uint16_t raw) {
+    return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&raw));
+}
+
+__device__ __forceinline__ float f16_u16_to_f32(uint16_t raw) {
+    return __half2float(*reinterpret_cast<const half*>(&raw));
+}
+
+__device__ __forceinline__ void load4_bf16_pdl(const __nv_bfloat16* p, size_t off, float out[4]) {
+    const uint2 u = ld_v2_pdl(p + off);
+    const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(&u.x);
+    const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&u.y);
+    const float2 fa = __bfloat1622float2(a);
+    const float2 fb = __bfloat1622float2(b);
+    out[0] = fa.x; out[1] = fa.y; out[2] = fb.x; out[3] = fb.y;
+}
+
 __global__ void __launch_bounds__(128, 6)
 k_gdn_decode_ssm_m1(const __nv_bfloat16* __restrict__ qkv,
                     const void* __restrict__ a_proj,
@@ -46,7 +65,7 @@ k_gdn_decode_ssm_m1(const __nv_bfloat16* __restrict__ qkv,
                     const __nv_bfloat16* __restrict__ conv_w,
                     const float* __restrict__ a_log,
                     const float* __restrict__ dt_bias,
-                    __nv_bfloat16* __restrict__ conv_state,
+                    const __nv_bfloat16* __restrict__ conv_state,
                     float* __restrict__ ssm_state,
                     __nv_bfloat16* __restrict__ y_raw,
                     int ab_dtype, uint32_t flags) {
@@ -89,19 +108,10 @@ k_gdn_decode_ssm_m1(const __nv_bfloat16* __restrict__ qkv,
         s_nxt = (flags & Q4_FLAG_EVICT_FIRST) ? ld_f4_evict(p1, pol) : __ldg(reinterpret_cast<const float4*>(p1));
     }
 
-    // Load conv_w & conv_state (independent of upstream QKV write!)
+    // Load static conv_w, a_log, dt_bias before pdl_wait() (independent of upstream writes)
     const int q_base = hk * DK;
     const int k_base = NK * DK + hk * DK;
     const int v_base = 2 * NK * DK + hv * DV;
-    const float cq0 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(0) * CH + q_base + tid));
-    const float cq1 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(1) * CH + q_base + tid));
-    const float cq2 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(2) * CH + q_base + tid));
-    const float ck0 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(0) * CH + k_base + tid));
-    const float ck1 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(1) * CH + k_base + tid));
-    const float ck2 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(2) * CH + k_base + tid));
-    const float cv0 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(0) * CH + v_base + tid));
-    const float cv1 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(1) * CH + v_base + tid));
-    const float cv2 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(2) * CH + v_base + tid));
     float cw_q[4], cw_k[4], cw_v[4];
     load4_typed(conv_w, Q4_DTYPE_BF16, static_cast<size_t>(q_base + tid) * 4, cw_q);
     load4_typed(conv_w, Q4_DTYPE_BF16, static_cast<size_t>(k_base + tid) * 4, cw_k);
@@ -112,29 +122,24 @@ k_gdn_decode_ssm_m1(const __nv_bfloat16* __restrict__ qkv,
 
     pdl_wait();
 
-    // 1. Conv1D + SiLU + L2-norm for single token
-    const float q_new = __bfloat162float(__ldg(qkv + q_base + tid));
-    const float k_new = __bfloat162float(__ldg(qkv + k_base + tid));
-    const float v_new = __bfloat162float(__ldg(qkv + v_base + tid));
+    // 1. Conv1D + SiLU + L2-norm for single token (non-hoistable coherent loads after pdl_wait;
+    //    conv_state is strictly read-only here and shifted race-free in k_gdn_rmsnorm_gate!)
+    const float cq0 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(0) * CH + q_base + tid));
+    const float cq1 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(1) * CH + q_base + tid));
+    const float cq2 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(2) * CH + q_base + tid));
+    const float ck0 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(0) * CH + k_base + tid));
+    const float ck1 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(1) * CH + k_base + tid));
+    const float ck2 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(2) * CH + k_base + tid));
+    const float cv0 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(0) * CH + v_base + tid));
+    const float cv1 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(1) * CH + v_base + tid));
+    const float cv2 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(2) * CH + v_base + tid));
+    const float q_new = bf16_u16_to_f32(ld_u16_pdl(qkv + q_base + tid));
+    const float k_new = bf16_u16_to_f32(ld_u16_pdl(qkv + k_base + tid));
+    const float v_new = bf16_u16_to_f32(ld_u16_pdl(qkv + v_base + tid));
     const float qc = silu_f32(cq0 * cw_q[0] + cq1 * cw_q[1] + cq2 * cw_q[2] + q_new * cw_q[3]);
     const float kc = silu_f32(ck0 * cw_k[0] + ck1 * cw_k[1] + ck2 * cw_k[2] + k_new * cw_k[3]);
     const float vc = silu_f32(cv0 * cw_v[0] + cv1 * cw_v[1] + cv2 * cw_v[2] + v_new * cw_v[3]);
     v_s[tid] = vc;
-
-    // Commit updated conv_state once per head (overlaps with L2-norm reduction)
-    if (sp == 0) {
-        if ((hv & 1) == 0) {
-            conv_state[static_cast<size_t>(0) * CH + q_base + tid] = __float2bfloat16_rn(cq1);
-            conv_state[static_cast<size_t>(1) * CH + q_base + tid] = __float2bfloat16_rn(cq2);
-            conv_state[static_cast<size_t>(2) * CH + q_base + tid] = __float2bfloat16_rn(q_new);
-            conv_state[static_cast<size_t>(0) * CH + k_base + tid] = __float2bfloat16_rn(ck1);
-            conv_state[static_cast<size_t>(1) * CH + k_base + tid] = __float2bfloat16_rn(ck2);
-            conv_state[static_cast<size_t>(2) * CH + k_base + tid] = __float2bfloat16_rn(k_new);
-        }
-        conv_state[static_cast<size_t>(0) * CH + v_base + tid] = __float2bfloat16_rn(cv1);
-        conv_state[static_cast<size_t>(1) * CH + v_base + tid] = __float2bfloat16_rn(cv2);
-        conv_state[static_cast<size_t>(2) * CH + v_base + tid] = __float2bfloat16_rn(v_new);
-    }
 
     float qsq = qc * qc;
     float ksq = kc * kc;
@@ -152,14 +157,10 @@ k_gdn_decode_ssm_m1(const __nv_bfloat16* __restrict__ qkv,
     k_s[tid] = kc * k_inv;
     __syncthreads();
 
-    float a_val, b_val;
-    if (ab_dtype == Q4_DTYPE_F16) {
-        a_val = __half2float(__ldg(static_cast<const half*>(a_proj) + hv));
-        b_val = __half2float(__ldg(static_cast<const half*>(b_proj) + hv));
-    } else {
-        a_val = __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(a_proj) + hv));
-        b_val = __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(b_proj) + hv));
-    }
+    const uint16_t ar16 = ld_u16_pdl(static_cast<const uint16_t*>(a_proj) + hv);
+    const uint16_t br16 = ld_u16_pdl(static_cast<const uint16_t*>(b_proj) + hv);
+    const float a_val = (ab_dtype == Q4_DTYPE_F16) ? f16_u16_to_f32(ar16) : bf16_u16_to_f32(ar16);
+    const float b_val = (ab_dtype == Q4_DTYPE_F16) ? f16_u16_to_f32(br16) : bf16_u16_to_f32(br16);
     const float decay = __expf(-__expf(alog_h) * softplus_f32(a_val + dtb_h));
     const float beta  = sigmoid_f32(b_val);
 
@@ -200,12 +201,13 @@ k_gdn_decode_ssm_m1(const __nv_bfloat16* __restrict__ qkv,
         s_nxt = s_pf;
     }
 
+    __syncthreads();
     pdl_launch();
 }
 
 // Atomic-free 128-CTA (4 splits x 32 V-heads, exact 32 DV-rows/CTA = 8 rows/warp!) GDN verify/ReplaySSM:
 //   - Zero dv < dv_end branch divergence, 33% less duplicate Conv1D/L2-norm across M=2..16 verify rows!
-//   - Register-resident 3-tap conv_state + 8 DV-rows/warp -> 0 B spills
+//   - Register-resident 3-tap conv_state (read-only here; shifted race-free in k_gdn_rmsnorm_gate!) + 8 DV-rows/warp -> 0 B spills
 //   - Streams S in ONCE (evict_first) and out ONCE (st.global.cs.v4), PDL-chaining directly into k_gdn_rmsnorm_gate!
 __global__ void __launch_bounds__(128, 3)
 k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
@@ -214,7 +216,7 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
                  const __nv_bfloat16* __restrict__ conv_w,
                  const float* __restrict__ a_log,
                  const float* __restrict__ dt_bias,
-                 __nv_bfloat16* __restrict__ conv_state,
+                 const __nv_bfloat16* __restrict__ conv_state,
                  float* __restrict__ ssm_state,
                  float* __restrict__ ssm_commit,
                  __nv_bfloat16* __restrict__ y_raw,
@@ -262,15 +264,15 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
     const int k_base = NK * DK + hk * DK;
     const int v_base = 2 * NK * DK + hv * DV;
 
-    float cq0 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(0) * CH + q_base + tid));
-    float cq1 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(1) * CH + q_base + tid));
-    float cq2 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(2) * CH + q_base + tid));
-    float ck0 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(0) * CH + k_base + tid));
-    float ck1 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(1) * CH + k_base + tid));
-    float ck2 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(2) * CH + k_base + tid));
-    float cv0 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(0) * CH + v_base + tid));
-    float cv1 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(1) * CH + v_base + tid));
-    float cv2 = __bfloat162float(__ldg(conv_state + static_cast<size_t>(2) * CH + v_base + tid));
+    float cq0 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(0) * CH + q_base + tid));
+    float cq1 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(1) * CH + q_base + tid));
+    float cq2 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(2) * CH + q_base + tid));
+    float ck0 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(0) * CH + k_base + tid));
+    float ck1 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(1) * CH + k_base + tid));
+    float ck2 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(2) * CH + k_base + tid));
+    float cv0 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(0) * CH + v_base + tid));
+    float cv1 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(1) * CH + v_base + tid));
+    float cv2 = bf16_u16_to_f32(ld_u16_pdl(conv_state + static_cast<size_t>(2) * CH + v_base + tid));
     float cw_q[4], cw_k[4], cw_v[4];
     load4_typed(conv_w, Q4_DTYPE_BF16, static_cast<size_t>(q_base + tid) * 4, cw_q);
     load4_typed(conv_w, Q4_DTYPE_BF16, static_cast<size_t>(k_base + tid) * 4, cw_k);
@@ -284,9 +286,12 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
         const int buf = r & 1;
         // 1. Depthwise Conv1D (k=4) + SiLU + L2-norm on Q, K, V
         const __nv_bfloat16* row_qkv = qkv + static_cast<size_t>(r) * CH;
-        const float q_new = __bfloat162float(__ldg(row_qkv + q_base + tid));
-        const float k_new = __bfloat162float(__ldg(row_qkv + k_base + tid));
-        const float v_new = __bfloat162float(__ldg(row_qkv + v_base + tid));
+        const uint16_t qr16 = ld_u16_pdl(row_qkv + q_base + tid);
+        const uint16_t kr16 = ld_u16_pdl(row_qkv + k_base + tid);
+        const uint16_t vr16 = ld_u16_pdl(row_qkv + v_base + tid);
+        const float q_new = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&qr16));
+        const float k_new = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&kr16));
+        const float v_new = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&vr16));
 
         const float qc = silu_f32(cq0 * cw_q[0] + cq1 * cw_q[1] + cq2 * cw_q[2] + q_new * cw_q[3]);
         const float kc = silu_f32(ck0 * cw_k[0] + ck1 * cw_k[1] + ck2 * cw_k[2] + k_new * cw_k[3]);
@@ -314,14 +319,10 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
         __syncthreads();
 
         // 2. Decay exp(g) and beta = sigmoid(b)
-        float a_val, b_val;
-        if (ab_dtype == Q4_DTYPE_F16) {
-            a_val = __half2float(__ldg(static_cast<const half*>(a_proj) + r * NV + hv));
-            b_val = __half2float(__ldg(static_cast<const half*>(b_proj) + r * NV + hv));
-        } else {
-            a_val = __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(a_proj) + r * NV + hv));
-            b_val = __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(b_proj) + r * NV + hv));
-        }
+        const uint16_t ar16 = ld_u16_pdl(static_cast<const uint16_t*>(a_proj) + r * NV + hv);
+        const uint16_t br16 = ld_u16_pdl(static_cast<const uint16_t*>(b_proj) + r * NV + hv);
+        const float a_val = (ab_dtype == Q4_DTYPE_F16) ? f16_u16_to_f32(ar16) : bf16_u16_to_f32(ar16);
+        const float b_val = (ab_dtype == Q4_DTYPE_F16) ? f16_u16_to_f32(br16) : bf16_u16_to_f32(br16);
         const float decay = __expf(-__expf(alog_h) * softplus_f32(a_val + dtb_h));
         const float beta  = sigmoid_f32(b_val);
 
@@ -365,24 +366,8 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
         }
     }
 
-    pdl_launch();
-
-    // Commit final conv_state once per head (sp == 0)
-    if (sp == 0) {
-        if ((hv & 1) == 0) {
-            conv_state[static_cast<size_t>(0) * CH + q_base + tid] = __float2bfloat16_rn(cq0);
-            conv_state[static_cast<size_t>(1) * CH + q_base + tid] = __float2bfloat16_rn(cq1);
-            conv_state[static_cast<size_t>(2) * CH + q_base + tid] = __float2bfloat16_rn(cq2);
-            conv_state[static_cast<size_t>(0) * CH + k_base + tid] = __float2bfloat16_rn(ck0);
-            conv_state[static_cast<size_t>(1) * CH + k_base + tid] = __float2bfloat16_rn(ck1);
-            conv_state[static_cast<size_t>(2) * CH + k_base + tid] = __float2bfloat16_rn(ck2);
-        }
-        conv_state[static_cast<size_t>(0) * CH + v_base + tid] = __float2bfloat16_rn(cv0);
-        conv_state[static_cast<size_t>(1) * CH + v_base + tid] = __float2bfloat16_rn(cv1);
-        conv_state[static_cast<size_t>(2) * CH + v_base + tid] = __float2bfloat16_rn(cv2);
-    }
-
     // Stream final S out ONCE with non-allocating st.global.cs.v4.f32
+    // (conv_state is shifted race-free in Pass 2 k_gdn_rmsnorm_gate after all CTAs finish!)
     if (!(flags & Q4_FLAG_REPLAY_SSM) || !ssm_commit) {
 #pragma unroll
         for (int d = 0; d < 8; ++d) {
@@ -391,34 +376,74 @@ k_gdn_decode_ssm(const __nv_bfloat16* __restrict__ qkv,
                      make_float4(s_reg[d][0], s_reg[d][1], s_reg[d][2], s_reg[d][3]));
         }
     }
+    __syncthreads();
+    pdl_launch();
 }
 
-// Pass 2: Fused per-head RMSNorm(y) * SiLU(z) (1 warp per 128-dim head, 0 SMEM, 0 barriers!)
+// Pass 2: Fused per-head RMSNorm(y) * gate(z) + race-free decode conv_state shift!
+// Default: SiLU(z); when Q4_FLAG_GDN_SIGMOID_GATE (bit 17) is set: Qwen4 sigmoid(z).
+// Runs after all Pass-1 CTAs finish reading conv_state via pdl_wait(), eliminating all cross-CTA races!
+template <bool SIGMOID_GATE>
 __global__ void __launch_bounds__(128)
 k_gdn_rmsnorm_gate(const __nv_bfloat16* __restrict__ z,
                    const __nv_bfloat16* __restrict__ norm_w,
                    __nv_bfloat16* __restrict__ y,
+                   const __nv_bfloat16* __restrict__ qkv,
+                   __nv_bfloat16* __restrict__ conv_state,
                    int m, int nv, float eps) {
+    constexpr int CH = 2 * Q4_GDN_NK * Q4_GDN_DK + Q4_GDN_NV * Q4_GDN_DV;  // 8192
     const int head_idx = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     const int lane = static_cast<int>(threadIdx.x) & 31;
-    if (head_idx >= m * nv) return;
 
-    const size_t off = static_cast<size_t>(head_idx) * 128 + 4 * lane;
-    float zv[4], nw[4];
-    load4_typed(z, Q4_DTYPE_BF16, off, zv);
+    float nw[4];
     load4_typed(norm_w, Q4_DTYPE_BF16, 4 * lane, nw);
     pdl_wait();
-    float yv[4];
-    load4_typed(y, Q4_DTYPE_BF16, off, yv);
 
-    float ss = yv[0] * yv[0] + yv[1] * yv[1] + yv[2] * yv[2] + yv[3] * yv[3];
+    if (head_idx < m * nv) {
+        const size_t off = static_cast<size_t>(head_idx) * 128 + 4 * lane;
+        float zv[4], yv[4];
+        load4_bf16_pdl(z, off, zv);
+        load4_bf16_pdl(y, off, yv);
+
+        float ss = yv[0] * yv[0] + yv[1] * yv[1] + yv[2] * yv[2] + yv[3] * yv[3];
 #pragma unroll
-    for (int d = 16; d > 0; d >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, d);
-    const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+        for (int d = 16; d > 0; d >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, d);
+        const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
 
 #pragma unroll
-    for (int j = 0; j < 4; ++j) yv[j] = (yv[j] * inv * nw[j]) * silu_f32(zv[j]);
-    store4_typed(y, Q4_DTYPE_BF16, off, yv);
+        for (int j = 0; j < 4; ++j) {
+            const float g_val = SIGMOID_GATE ? sigmoid_f32(zv[j]) : silu_f32(zv[j]);
+            yv[j] = (yv[j] * inv * nw[j]) * g_val;
+        }
+        store4_typed(y, Q4_DTYPE_BF16, off, yv);
+    }
+
+    if (conv_state && qkv) {
+        const int stride = static_cast<int>(gridDim.x) * 128;
+        for (int ch4 = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+             ch4 < CH / 4; ch4 += stride) {
+            const size_t c_off = static_cast<size_t>(ch4) * 4;
+            uint2 n0, n1, n2;
+            if (m == 1) {
+                n0 = ld_v2_pdl(conv_state + static_cast<size_t>(1) * CH + c_off);
+                n1 = ld_v2_pdl(conv_state + static_cast<size_t>(2) * CH + c_off);
+                n2 = ld_v2_pdl(qkv + c_off);
+            } else if (m == 2) {
+                n0 = ld_v2_pdl(conv_state + static_cast<size_t>(2) * CH + c_off);
+                n1 = ld_v2_pdl(qkv + static_cast<size_t>(0) * CH + c_off);
+                n2 = ld_v2_pdl(qkv + static_cast<size_t>(1) * CH + c_off);
+            } else {
+                n0 = ld_v2_pdl(qkv + static_cast<size_t>(m - 3) * CH + c_off);
+                n1 = ld_v2_pdl(qkv + static_cast<size_t>(m - 2) * CH + c_off);
+                n2 = ld_v2_pdl(qkv + static_cast<size_t>(m - 1) * CH + c_off);
+            }
+            *reinterpret_cast<uint2*>(conv_state + static_cast<size_t>(0) * CH + c_off) = n0;
+            *reinterpret_cast<uint2*>(conv_state + static_cast<size_t>(1) * CH + c_off) = n1;
+            *reinterpret_cast<uint2*>(conv_state + static_cast<size_t>(2) * CH + c_off) = n2;
+        }
+    }
+
+    __syncthreads();
     pdl_launch();
 }
 
@@ -456,7 +481,11 @@ k_gdn_wy_k1_dyn(const __nv_bfloat16* __restrict__ qkv,
     const int hk = hv >> 1;
     const int t0 = chunk * C;
     const int rows = imin(C, T - t0);
-    if (rows <= 0) return;
+    pdl_wait();
+    if (rows <= 0) {
+        pdl_launch();
+        return;
+    }
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -717,6 +746,7 @@ k_gdn_wy_k1_dyn(const __nv_bfloat16* __restrict__ qkv,
             *reinterpret_cast<uint4*>(a_mat_out + mat_base + r * C + c8) = *reinterpret_cast<const uint4*>(&Ah[r][c8]);
         }
     }
+    pdl_launch();
 }
 
 // Stage 2: FP16 m16n8k16 MMA + ldmatrix.x4(.trans) Chunked WY Recurrence Scan (4 CTAs/head = 128 CTAs!)
@@ -787,6 +817,7 @@ k_gdn_wy_k2(const __nv_bfloat16* __restrict__ qkv,
         S_reg[k8][2] = ssm_state[s_head_base + static_cast<size_t>(d0 + 8) * DK + c0];
         S_reg[k8][3] = ssm_state[s_head_base + static_cast<size_t>(d0 + 8) * DK + c0 + 1];
     }
+    pdl_wait();
     __syncthreads();
 
     for (int ch = 0; ch < nchunks; ++ch) {
@@ -1042,9 +1073,40 @@ k_gdn_wy_k2(const __nv_bfloat16* __restrict__ qkv,
         ssm_state[s_head_base + static_cast<size_t>(d0 + 8) * DK + c0]     = S_reg[k8][2];
         ssm_state[s_head_base + static_cast<size_t>(d0 + 8) * DK + c0 + 1] = S_reg[k8][3];
     }
+    pdl_launch();
 }
 
-// Fused GDN Prefill Epilogue: RMSNorm(y) * SiLU(z) + optional suh_o * H_128 -> MXFP8
+// Race-free Conv1D state writeback for WY prefill (handles ANY T >= 1, including T < 3).
+// Runs after k_gdn_wy_k2 finishes reading conv_state; each thread owns 1 channel of 8192.
+__global__ void __launch_bounds__(256)
+k_gdn_wy_conv_shift(const __nv_bfloat16* __restrict__ qkv,
+                    __nv_bfloat16* __restrict__ conv_state,
+                    int T) {
+    constexpr int CH = 2 * Q4_GDN_NK * Q4_GDN_DK + Q4_GDN_NV * Q4_GDN_DV;  // 8192
+    const int ch = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    pdl_wait();
+    if (ch < CH) {
+        const __nv_bfloat16 old0 = conv_state[static_cast<size_t>(0) * CH + ch];
+        const __nv_bfloat16 old1 = conv_state[static_cast<size_t>(1) * CH + ch];
+        const __nv_bfloat16 old2 = conv_state[static_cast<size_t>(2) * CH + ch];
+        auto pick = [&](int pos) -> __nv_bfloat16 {
+            if (pos >= 0) return qkv[static_cast<size_t>(pos) * CH + ch];
+            const int idx = pos + 3;
+            return (idx == 0) ? old0 : ((idx == 1) ? old1 : old2);
+        };
+        const __nv_bfloat16 n0 = pick(T - 3);
+        const __nv_bfloat16 n1 = pick(T - 2);
+        const __nv_bfloat16 n2 = pick(T - 1);
+        conv_state[static_cast<size_t>(0) * CH + ch] = n0;
+        conv_state[static_cast<size_t>(1) * CH + ch] = n1;
+        conv_state[static_cast<size_t>(2) * CH + ch] = n2;
+    }
+    pdl_launch();
+}
+
+// Fused GDN Prefill Epilogue: RMSNorm(y) * gate(z) + suh_o * H_128 -> MXFP8
+// Default: SiLU(z); when Q4_FLAG_GDN_SIGMOID_GATE (bit 17) is set: Qwen4 sigmoid(z).
+template <bool SIGMOID_GATE>
 __global__ void __launch_bounds__(128)
 k_gdn_wy_epilogue_mxfp8(const __nv_bfloat16* __restrict__ y_raw,
                         const __nv_bfloat16* __restrict__ z,
@@ -1063,10 +1125,11 @@ k_gdn_wy_epilogue_mxfp8(const __nv_bfloat16* __restrict__ y_raw,
     const size_t off = static_cast<size_t>(head_idx) * 128 + 4 * lane;
 
     float yv[4], zv[4], nw[4], su[4];
-    load4_typed(y_raw, Q4_DTYPE_BF16, off, yv);
-    load4_typed(z, Q4_DTYPE_BF16, off, zv);
     load4_typed(norm_w, Q4_DTYPE_BF16, 4 * lane, nw);
     load4_typed(suh_o, Q4_DTYPE_F16, static_cast<size_t>(hv) * 128 + 4 * lane, su);
+    pdl_wait();
+    load4_bf16_pdl(z, off, zv);
+    load4_bf16_pdl(y_raw, off, yv);
 
     float ss = yv[0] * yv[0] + yv[1] * yv[1] + yv[2] * yv[2] + yv[3] * yv[3];
 #pragma unroll
@@ -1074,7 +1137,10 @@ k_gdn_wy_epilogue_mxfp8(const __nv_bfloat16* __restrict__ y_raw,
     const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
 
 #pragma unroll
-    for (int j = 0; j < 4; ++j) yv[j] = (yv[j] * inv_rms * nw[j]) * silu_f32(zv[j]) * su[j];
+    for (int j = 0; j < 4; ++j) {
+        const float g_val = SIGMOID_GATE ? sigmoid_f32(zv[j]) : silu_f32(zv[j]);
+        yv[j] = (yv[j] * inv_rms * nw[j]) * g_val * su[j];
+    }
     fwht128(yv, lane);
 #pragma unroll
     for (int j = 0; j < 4; ++j) yv[j] *= HAD_SCALE;
@@ -1089,6 +1155,7 @@ k_gdn_wy_epilogue_mxfp8(const __nv_bfloat16* __restrict__ y_raw,
     if ((lane & 7) == 0) {
         mx_sc[static_cast<size_t>(row) * (Q4_GDN_NV * 4) + hv * 4 + (lane >> 3)] = sc;
     }
+    pdl_launch();
 }
 
 }  // namespace q4
@@ -1111,7 +1178,7 @@ int32_t q4_gdn_decode_step(const Q4GdnDecodeDesc* d, Q4Stream stream) {
                            static_cast<const __nv_bfloat16*>(d->qkv), d->a_proj, d->b_proj,
                            static_cast<const __nv_bfloat16*>(d->conv_w),
                            static_cast<const float*>(d->a_log), static_cast<const float*>(d->dt_bias),
-                           static_cast<__nv_bfloat16*>(d->conv_state),
+                           static_cast<const __nv_bfloat16*>(d->conv_state),
                            static_cast<float*>(d->ssm_state),
                            static_cast<__nv_bfloat16*>(d->y),
                            d->ab_dtype, d->flags);
@@ -1122,19 +1189,31 @@ int32_t q4_gdn_decode_step(const Q4GdnDecodeDesc* d, Q4Stream stream) {
                            static_cast<const __nv_bfloat16*>(d->qkv), d->a_proj, d->b_proj,
                            static_cast<const __nv_bfloat16*>(d->conv_w),
                            static_cast<const float*>(d->a_log), static_cast<const float*>(d->dt_bias),
-                           static_cast<__nv_bfloat16*>(d->conv_state),
+                           static_cast<const __nv_bfloat16*>(d->conv_state),
                            static_cast<float*>(d->ssm_state), static_cast<float*>(d->ssm_commit),
                            static_cast<__nv_bfloat16*>(d->y),
                            d->m, d->commit_len, d->ab_dtype, d->flags);
     }
     if (rc != Q4_OK) return rc;
 
-    // Pass 2: PDL-chained per-head RMSNorm(y) * SiLU(z) (1 warp/head, 0 SMEM, 0 barriers!)
+    // Pass 2: PDL-chained per-head RMSNorm(y) * gate(z) + race-free conv_state shift
     const dim3 grid2(static_cast<unsigned>((d->m * Q4_GDN_NV + 3) / 4), 1, 1);
-    return launch_kernel(k_gdn_rmsnorm_gate, grid2, dim3(128), 0, stream, d->flags,
+    const bool use_sigmoid = (d->flags & Q4_FLAG_GDN_SIGMOID_GATE) != 0u;
+    if (use_sigmoid) {
+        return launch_kernel(k_gdn_rmsnorm_gate<true>, grid2, dim3(128), 0, stream, d->flags,
+                             static_cast<const __nv_bfloat16*>(d->z),
+                             static_cast<const __nv_bfloat16*>(d->norm_w),
+                             static_cast<__nv_bfloat16*>(d->y),
+                             static_cast<const __nv_bfloat16*>(d->qkv),
+                             static_cast<__nv_bfloat16*>(d->conv_state),
+                             d->m, Q4_GDN_NV, d->eps);
+    }
+    return launch_kernel(k_gdn_rmsnorm_gate<false>, grid2, dim3(128), 0, stream, d->flags,
                          static_cast<const __nv_bfloat16*>(d->z),
                          static_cast<const __nv_bfloat16*>(d->norm_w),
                          static_cast<__nv_bfloat16*>(d->y),
+                         static_cast<const __nv_bfloat16*>(d->qkv),
+                         static_cast<__nv_bfloat16*>(d->conv_state),
                          d->m, Q4_GDN_NV, d->eps);
 }
 
@@ -1175,19 +1254,48 @@ int32_t q4_gdn_wy_prefill(const Q4GdnWyPrefillDesc* d, Q4Stream stream) {
                        static_cast<float*>(d->ssm_state), y_tmp, d->t);
     if (rc != Q4_OK) return rc;
 
+    // Race-free Conv1D state shift (32 CTAs x 256 threads = 8192 channels, handles any T >= 1)
+    constexpr int CH = 2 * Q4_GDN_NK * Q4_GDN_DK + Q4_GDN_NV * Q4_GDN_DV;
+    const dim3 grid_conv(static_cast<unsigned>((CH + 255) / 256), 1, 1);
+    rc = launch_kernel(k_gdn_wy_conv_shift, grid_conv, dim3(256), 0, stream, d->flags,
+                       static_cast<const __nv_bfloat16*>(d->qkv),
+                       static_cast<__nv_bfloat16*>(d->conv_state), d->t);
+    if (rc != Q4_OK) return rc;
+
     const dim3 grid3(static_cast<unsigned>((d->t * Q4_GDN_NV + 3) / 4), 1, 1);
+    const bool use_sigmoid = (d->flags & Q4_FLAG_GDN_SIGMOID_GATE) != 0u;
     if ((d->flags & Q4_FLAG_FUSED_MXFP8_OUT) && d->suh_o && d->mx_fp8 && d->mx_sc) {
-        return launch_kernel(k_gdn_wy_epilogue_mxfp8, grid3, dim3(128), 0, stream, d->flags,
+        if (use_sigmoid) {
+            return launch_kernel(k_gdn_wy_epilogue_mxfp8<true>, grid3, dim3(128), 0, stream, d->flags,
+                                 y_tmp, static_cast<const __nv_bfloat16*>(d->z),
+                                 static_cast<const __nv_bfloat16*>(d->norm_w),
+                                 static_cast<const half*>(d->suh_o),
+                                 static_cast<uint8_t*>(d->mx_fp8), static_cast<uint8_t*>(d->mx_sc),
+                                 d->t, d->eps);
+        }
+        return launch_kernel(k_gdn_wy_epilogue_mxfp8<false>, grid3, dim3(128), 0, stream, d->flags,
                              y_tmp, static_cast<const __nv_bfloat16*>(d->z),
                              static_cast<const __nv_bfloat16*>(d->norm_w),
                              static_cast<const half*>(d->suh_o),
                              static_cast<uint8_t*>(d->mx_fp8), static_cast<uint8_t*>(d->mx_sc),
                              d->t, d->eps);
     }
-    return launch_kernel(k_gdn_rmsnorm_gate, grid3, dim3(128), 0, stream, d->flags,
+    if (use_sigmoid) {
+        return launch_kernel(k_gdn_rmsnorm_gate<true>, grid3, dim3(128), 0, stream, d->flags,
+                             static_cast<const __nv_bfloat16*>(d->z),
+                             static_cast<const __nv_bfloat16*>(d->norm_w),
+                             y_tmp,
+                             static_cast<const __nv_bfloat16*>(nullptr),
+                             static_cast<__nv_bfloat16*>(nullptr),
+                             d->t, Q4_GDN_NV, d->eps);
+    }
+    return launch_kernel(k_gdn_rmsnorm_gate<false>, grid3, dim3(128), 0, stream, d->flags,
                          static_cast<const __nv_bfloat16*>(d->z),
                          static_cast<const __nv_bfloat16*>(d->norm_w),
-                         y_tmp, d->t, Q4_GDN_NV, d->eps);
+                         y_tmp,
+                         static_cast<const __nv_bfloat16*>(nullptr),
+                         static_cast<__nv_bfloat16*>(nullptr),
+                         d->t, Q4_GDN_NV, d->eps);
 }
 
 }  // extern "C"
