@@ -32,9 +32,9 @@ pub struct KvTierConfig {
 pub fn KvTierConfig.default() -> KvTierConfig {
     KvTierConfig {
         max_slots: 32u32,
-        max_gpu_pages: 4096u32,
+        max_gpu_pages: 8192u32,
         page_size: 16u32,
-        max_seq_len: 32768u32,
+        max_seq_len: 131072u32,
         kv_fp8: false,
         spill_dir: .None,
     }

@@ -235,7 +235,53 @@ pub fn run_bench_decode(model_dir: str, kernels_so: str, steps: u32) -> u8 needs
     0u8
 }
 
-pub fn dispatch_cli() -> u8 needs { cuda_ffi.Cuda, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    std.num.parse_u64(s) ?? fallback
+}
+
+priv fn parse_serve_options() -> ServeOptions needs { std.sys.Env } {
+    let opts = ServeOptions.default()
+    let i: u64 = 1u64
+    loop {
+        let .Some(arg) = std.sys.Env.arg(i) else { break }
+        if arg == "--mock" {
+            opts.mock_mode = true
+            i += 1u64
+        } else if arg == "--model" {
+            opts.model_dir = std.sys.Env.arg(i + 1u64)
+            i += 2u64
+        } else if arg == "--kernels" {
+            opts.kernels_so = std.sys.Env.arg(i + 1u64)
+            i += 2u64
+        } else if arg == "--drafter" {
+            opts.drafter_dir = std.sys.Env.arg(i + 1u64)
+            i += 2u64
+        } else if arg == "--drafter-bits" {
+            if std.sys.Env.arg(i + 1u64) is .Some(v) {
+                opts.drafter_bits = parse_u32_or(v, 4u32)
+            }
+            i += 2u64
+        } else if arg == "--host" {
+            if std.sys.Env.arg(i + 1u64) is .Some(v) { opts.host = v }
+            i += 2u64
+        } else if arg == "--port" {
+            if std.sys.Env.arg(i + 1u64) is .Some(v) {
+                opts.port = parse_u32_or(v, 8000u32).to_u16()
+            }
+            i += 2u64
+        } else if arg == "--max-requests" {
+            if std.sys.Env.arg(i + 1u64) is .Some(v) {
+                opts.max_requests = parse_u64_or(v, 0u64)
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    opts
+}
+
+pub fn dispatch_cli() -> u8 needs { cuda_ffi.Cuda, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
     let cmd = std.sys.Env.arg(0u64) ?? "help"
     if cmd == "inspect-checkpoint" {
         let .Some(mdir) = std.sys.Env.arg(1u64) else {
@@ -266,15 +312,29 @@ pub fn dispatch_cli() -> u8 needs { cuda_ffi.Cuda, std.sys.Env, std.sys.Fs, std.
         let steps = parse_u32_or(std.sys.Env.arg(3u64) ?? "32", 32u32)
         return run_bench_decode(mdir, so_p, steps)
     }
+    if cmd == "serve" {
+        let opts = parse_serve_options()
+        return run_serve(opts)
+    }
     print_line("qwen4-blood (Blood v0.0.19 Qwen4-35B-A3B EXL3 Engine)")
     print_line("  inspect-checkpoint <model_dir> [drafter_dir]")
     print_line("  check-abi <kernels_so>")
     print_line("  probe [kernels_so]")
     print_line("  bench-decode <model_dir> <kernels_so> [steps]")
+    print_line("  serve [--mock] [--model <dir>] [--kernels <so>] [--drafter <dir>] [--drafter-bits 0|4|8] [--host 127.0.0.1] [--port 8000] [--max-requests N]")
     0u8
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let cmd = std.sys.Env.arg(0u64) ?? "help"
+    if cmd == "serve" {
+        let opts = parse_serve_options()
+        if opts.mock_mode {
+            return provide { cuda_ffi.Mock } {
+                run_serve(opts)
+            }
+        }
+    }
     provide { cuda_ffi.Sys, cuda_ffi.Live } {
         dispatch_cli()
     }

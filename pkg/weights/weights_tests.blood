@@ -183,5 +183,11 @@ test "weights synthetic Qwen4Weights allocates 40 layers under Mock and frees cl
         assert w.layers[1].ple.is_some()
         assert w.layers[0].ple.is_none()
         Qwen4Weights.free_all(move w)?
+
+        let df_cfg = Dflash2Config.qwen4_default()
+        let df_w = Dflash2Weights.alloc_synthetic(df_cfg, 4u32)?
+        assert df_w.layers.len() == 5u64
+        assert df_w.precision_bits == 4u32
+        Dflash2Weights.free_all(move df_w)?
     }
 }

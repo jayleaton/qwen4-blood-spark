@@ -1,0 +1,436 @@
+/// End-to-end OpenAI HTTP/SSE server wiring `Qwen4Engine` + `Dflash2Drafter` + `tokenizer` +
+/// `spec.Scheduler` (Option B: Copy + DFlash2 + MTP + ReplaySSM) + `server.serve_loop` +
+/// `/v1/internal/teacher_force` logprobs for Wave-8 ABBA, parity, and KL gating.
+namespace app
+
+pub struct ServeOptions {
+    pub model_dir: Option<str>
+    pub kernels_so: Option<str>
+    pub drafter_dir: Option<str>
+    pub drafter_bits: u32
+    pub host: str
+    pub port: u16
+    pub max_requests: u64
+    pub mock_mode: bool
+}
+
+pub fn ServeOptions.default() -> ServeOptions {
+    ServeOptions {
+        model_dir: .None,
+        kernels_so: .None,
+        drafter_dir: .None,
+        drafter_bits: 4u32,
+        host: "127.0.0.1",
+        port: 8000u16,
+        max_requests: 0u64,
+        mock_mode: false,
+    }
+}
+
+priv fn precision_from_bits(bits: u32) -> spec.DrafterPrecision {
+    if bits == 4u32 { return .Q4 }
+    if bits == 8u32 { return .Mxfp8 }
+    .Bf16
+}
+
+/// Builds a complete 256-byte BPE tokenizer for synthetic/mock bring-up when no `tiktoken.model` is supplied.
+pub fn new_synthetic_tokenizer() -> tokenizer.Tokenizer fails { tokenizer.Error } {
+    let b64_chars: [u8; 64] = [
+        65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8,
+        81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+        103u8, 104u8, 105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8,
+        119u8, 120u8, 121u8, 122u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 43u8, 47u8,
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    for b in 0u64..256u64 {
+        let v: u32 = b.to_u32() << 16u32
+        out.push_byte(b64_chars[((v >> 18u32) & 63u32).to_u64()])
+        out.push_byte(b64_chars[((v >> 12u32) & 63u32).to_u64()])
+        out.push_byte(61u8)
+        out.push_byte(61u8)
+        out.push_byte(32u8)
+        out.push_u64(b)
+        out.push_byte(10u8)
+    }
+    tokenizer.Tokenizer.from_tiktoken_text(out.to_str() ?? "", true)?
+}
+
+/// Loads real `tiktoken.model` from `model_dir` if provided, else builds the 256-byte synthetic tokenizer.
+pub fn load_tokenizer_for_serve(model_dir_opt: Option<str>) -> tokenizer.Tokenizer needs { std.sys.Fs } fails { server.Error } {
+    if model_dir_opt is .Some(dir) {
+        let path = std.path.join(dir, "tiktoken.model")
+        let txt = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail .EngineFailure,
+            std.Malformed { .. } => fail .EngineFailure,
+        }
+        return tokenizer.Tokenizer.from_tiktoken_text(txt, true) catch {
+            tokenizer.Error.BadModelLine | tokenizer.Error.BadBase64 | tokenizer.Error.BadRank | tokenizer.Error.MissingByteToken | tokenizer.Error.UnknownPiece | tokenizer.Error.IoFailure => fail .EngineFailure,
+        }
+    }
+    new_synthetic_tokenizer() catch {
+        tokenizer.Error.BadModelLine | tokenizer.Error.BadBase64 | tokenizer.Error.BadRank | tokenizer.Error.MissingByteToken | tokenizer.Error.UnknownPiece | tokenizer.Error.IoFailure => fail .EngineFailure,
+    }
+}
+
+priv struct EngineBundle {
+    pub engine: model.Qwen4Engine
+    pub drafter: model.Dflash2Drafter
+    pub precision: spec.DrafterPrecision
+}
+
+priv fn map_model_err(e: model.Error) -> spec.Error {
+    match e {
+        .InvalidSlot { .. } => spec.Error.SlotOutOfRange,
+        .InvalidArgument { .. } => spec.Error.InvalidArgument,
+        .Cuda { .. } | .Weights { .. } | .Io { .. } | .OutOfPages => spec.Error.BackendFailure,
+    }
+}
+
+/// Bridges `model.Qwen4Engine` + `model.Dflash2Drafter` to Lane 3's `spec.TargetModel` and `spec.DrafterModel`.
+priv layer LiveTargetAndDrafter(
+    bundle: std.sync.Shared<std.sync.Mutex<EngineBundle>>,
+    prec: spec.DrafterPrecision,
+): spec.TargetModel, spec.DrafterModel needs { cuda_ffi.Cuda } {
+    fn prefill_chunk(slot_id: u32, tokens: [u32], kv_offset: u64) -> u32 fails { spec.Error } {
+        let res = std.sync.Shared.with_mutex<EngineBundle, Result<u32, model.Error>>(bundle, |mut b: EngineBundle| -> Result<u32, model.Error> {
+            try b.engine.prefill_range(slot_id, tokens, kv_offset)
+        })
+        match res {
+            .Ok(v) => v,
+            .Err(e) => fail map_model_err(e),
+        }
+    }
+
+    fn verify_batch(
+        slot_ids: [u32],
+        kv_offsets: [u64],
+        row_counts: [u32],
+        tokens: [u32],
+        replay_ssm: bool,
+        mut argmax_out: [u32],
+    ) -> () fails { spec.Error } {
+        let n_out = argmax_out.len()
+        let res = std.sync.Shared.with_mutex<EngineBundle, Result<Vec<u32>, model.Error>>(bundle, |mut b: EngineBundle| -> Result<Vec<u32>, model.Error> {
+            let tmp: Vec<u32> = Vec.filled(n_out, 0u32)
+            let r = try b.engine.verify_batch_slots(slot_ids, kv_offsets, row_counts, tokens, replay_ssm, mut tmp.items.slice_mut(0u64, n_out))
+            match r {
+                .Ok(_) => Result.Ok(move tmp),
+                .Err(e) => Result.Err(move e),
+            }
+        })
+        match res {
+            .Ok(tmp) => {
+                for i in 0u64..n_out { argmax_out[i] = tmp[i] }
+            }
+            .Err(e) => fail map_model_err(e),
+        }
+    }
+
+    fn commit_gdn(slot_id: u32, accepted_len: u32) -> () fails { spec.Error } {
+        let res = std.sync.Shared.with_mutex<EngineBundle, Result<(), model.Error>>(bundle, |mut b: EngineBundle| -> Result<(), model.Error> {
+            try b.engine.commit_gdn(slot_id, accepted_len)
+        })
+        match res {
+            .Ok(_) => {},
+            .Err(e) => fail map_model_err(e),
+        }
+    }
+
+    fn rollback_gdn(slot_id: u32) -> () fails { spec.Error } {
+        let res = std.sync.Shared.with_mutex<EngineBundle, Result<(), model.Error>>(bundle, |mut b: EngineBundle| -> Result<(), model.Error> {
+            try b.engine.rollback_gdn(slot_id)
+        })
+        match res {
+            .Ok(_) => {},
+            .Err(e) => fail map_model_err(e),
+        }
+    }
+
+    fn free_slot(slot_id: u32) -> () {
+        std.sync.Shared.with_mutex<EngineBundle, ()>(bundle, |mut b: EngineBundle| -> () {
+            let _ = (try b.engine.reset_slot(slot_id)).ok()
+        })
+    }
+
+    fn draft_dflash2(
+        slot_id: u32,
+        seq_pos: u64,
+        anchor_token: u32,
+        max_drafts: u32,
+        mut draft_out: [u32],
+        mut conf_out: [f32],
+    ) -> u32 fails { spec.Error } {
+        let cap = if draft_out.len() < conf_out.len() { draft_out.len() } else { conf_out.len() }
+        let res = std.sync.Shared.with_mutex<EngineBundle, Result<(u32, Vec<u32>, Vec<f32>), model.Error>>(bundle, |mut b: EngineBundle| -> Result<(u32, Vec<u32>, Vec<f32>), model.Error> {
+            let td: Vec<u32> = Vec.filled(cap, 0u32)
+            let tc: Vec<f32> = Vec.filled(cap, 0.0f32)
+            let r = try b.drafter.draft_dflash2(mut b.engine, slot_id, seq_pos, anchor_token, max_drafts, mut td.items.slice_mut(0u64, cap), mut tc.items.slice_mut(0u64, cap))
+            match r {
+                .Ok(k) => Result.Ok((k, move td, move tc)),
+                .Err(e) => Result.Err(move e),
+            }
+        })
+        match res {
+            .Ok((k, td, tc)) => {
+                let lim = if k.to_u64() < cap { k.to_u64() } else { cap }
+                for i in 0u64..lim {
+                    draft_out[i] = td[i]
+                    conf_out[i] = tc[i]
+                }
+                k
+            }
+            .Err(e) => fail map_model_err(e),
+        }
+    }
+
+    fn draft_mtp(slot_id: u32, seq_pos: u64, anchor_token: u32, mut draft_out: [u32]) -> u32 fails { spec.Error } {
+        if draft_out.len() == 0u64 { return 0u32 }
+        let res = std.sync.Shared.with_mutex<EngineBundle, Result<(u32, u32), model.Error>>(bundle, |mut b: EngineBundle| -> Result<(u32, u32), model.Error> {
+            let td: [u32; 1] = [0u32; 1]
+            let r = try b.drafter.draft_mtp(mut b.engine, slot_id, seq_pos, anchor_token, mut td)
+            match r {
+                .Ok(k) => Result.Ok((k, td[0])),
+                .Err(e) => Result.Err(move e),
+            }
+        })
+        match res {
+            .Ok((k, tok)) => {
+                if k > 0u32 { draft_out[0] = tok }
+                k
+            }
+            .Err(e) => fail map_model_err(e),
+        }
+    }
+
+    fn precision() -> spec.DrafterPrecision { prec }
+}
+
+/// Full end-to-end `server.InferenceEngine` wiring `tokenizer`, `spec.Scheduler`, `Qwen4Engine`, and `Dflash2Drafter`.
+priv layer Qwen4InferenceEngine(
+    model_name: str,
+    tok: tokenizer.Tokenizer,
+    bundle: std.sync.Shared<std.sync.Mutex<EngineBundle>>,
+    prec: spec.DrafterPrecision,
+): server.InferenceEngine needs { cuda_ffi.Cuda } {
+    fn model_id() -> str { model_name.clone() }
+    fn health_ready() -> bool { true }
+
+    fn generate_chat(req: server.ChatRequest) -> server.GenerationOutcome fails { server.Error } {
+        let prompt_ids: Vec<u32> = tokenizer.encode_chat(tok, req.messages.view_of(), [], req.chat_options) catch {
+            tokenizer.TemplateError.ConflictingThinkingSettings | tokenizer.TemplateError.EmptyToolName => fail .BadRequest,
+            tokenizer.Error.BadModelLine | tokenizer.Error.BadBase64 | tokenizer.Error.BadRank | tokenizer.Error.MissingByteToken | tokenizer.Error.UnknownPiece | tokenizer.Error.IoFailure => fail .EngineFailure,
+        }
+        let effort: tokenizer.ReasoningEffort = tokenizer.resolve_effort(req.chat_options) catch {
+            tokenizer.TemplateError.ConflictingThinkingSettings | tokenizer.TemplateError.EmptyToolName => fail .BadRequest,
+        }
+        let starts_in_thinking: bool = effort != .Off
+        let params: spec.SamplingParams = spec.SamplingParams {
+            temperature: req.temperature,
+            top_p: req.top_p,
+            top_k: req.top_k,
+            seed: req.seed,
+            max_tokens: req.max_tokens,
+            ignore_eos: req.ignore_eos,
+            draft_enabled: req.draft,
+        }
+        let t0: u64 = std.perf.now_ns()
+        let out: server.GenerationOutcome = provide { LiveTargetAndDrafter(bundle, prec) } {
+            server.run_tokens_via_scheduler(tok, prompt_ids.view_of(), params, model_name, starts_in_thinking)?
+        }
+        let elapsed_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        server.GenerationOutcome {
+            decode_ms: elapsed_ms,
+            ..move out
+        }
+    }
+
+    fn generate_completion(req: server.CompletionRequest) -> server.GenerationOutcome fails { server.Error } {
+        let prompt_ids: Vec<u32> = tok.encode(req.prompt, true) catch {
+            tokenizer.Error.BadModelLine | tokenizer.Error.BadBase64 | tokenizer.Error.BadRank | tokenizer.Error.MissingByteToken | tokenizer.Error.UnknownPiece | tokenizer.Error.IoFailure => fail .EngineFailure,
+        }
+        let params: spec.SamplingParams = spec.SamplingParams {
+            temperature: req.temperature,
+            top_p: req.top_p,
+            top_k: req.top_k,
+            seed: req.seed,
+            max_tokens: req.max_tokens,
+            ignore_eos: req.ignore_eos,
+            draft_enabled: req.draft,
+        }
+        let t0: u64 = std.perf.now_ns()
+        let out: server.GenerationOutcome = provide { LiveTargetAndDrafter(bundle, prec) } {
+            server.run_tokens_via_scheduler(tok, prompt_ids.view_of(), params, model_name, false)?
+        }
+        let elapsed_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        server.GenerationOutcome {
+            decode_ms: elapsed_ms,
+            ..move out
+        }
+    }
+
+    fn teacher_force(req: server.TeacherForceRequest) -> Vec<server.TeacherForceRow> fails { server.Error } {
+        let res = std.sync.Shared.with_mutex<EngineBundle, Result<Vec<model.TeacherForceEntry>, model.Error>>(
+            bundle,
+            |mut b: EngineBundle| -> Result<Vec<model.TeacherForceEntry>, model.Error> {
+                try b.engine.teacher_force_top_k(req.token_ids.view_of(), req.top_k)
+            },
+        )
+        let entries: Vec<model.TeacherForceEntry> = match res {
+            .Ok(v) => move v,
+            .Err(_) => fail server.Error.EngineFailure,
+        }
+        let rows: Vec<server.TeacherForceRow> = Vec.with_capacity<server.TeacherForceRow>(entries.len())
+        for i in 0u64..entries.len() {
+            let e = entries[i]
+            rows.push(server.TeacherForceRow {
+                argmax_id: e.argmax_id,
+                top_ids: e.top_ids.clone(),
+                top_logits: e.top_logits.clone(),
+            })
+        }
+        rows
+    }
+}
+
+/// Runs one in-process HTTP request dispatch against a freshly initialized mock engine bundle (for unit testing).
+pub fn run_serve_inprocess_smoke() -> bool needs { cuda_ffi.Cuda, std.sys.Fs } fails { server.Error } {
+    let tok = load_tokenizer_for_serve(.None)?
+    let model_cfg = weights.Qwen4Config.qwen4_35b_a3b()
+    let eng_cfg = model.EngineConfig.compact_test()
+    let engine = model.Qwen4Engine.load_synthetic(model_cfg, eng_cfg) catch {
+        _ => fail .EngineFailure,
+    }
+    let drafter = model.Dflash2Drafter.load_synthetic(weights.Dflash2Config.qwen4_default(), 4u32) catch {
+        _ => fail .EngineFailure,
+    }
+    let prec: spec.DrafterPrecision = .Q4
+    let bundle = std.sync.Shared.new_mutex<EngineBundle>(EngineBundle { engine, drafter, precision: prec })
+
+    let ok_all: bool = provide { Qwen4InferenceEngine("Qwen4-35B-A3B-EXL3-408v2", tok, bundle, prec) } {
+        // 1. /health
+        let r_health = server.handle_request(server.HttpRequest { method: "GET", path: "/health", headers: [], body: "" })
+        // 2. Plain chat (draft=false) vs Option B drafted chat (draft=true) -> exact token_ids parity!
+        let body_plain = "{\"model\":\"Qwen4-35B-A3B-EXL3-408v2\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":16,\"temperature\":0.0,\"draft\":false,\"ignore_eos\":true,\"return_token_ids\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+        let body_draft = "{\"model\":\"Qwen4-35B-A3B-EXL3-408v2\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":16,\"temperature\":0.0,\"draft\":true,\"ignore_eos\":true,\"return_token_ids\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+        let r_plain = server.handle_request(server.HttpRequest { method: "POST", path: "/v1/chat/completions", headers: [], body: body_plain })
+        let r_draft = server.handle_request(server.HttpRequest { method: "POST", path: "/v1/chat/completions", headers: [], body: body_draft })
+        // 3. /v1/completions
+        let body_cmpl = "{\"model\":\"Qwen4-35B-A3B-EXL3-408v2\",\"prompt\":\"fn main()\",\"max_tokens\":8,\"temperature\":0.0,\"draft\":true,\"ignore_eos\":true,\"return_token_ids\":true}"
+        let r_cmpl = server.handle_request(server.HttpRequest { method: "POST", path: "/v1/completions", headers: [], body: body_cmpl })
+        // 4. /v1/internal/teacher_force
+        let body_tf = "{\"token_ids\":[65,66,67,68],\"top_k\":8}"
+        let r_tf = server.handle_request(server.HttpRequest { method: "POST", path: "/v1/internal/teacher_force", headers: [], body: body_tf })
+
+        r_health.status == 200u16
+            && r_plain.status == 200u16
+            && r_draft.status == 200u16
+            && r_cmpl.status == 200u16
+            && r_tf.status == 200u16
+            && r_plain.body.contains("\"token_ids\"")
+            && r_draft.body.contains("\"dflash2_rounds\"")
+            && r_tf.body.contains("\"top_logits\"")
+    }
+
+    // Free engine + drafter cleanly before returning
+    std.sync.Shared.release_mutex_with<EngineBundle>(move bundle, |move b: EngineBundle| {
+        let _ = (try model.Dflash2Drafter.free_all(move b.drafter)).ok()
+        let _ = (try model.Qwen4Engine.free_all(move b.engine)).ok()
+    })
+    ok_all
+}
+
+/// Launches the real TCP HTTP/1.1 + SSE OpenAI server (`server.serve_loop`).
+pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let tok = try {
+        load_tokenizer_for_serve(options.model_dir)?
+    } catch {
+        e => {
+            print_line("ERROR: failed loading tokenizer: ${e}")
+            return 1u8
+        }
+    }
+    let prec = precision_from_bits(options.drafter_bits)
+    let model_name = "Qwen4-35B-A3B-EXL3-408v2"
+
+    let engine = if options.mock_mode {
+        let mcfg = weights.Qwen4Config.qwen4_35b_a3b()
+        let ecfg = model.EngineConfig.default()
+        try {
+            model.Qwen4Engine.load_synthetic(mcfg, ecfg)?
+        } catch {
+            e => {
+                print_line("ERROR: synthetic engine init failed: ${e}")
+                return 1u8
+            }
+        }
+    } else {
+        let .Some(mdir) = options.model_dir.clone() else {
+            print_line("ERROR: --model <model_dir> is required unless --mock is set")
+            return 2u8
+        }
+        let ecfg = model.EngineConfig.default()
+        let lopts = weights.LoadOptions.default()
+        try {
+            model.Qwen4Engine.load_from_dir(mdir, options.kernels_so, ecfg, lopts, true)?
+        } catch {
+            e => {
+                print_line("ERROR: live engine load failed: ${e}")
+                return 1u8
+            }
+        }
+    }
+
+    let drafter = if !options.mock_mode && options.drafter_dir is .Some(ddir) {
+        try {
+            model.Dflash2Drafter.load_from_dir(ddir, options.drafter_bits, engine.stream)?
+        } catch {
+            e => {
+                print_line("ERROR: dflash2 drafter load failed: ${e}")
+                let _ = (try model.Qwen4Engine.free_all(move engine)).ok()
+                return 1u8
+            }
+        }
+    } else {
+        try {
+            model.Dflash2Drafter.load_synthetic(weights.Dflash2Config.qwen4_default(), options.drafter_bits)?
+        } catch {
+            e => {
+                print_line("ERROR: synthetic drafter init failed: ${e}")
+                let _ = (try model.Qwen4Engine.free_all(move engine)).ok()
+                return 1u8
+            }
+        }
+    }
+
+    let mode_str = if options.mock_mode { "mock" } else { "live" }
+    let vocab_sz = tok.tokens.len() + tok.special_names.len()
+    print_line("serve_ready: mode=${mode_str} model=${model_name} host=${options.host} port=${options.port} drafter_bits=${options.drafter_bits} vocab=${vocab_sz} max_requests=${options.max_requests}")
+
+    let bundle = std.sync.Shared.new_mutex<EngineBundle>(EngineBundle { engine, drafter, precision: prec })
+    let cfg = server.Config {
+        host: options.host.clone(),
+        port: options.port,
+        backlog: 128i32,
+        max_requests: options.max_requests,
+    }
+    let bound = provide { Qwen4InferenceEngine(model_name, tok, bundle, prec) } {
+        try {
+            server.serve_loop(cfg)?
+        } catch {
+            e => {
+                print_line("ERROR: serve_loop failed: ${e}")
+                std.sync.Shared.release_mutex_with<EngineBundle>(move bundle, |move b: EngineBundle| {
+                    let _ = (try model.Dflash2Drafter.free_all(move b.drafter)).ok()
+                    let _ = (try model.Qwen4Engine.free_all(move b.engine)).ok()
+                })
+                return 1u8
+            }
+        }
+    }
+    std.sync.Shared.release_mutex_with<EngineBundle>(move bundle, |move b: EngineBundle| {
+        let _ = (try model.Dflash2Drafter.free_all(move b.drafter)).ok()
+        let _ = (try model.Qwen4Engine.free_all(move b.engine)).ok()
+    })
+    print_line("serve_done: port=${bound}")
+    0u8
+}

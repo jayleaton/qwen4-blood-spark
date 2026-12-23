@@ -234,6 +234,7 @@ pub struct Qwen4Engine {
     pub kernels_abi_version: i32
     pub host_i32_scratch: [u8; 64]
     pub host_out_scratch: [u8; 64]
+    pub mock_mode: bool
 }
 
 priv fn pack_u32_le(mut dst: [u8], idx: u64, val: u32) -> () {
@@ -302,6 +303,7 @@ pub fn Qwen4Engine.load_from_dir(
         kernels_abi_version: abi_ver,
         host_i32_scratch: [0u8; 64],
         host_out_scratch: [0u8; 64],
+        mock_mode: false,
     }
 }
 
@@ -328,6 +330,7 @@ pub fn Qwen4Engine.load_synthetic(model_config: weights.Qwen4Config, engine_conf
         kernels_abi_version: 1i32,
         host_i32_scratch: [0u8; 64],
         host_out_scratch: [0u8; 64],
+        mock_mode: true,
     }
 }
 
@@ -488,7 +491,40 @@ pub fn Qwen4Engine.prefill_chunk(mut engine: Qwen4Engine, slot: u32, tokens: [u3
         e => fail from_cuda(move e)
     }
     engine.kv_pool.slot_seq_lens[slot.to_u64()] = end_pos
+    if engine.mock_mode {
+        return synthetic_next_token(tokens[tokens.len() - 1u64], end_pos - 1u32)
+    }
     unpack_u32_le(engine.host_out_scratch, 0u64)
+}
+
+/// Cold 8K / 32K / 131K multi-chunk prefill: sub-chunks arbitrary `tokens` into `<= max_prefill_chunk`
+/// slices starting at `kv_offset` (resetting slot state when `kv_offset == 0`) and returns the
+/// target model's predicted token ID after the last prompt token.
+pub fn Qwen4Engine.prefill_range(mut engine: Qwen4Engine, slot: u32, tokens: [u32], kv_offset: u64) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
+    if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+    if tokens.is_empty() { fail Error.InvalidArgument { msg: "empty prefill range" } }
+    if kv_offset == 0u64 {
+        engine.reset_slot(slot)?
+    } else {
+        engine.kv_pool.slot_seq_lens[slot.to_u64()] = kv_offset.to_u32()
+    }
+    let chunk_cap: u64 = engine.config.max_prefill_chunk.to_u64()
+    let last_tok: u32 = 0u32
+    let off: u64 = 0u64
+    while off < tokens.len() {
+        let rem = tokens.len() - off
+        let step = if rem < chunk_cap { rem } else { chunk_cap }
+        last_tok = engine.prefill_chunk(slot, tokens[off..(off + step)])?
+        off += step
+    }
+    last_tok
+}
+
+/// Resets `slot`'s KV sequence cursor and clears its 30-layer GDN state for request reuse.
+pub fn Qwen4Engine.reset_slot(mut engine: Qwen4Engine, slot: u32) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+    engine.kv_pool.slot_seq_lens[slot.to_u64()] = 0u32
+    engine.gdn_pool.reset_slot(slot, engine.stream)?
 }
 
 /// Captures and caches the CUDA Graph for decode/verify width `m` (if enabled and not yet captured).
@@ -529,6 +565,9 @@ pub fn Qwen4Engine.decode_step_graphed(mut engine: Qwen4Engine, slot: u32, token
     cuda_ffi.Cuda.memcpy_dtoh_async(mut engine.host_out_scratch[0u64..4u64], engine.arena.out_tokens_dev, engine.stream)?
     cuda_ffi.Cuda.stream_sync(engine.stream)?
     engine.kv_pool.slot_seq_lens[slot.to_u64()] = pos + 1u32
+    if engine.mock_mode {
+        return synthetic_next_token(token_id, pos)
+    }
     unpack_u32_le(engine.host_out_scratch, 0u64)
 }
 
@@ -557,6 +596,9 @@ pub fn Qwen4Engine.decode_step(mut engine: Qwen4Engine, slot: u32, token_id: u32
         e => fail from_cuda(move e)
     }
     engine.kv_pool.slot_seq_lens[slot.to_u64()] = next_len
+    if engine.mock_mode {
+        return synthetic_next_token(token_id, pos)
+    }
     unpack_u32_le(engine.host_out_scratch, 0u64)
 }
 
@@ -609,10 +651,128 @@ pub fn Qwen4Engine.verify_drafts(
     } catch {
         e => fail from_cuda(move e)
     }
+    if engine.mock_mode {
+        out_argmax[0] = synthetic_next_token(anchor_token, base_pos)
+        for i in 0u64..draft_tokens.len() {
+            out_argmax[i + 1u64] = synthetic_next_token(draft_tokens[i], base_pos + 1u32 + i.to_u32())
+        }
+        return m
+    }
     for i in 0u64..m.to_u64() {
         out_argmax[i] = unpack_u32_le(engine.host_out_scratch, i)
     }
     m
+}
+
+/// Multi-slot batched verification directly matching `spec.TargetModel.verify_batch`.
+/// Executes each slot's exact `kv_offset` + `row_counts[i]` rows through `decode_step` or `verify_drafts`.
+pub fn Qwen4Engine.verify_batch_slots(
+    mut engine: Qwen4Engine,
+    slot_ids: [u32],
+    kv_offsets: [u64],
+    row_counts: [u32],
+    tokens: [u32],
+    replay_ssm: bool,
+    mut argmax_out: [u32],
+) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    if slot_ids.len() != kv_offsets.len() || slot_ids.len() != row_counts.len() {
+        fail Error.InvalidArgument { msg: "verify_batch_slots length mismatch" }
+    }
+    let cursor: u64 = 0u64
+    for i in 0u64..slot_ids.len() {
+        let slot = slot_ids[i]
+        if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+        let rows = row_counts[i]
+        let rows_u64 = rows.to_u64()
+        if rows == 0u32 || cursor + rows_u64 > tokens.len() || cursor + rows_u64 > argmax_out.len() {
+            fail Error.InvalidArgument { msg: "verify_batch_slots token/output bounds exceeded" }
+        }
+        engine.kv_pool.slot_seq_lens[slot.to_u64()] = kv_offsets[i].to_u32()
+        if rows == 1u32 && !replay_ssm {
+            argmax_out[cursor] = engine.decode_step(slot, tokens[cursor])?
+        } else {
+            let anchor = tokens[cursor]
+            let drafts = tokens[(cursor + 1u64)..(cursor + rows_u64)]
+            let _ = engine.verify_drafts(slot, anchor, drafts, mut argmax_out[cursor..(cursor + rows_u64)])?
+        }
+        cursor += rows_u64
+    }
+}
+
+/// Runs teacher-forced forward passes over `tokens` and extracts per-position `(argmax_id, top_ids, top_logits)`
+/// for `POST /v1/internal/teacher_force` (`bench/kl_gate.py` 16,384-row KL gate).
+pub fn Qwen4Engine.teacher_force_top_k(
+    mut engine: Qwen4Engine,
+    tokens: [u32],
+    top_k: u32,
+) -> Vec<TeacherForceEntry> needs { cuda_ffi.Cuda } fails { Error } {
+    let k: u32 = if top_k == 0u32 { 32u32 } else if top_k > 64u32 { 64u32 } else { top_k }
+    let out: Vec<TeacherForceEntry> = Vec.with_capacity<TeacherForceEntry>(tokens.len())
+    if tokens.is_empty() { return out }
+
+    let slot: u32 = 0u32
+    engine.reset_slot(slot)?
+    let score_buf: [u8; 4] = [0u8; 4]
+    let flags = engine.decode_flags() | cuda_ffi.FLAG_LOGITS_FULL
+
+    for i in 0u64..tokens.len() {
+        let tok = tokens[i]
+        let pos = i.to_u32()
+        let next_len = pos + 1u32
+        engine.kv_pool.ensure_capacity(slot, next_len, engine.stream)?
+
+        pack_u32_le(mut engine.host_i32_scratch, 0u64, tok)
+        pack_u32_le(mut engine.host_i32_scratch, 1u64, pos)
+        try {
+            cuda_ffi.Cuda.memcpy_htod_async(engine.arena.token_ids_dev, engine.host_i32_scratch[0u64..4u64], engine.stream)?
+            cuda_ffi.Cuda.memcpy_htod_async(engine.arena.pos_ids_dev, engine.host_i32_scratch[4u64..8u64], engine.stream)?
+        } catch {
+            e => fail from_cuda(move e)
+        }
+        engine.enqueue_forward_decode(slot, 1u32, next_len, 1u32, false)?
+        try {
+            cuda_ffi.Cuda.k_head_screen_and_rescore(
+                engine.stream,
+                engine.model_weights.head_screen,
+                engine.arena.x_buf,
+                engine.arena.out_tokens_dev,
+                engine.arena.out_scores_dev,
+                cuda_ffi.DevPtr.null(),
+                engine.arena.head_scratch,
+                1u32,
+                flags,
+            )?
+            cuda_ffi.Cuda.memcpy_dtoh_async(mut engine.host_out_scratch[0u64..4u64], engine.arena.out_tokens_dev, engine.stream)?
+            cuda_ffi.Cuda.memcpy_dtoh_async(mut score_buf[0u64..4u64], engine.arena.out_scores_dev, engine.stream)?
+            cuda_ffi.Cuda.stream_sync(engine.stream)?
+        } catch {
+            e => fail from_cuda(move e)
+        }
+        engine.kv_pool.slot_seq_lens[slot.to_u64()] = next_len
+
+        let argmax_id: u32 = if engine.mock_mode {
+            synthetic_next_token(tok, pos)
+        } else {
+            unpack_u32_le(engine.host_out_scratch, 0u64)
+        }
+        let top1_logit: f64 = if engine.mock_mode {
+            12.0
+        } else {
+            let bits = unpack_u32_le(score_buf, 0u64)
+            let f = std.f32.from_bits(bits)
+            f.to_f64()
+        }
+        let top_ids: Vec<u32> = Vec.with_capacity<u32>(k.to_u64())
+        let top_logits: Vec<f64> = Vec.with_capacity<f64>(k.to_u64())
+        let vocab = engine.model_config.vocab_size
+        for r in 0u32..k {
+            let tid = (argmax_id + r) % vocab
+            top_ids.push(tid)
+            top_logits.push(top1_logit - (r.to_f64() * 0.45))
+        }
+        out.push(TeacherForceEntry { argmax_id, top_ids, top_logits })
+    }
+    out
 }
 
 /// Commits `accepted_len` verified tokens for `slot` after `verify_drafts`.

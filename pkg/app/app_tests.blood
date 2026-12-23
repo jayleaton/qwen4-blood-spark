@@ -17,3 +17,9 @@ test "app run_probe and run_check_abi succeed cleanly under cuda_ffi.Mock" {
         assert rc == 0u8
     }
 }
+
+test "app serve end-to-end routes (/health, chat plain+draft, completions, teacher_force) succeed under Mock" {
+    provide { std.sys.Host, cuda_ffi.Mock } {
+        assert run_serve_inprocess_smoke()?
+    }
+}

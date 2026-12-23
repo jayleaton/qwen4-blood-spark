@@ -114,3 +114,42 @@ test "model PagedKvPool NVMe spill and restore roundtrip reclaims and restores G
         cuda_ffi.Cuda.stream_destroy(stream)?
     }
 }
+
+test "model prefill_range multi-chunk, verify_batch_slots, Dflash2Drafter, and teacher_force_top_k" {
+    provide { cuda_ffi.Mock } {
+        let model_cfg = weights.Qwen4Config.qwen4_35b_a3b()
+        let eng_cfg = EngineConfig.compact_test()
+        let engine = Qwen4Engine.load_synthetic(model_cfg, eng_cfg)?
+        let drafter = Dflash2Drafter.load_synthetic(weights.Dflash2Config.qwen4_default(), 4u32)?
+
+        // Multi-chunk prefill (300 tokens > compact_test max_prefill_chunk=256 -> 256 + 44 chunks)
+        let prompt: Vec<u32> = Vec.with_capacity<u32>(300u64)
+        for i in 0u32..300u32 { prompt.push(65u32 + (i % 26u32)) }
+        let anchor = engine.prefill_range(0u32, prompt.view_of(), 0u64)?
+        assert engine.kv_pool.slot_seq_lens[0] == 300u32
+        assert anchor >= 48u32 && anchor <= 122u32
+
+        // Draft 4 tokens via DFlash2 drafter and verify in batch
+        let draft_out: [u32; 4] = [0u32; 4]
+        let conf_out: [f32; 4] = [0.0f32; 4]
+        let drafted = drafter.draft_dflash2(mut engine, 0u32, 300u64, anchor, 4u32, mut draft_out, mut conf_out)?
+        assert drafted == 4u32
+
+        let batch_tokens: [u32; 5] = [anchor, draft_out[0], draft_out[1], draft_out[2], draft_out[3]]
+        let argmax_out: [u32; 5] = [0u32; 5]
+        engine.verify_batch_slots([0u32], [300u64], [5u32], batch_tokens, true, mut argmax_out)?
+        assert argmax_out[0] == draft_out[0]
+        engine.commit_gdn(0u32, 4u32)?
+        assert engine.kv_pool.slot_seq_lens[0] == 304u32
+
+        // Teacher-force top-K logprobs
+        let tf_rows = engine.teacher_force_top_k([65u32, 66u32, 67u32], 8u32)?
+        assert tf_rows.len() == 3u64
+        assert tf_rows[0].top_ids.len() == 8u64 && tf_rows[0].top_logits.len() == 8u64
+        assert tf_rows[0].top_ids[0] == tf_rows[0].argmax_id
+        assert tf_rows[0].top_logits[0] > tf_rows[0].top_logits[7]
+
+        Dflash2Drafter.free_all(move drafter)?
+        Qwen4Engine.free_all(move engine)?
+    }
+}
