@@ -1112,10 +1112,24 @@ bool test_parity_attn_and_glue(Q4Stream stream) {
         std::vector<float> gy(gy_bf16.size());
         for (size_t i = 0; i < gy.size(); ++i) gy[i] = __bfloat162float(gy_bf16[i]);
         ErrStats st = compare_vecs(gy, ref);
-        bool pass = (st.cosine > 0.9998);
+
+        // Also verify M=1 GQA-shared Split-KV path on final row (r=3, seq_len=128)
+        Q4AttnDecodeDesc d1 = d;
+        d1.m = 1;
+        d1.q = static_cast<const __nv_bfloat16*>(d_q) + 3 * NQ * HD;
+        d1.q_gate = static_cast<const __nv_bfloat16*>(d_qg) + 3 * NQ * HD;
+        Q4_CHECK(q4_attn_decode_gqa(&d1, stream));
+        Q4_CHECK(q4_cuda_stream_sync(stream));
+        std::vector<__nv_bfloat16> gy1_bf16(NQ * HD);
+        Q4_CHECK(q4_cuda_memcpy_d2h(gy1_bf16.data(), d_y, gy1_bf16.size() * 2));
+        std::vector<float> gy1(NQ * HD), ref1(ref.begin() + 3 * NQ * HD, ref.end());
+        for (size_t i = 0; i < gy1.size(); ++i) gy1[i] = __bfloat162float(gy1_bf16[i]);
+        ErrStats st1 = compare_vecs(gy1, ref1);
+
+        bool pass = (st.cosine > 0.9998 && st1.cosine > 0.9998);
         if (!pass) ok = false;
-        std::printf("  [PARITY] Paged GQA Decode (M=%d, S=%d, gated): cos=%.6f rmse=%.5f %s\n",
-                    M, S, st.cosine, st.rmse, pass ? "PASS" : "FAIL");
+        std::printf("  [PARITY] Paged GQA Decode (M=%d+M=1 splitKV, S=%d, gated): cos=%.6f/%.6f rmse=%.5f %s\n",
+                    M, S, st.cosine, st1.cosine, std::max(st.rmse, st1.rmse), pass ? "PASS" : "FAIL");
 
         Q4_CHECK(q4_cuda_free(d_q)); Q4_CHECK(q4_cuda_free(d_qg)); Q4_CHECK(q4_cuda_free(d_kc));
         Q4_CHECK(q4_cuda_free(d_vc)); Q4_CHECK(q4_cuda_free(d_pt)); Q4_CHECK(q4_cuda_free(d_y));

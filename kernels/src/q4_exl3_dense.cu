@@ -42,7 +42,7 @@ k_exl3_rot_in(const void* __restrict__ x, const half* __restrict__ suh, half* __
 // ============================================================================
 
 template <int K2, int CB, bool FUSED_ROT>
-__global__ void __launch_bounds__(128, 3)
+__global__ void __launch_bounds__(128, 4)
 k_exl3_dense_decode_m16(const void* __restrict__ x_in,
                         const uint32_t* __restrict__ trellis,
                         const half* __restrict__ suh,
@@ -130,23 +130,51 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
     const int r1 = (g + 8) < m ? (g + 8) : (m - 1);
     uint32_t* my_w = w_smem + warp * STEP_W;
 
-    for (int ks = ks0; ks < ks1; ++ks) {
-        // If FUSED_ROT: cooperatively rotate all m rows for this 128-K super-step into xh_smem[m][128]
-        if constexpr (FUSED_ROT) {
-            const int k_base = ks * 128 + 4 * lane;
-            float sc[4];
-            load4_typed(suh, Q4_DTYPE_F16, k_base, sc);
-            for (int row = warp; row < m; row += 4) {
-                float v[4];
-                load4_typed(x_in, x_dtype, static_cast<size_t>(row) * k + k_base, v);
+    const bool pre_rot = (FUSED_ROT && m == 1 && (ks1 - ks0) <= 4);
+    const bool small_m = (m <= 4);
+    const int xh_row_cap = small_m ? 4 : 16;
+
+    // Fast M=1 path: all 4 warps rotate all (ks1-ks0 <= 4) super-steps ONCE in parallel -> 1 barrier total!
+    if constexpr (FUSED_ROT) {
+        if (pre_rot) {
+            const int ks_p = ks0 + warp;
+            if (ks_p < ks1) {
+                const int k_base = ks_p * 128 + 4 * lane;
+                float sc[4], v[4];
+                load4_typed(suh, Q4_DTYPE_F16, k_base, sc);
+                load4_typed(x_in, x_dtype, static_cast<size_t>(k_base), v);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) v[j] *= sc[j];
                 fwht128(v, lane);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
-                store4_typed(xh_smem, Q4_DTYPE_F16, static_cast<size_t>(row) * 128 + 4 * lane, v);
+                store4_typed(xh_smem, Q4_DTYPE_F16, static_cast<size_t>(warp) * 128 + 4 * lane, v);
             }
             __syncthreads();
+        }
+    }
+
+    for (int ks = ks0; ks < ks1; ++ks) {
+        half* cur_xh = pre_rot ? (xh_smem + (ks - ks0) * 128)
+                               : (xh_smem + ((small_m && (ks & 1)) ? (xh_row_cap * 128) : 0));
+        // If FUSED_ROT and not pre_rot: cooperatively rotate all m rows for this 128-K super-step
+        if constexpr (FUSED_ROT) {
+            if (!pre_rot) {
+                const int k_base = ks * 128 + 4 * lane;
+                float sc[4];
+                load4_typed(suh, Q4_DTYPE_F16, k_base, sc);
+                for (int row = warp; row < m; row += 4) {
+                    float v[4];
+                    load4_typed(x_in, x_dtype, static_cast<size_t>(row) * k + k_base, v);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) v[j] *= sc[j];
+                    fwht128(v, lane);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
+                    store4_typed(cur_xh, Q4_DTYPE_F16, static_cast<size_t>(row) * 128 + 4 * lane, v);
+                }
+                __syncthreads();
+            }
         }
 
         // Each warp processes 2 K-tiles of this 128-K super-step: p=0 -> kt=ks*8+warp, p=1 -> kt=ks*8+warp+4
@@ -174,11 +202,11 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
             }
             __syncwarp();
 
-            // Load A fragment (16x16 f16) from xh_smem or global xh
+            // Load A fragment (16x16 f16) from cur_xh or global xh
             uint32_t af[4];
             if constexpr (FUSED_ROT) {
-                const half* a0 = xh_smem + static_cast<size_t>(r0) * 128 + sub_k + 2 * t;
-                const half* a1 = xh_smem + static_cast<size_t>(r1) * 128 + sub_k + 2 * t;
+                const half* a0 = cur_xh + static_cast<size_t>(r0) * 128 + sub_k + 2 * t;
+                const half* a1 = cur_xh + static_cast<size_t>(r1) * 128 + sub_k + 2 * t;
                 af[0] = *reinterpret_cast<const uint32_t*>(a0);
                 af[1] = *reinterpret_cast<const uint32_t*>(a1);
                 af[2] = *reinterpret_cast<const uint32_t*>(a0 + 8);
@@ -204,12 +232,16 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
             }
             __syncwarp();
         }
-        if constexpr (FUSED_ROT) __syncthreads();
+        // Double-buffered cur_xh for m <= 4 needs NO trailing barrier (1 sync/super-step instead of 2)!
+        if constexpr (FUSED_ROT) {
+            if (!small_m) __syncthreads();
+        }
     }
 
-    // ---- Warp reduction across the 4 warps in SMEM (2 halves of up to 8 rows each) ----
+    // ---- Warp reduction across the 4 warps in SMEM (4-row stride when m <= 4 -> 8 KiB SMEM!) ----
     __syncthreads();
-    float* red = reinterpret_cast<float*>(smem_raw);  // 4 warps * 8 rows * 128 floats = 16,384 B
+    float* red = reinterpret_cast<float*>(smem_raw);
+    const int ep_stride = small_m ? 4 : 8;
     const int col0 = nb * 128;
 
     // Emit dependent grid launch before final epilogue stores
@@ -222,7 +254,7 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
 
         // Scatter each warp's MMA accumulators into red[warp][row][col]
         if (g < r_cnt) {
-            float* dst_row = red + ((warp * 8 + g) * 128);
+            float* dst_row = red + ((warp * ep_stride + g) * 128);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 dst_row[i * 16 + 2 * t]     = acc[i][0][half_r * 2 + 0];
@@ -239,7 +271,7 @@ k_exl3_dense_decode_m16(const void* __restrict__ x_in,
             float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
             for (int w_id = 0; w_id < 4; ++w_id) {
-                const float4 u = *reinterpret_cast<const float4*>(red + (w_id * 8 + rr) * 128 + 4 * lane);
+                const float4 u = *reinterpret_cast<const float4*>(red + (w_id * ep_stride + rr) * 128 + 4 * lane);
                 v[0] += u.x; v[1] += u.y; v[2] += u.z; v[3] += u.w;
             }
             if (sk == 1) {
@@ -419,20 +451,17 @@ k_exl3_to_mxfp8(const uint32_t* __restrict__ trellis,
     }
 }
 
-// Auto-choose GB10 48-SM wave-aligned SK (multiples of 3 eliminate 33% tail waste!)
+// Auto-choose GB10 exact-48-SM-wave Split-K (multiples of 48 CTAs saturate all 48 SMs cleanly!)
 static inline int choose_gb10_sk(int n, int k, int m, bool has_split_z) {
     if (!has_split_z) return 1;
     const int nb = n >> 7;
     const int k_supers = k >> 7;
     if (m > 16) return 1;
-    // Target 144-192 CTAs (3.00-4.00 exact waves on 48 SMs) while keeping >= 2 super-steps per split
-    if (nb == 64 && k_supers >= 6) return 3;   // 64 * 3 = 192 CTAs = 4.00 waves on 48 SMs
-    if (nb == 32 && k_supers >= 12) return 6;  // 32 * 6 = 192 CTAs = 4.00 waves on 48 SMs
-    if (nb == 32 && k_supers >= 6) return 3;   // 32 * 3 = 96 CTAs  = 2.00 waves on 48 SMs
-    if (nb == 16 && k_supers >= 24) return 12; // 16 * 12 = 192 CTAs = 4.00 waves on 48 SMs
-    if (nb == 16 && k_supers >= 12) return 6;  // 16 * 6 = 96 CTAs  = 2.00 waves on 48 SMs
-    if (nb == 16 && k_supers >= 6) return 3;   // 16 * 3 = 48 CTAs  = 1.00 wave on 48 SMs
-    if (nb == 4 && k_supers >= 12) return 12;  // 4 * 12 = 48 CTAs  = 1.00 wave on 48 SMs
+    if (nb == 64 && k_supers >= 6) return 3;   // 64 * 3 = 192 CTAs = exact 4.00 waves on 48 SMs
+    if (nb == 32 && k_supers >= 6) return 3;   // 32 * 3 =  96 CTAs = exact 2.00 waves on 48 SMs
+    if (nb == 16 && k_supers >= 12) return 6;  // 16 * 6 =  96 CTAs = exact 2.00 waves on 48 SMs
+    if (nb == 16 && k_supers >= 6) return 3;
+    if (nb == 4 && k_supers >= 12) return 12;  //  4 * 12 = 48 CTAs = exact 1.00 wave  on 48 SMs
     if (nb < 48 && k_supers >= 3) {
         int sk = (96 + nb - 1) / nb;
         if (sk > k_supers) sk = k_supers;
@@ -446,10 +475,11 @@ template <int K2, int CB>
 static inline int32_t dispatch_dense(const Q4Exl3DenseDesc* d, int sk, int64_t stride_k, int64_t stride_nb, Q4Stream stream) {
     const int nb = d->n >> 7;
     const bool fused = (d->flags & Q4_FLAG_FUSED_ROT_IN) != 0;
+    const bool small_m = (d->m <= 4);
     constexpr int STEP_W = 8 * exl3_tile_words<K2>();
     const size_t w_bytes = 4 * STEP_W * sizeof(uint32_t);
-    const size_t rot_bytes = fused ? (16 * 128 * sizeof(half)) : 0;
-    const size_t ep_bytes = 4 * 8 * 128 * sizeof(float);  // 16,384 B
+    const size_t rot_bytes = fused ? ((small_m ? (2 * 4) : 16) * 128 * sizeof(half)) : 0;
+    const size_t ep_bytes = 4 * (small_m ? 4 : 8) * 128 * sizeof(float);  // 8,192 B for M<=4 (4 CTAs/SM!)
     const size_t smem = (w_bytes + rot_bytes > ep_bytes) ? (w_bytes + rot_bytes) : ep_bytes;
     const dim3 grid(static_cast<unsigned>(nb * sk), 1, 1);
     const dim3 block(128, 1, 1);
