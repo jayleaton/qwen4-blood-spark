@@ -444,6 +444,12 @@ priv fn parse_serve_options() -> ServeOptions needs { std.sys.Env } {
         } else if arg == "--no-dflash-chain" {
             opts.enable_dflash_chain = false
             i += 1u64
+        } else if arg == "--lone-chain" {
+            opts.enable_lone_chain = true
+            i += 1u64
+        } else if arg == "--no-lone-chain" {
+            opts.enable_lone_chain = false
+            i += 1u64
         } else if arg == "--model" {
             opts.model_dir = std.sys.Env.arg(i + 1u64)
             i += 2u64

@@ -2136,9 +2136,31 @@ static inline uint32_t moe_prefill_slab(void) {
         const char *e = getenv("Q4_MOE_SLAB");
         if (e && e[0]) {
             long long v = atoll(e);
-            cached = (v >= 512 && v <= 8192) ? (int32_t)v : 4096;
+            if (v == 0) {
+                cached = 8192;
+            } else {
+                cached = (v >= 512 && v <= 8192) ? (int32_t)v : 8192;
+            }
         } else {
-            cached = 4096;
+            cached = 8192;
+        }
+    }
+    return (uint32_t)cached;
+}
+
+static inline uint32_t moe_prefill_down_slab(void) {
+    static int32_t cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_MOE_DOWN_SLAB");
+        if (e && e[0]) {
+            long long v = atoll(e);
+            if (v == 0) {
+                cached = 0;
+            } else {
+                cached = (v >= 512 && v <= 8192) ? (int32_t)v : 2048;
+            }
+        } else {
+            cached = 2048;
         }
     }
     return (uint32_t)cached;
@@ -2809,8 +2831,23 @@ int32_t q4_cuda_k_moe_decode(uint64_t stream, const q4_moe_weights_t *w, uint64_
                 rc = g_kern.moe_exl3_gate_up_swiglu(&md, (void *)(uintptr_t)stream);
                 prof_end(PROF_MOE_GU, tgu0, stream, m);
                 if (rc != 0) return rc;
+                const uint32_t down_slab = moe_prefill_down_slab();
                 uint64_t tdn0 = prof_begin(stream);
-                rc = g_kern.moe_exl3_down(&md, (void *)(uintptr_t)stream);
+                if (down_slab > 0u && rm > down_slab) {
+                    for (uint32_t d0 = 0; d0 < rm; d0 += down_slab) {
+                        uint32_t dm = (rm - d0 < down_slab) ? (rm - d0) : down_slab;
+                        k_moe_exl3_decode_desc_t mdd = md;
+                        mdd.xd = (const void *)(uintptr_t)(xd + (uint64_t)d0 * topk * inter * 2u);
+                        mdd.expert_ids = (const void *)(uintptr_t)(expert_ids + (uint64_t)d0 * topk * 4u);
+                        mdd.expert_wts = (const void *)(uintptr_t)(expert_wts + (uint64_t)d0 * topk * 4u);
+                        mdd.y = (void *)(uintptr_t)(moe_y_f32 + (uint64_t)d0 * k * 4u);
+                        mdd.m = (int32_t)dm;
+                        rc = g_kern.moe_exl3_down(&mdd, (void *)(uintptr_t)stream);
+                        if (rc != 0) break;
+                    }
+                } else {
+                    rc = g_kern.moe_exl3_down(&md, (void *)(uintptr_t)stream);
+                }
                 prof_end(PROF_MOE_DOWN, tdn0, stream, m);
                 if (rc != 0) return rc;
 

@@ -14,6 +14,7 @@ pub struct ServeOptions {
     pub mock_mode: bool
     pub disable_cuda_graph: bool
     pub enable_dflash_chain: bool
+    pub enable_lone_chain: bool
 }
 
 pub fn ServeOptions.default() -> ServeOptions {
@@ -28,6 +29,7 @@ pub fn ServeOptions.default() -> ServeOptions {
         mock_mode: false,
         disable_cuda_graph: false,
         enable_dflash_chain: true,
+        enable_lone_chain: false,
     }
 }
 
@@ -767,6 +769,7 @@ priv fn run_serve_batched(
         max_slots: 32u64,
         max_batch_rows: 256u32,
         enable_mtp: false,
+        enable_lone_chain: options.enable_lone_chain,
     }
     let sched: spec.Scheduler = spec.Scheduler.new(sched_cfg, prec)
     let conns: Vec<ClientConn> = Vec.with_capacity<ClientConn>(64u64)
@@ -1120,18 +1123,26 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
     }
 
     if !options.mock_mode {
-        // Warm up M=1 and the full Wave-8 VL3 verify ladder (M=2,4,6,8, and M=11,15 when Step-2 chain is on)
-        // CUDA Graphs on slot 0 before announcing ready so lone-stream plain/spec requests pay zero mid-request capture stalls.
+        // Warm up M=1, the Wave-8 VL3 verify ladder (M=2,4,6,8, plus M=11,15 when lone Step-2 chain is on),
+        // and the 78-kernel DFlash2 k=7 draft CUDA Graph on slot 0 before announcing ready so lone-stream
+        // requests pay zero mid-request capture stalls.
         let _ = (try engine.decode_step(0u32, 1u32)).ok()
         let _ = (try engine.reset_slot(0u32)).ok()
         let warm_drafts: [u32; 14] = [1u32; 14]
+        let warm_confs: [f32; 14] = [0.0f32; 14]
         let warm_out: [u32; 15] = [0u32; 15]
         let warm_k: [u64; 6] = [1u64, 3u64, 5u64, 7u64, 10u64, 14u64]
-        let warm_n: u64 = if options.enable_dflash_chain { 6u64 } else { 4u64 }
+        let warm_n: u64 = if options.enable_dflash_chain && options.enable_lone_chain { 6u64 } else { 4u64 }
         for wi in 0u64..warm_n {
             let dk = warm_k[wi]
             let _ = (try engine.verify_drafts(0u32, 1u32, warm_drafts[0u64..dk], mut warm_out[0u64..(dk + 1u64)])).ok()
             let _ = (try engine.reset_slot(0u32)).ok()
+        }
+        if !drafter.mock_mode {
+            let _ = (try drafter.draft_dflash2(mut engine, 0u32, 0u64, 1u32, 7u32, mut warm_drafts[0u64..7u64], mut warm_confs[0u64..7u64])).ok()
+            let _ = (try engine.reset_slot(0u32)).ok()
+            drafter.ring_begin[0] = 0u32
+            drafter.ring_end[0] = 0u32
         }
     }
 
