@@ -648,7 +648,7 @@ static inline int gdn_replay_native_enabled(void) {
     if (__builtin_expect(cached < 0, 0)) {
         const char *e = getenv("Q4_GDN_REPLAY_NATIVE");
         if (e && e[0]) cached = (e[0] == '0') ? 0 : 1;
-        else cached = (ssm_fmt_mode() == 0) ? 1 : 0;
+        else cached = 1; // Wave 3 native k_gdn_decode_ssm includes exact inter-row FP16/BF16 rounding
     }
     return cached;
 }
@@ -1945,7 +1945,7 @@ static inline int hc_up_mxfp8_enabled(void) {
     static int cached = -1;
     if (__builtin_expect(cached < 0, 0)) {
         const char *e = getenv("Q4_HC_UP_MXFP8");
-        cached = (e && e[0]) ? atoi(e) : 1;
+        cached = (e && e[0]) ? atoi(e) : 0;
     }
     return cached;
 }
@@ -2137,12 +2137,12 @@ static inline uint32_t moe_prefill_slab(void) {
         if (e && e[0]) {
             long long v = atoll(e);
             if (v == 0) {
-                cached = 8192;
+                cached = 4096;
             } else {
-                cached = (v >= 512 && v <= 8192) ? (int32_t)v : 8192;
+                cached = (v >= 512 && v <= 8192) ? (int32_t)v : 4096;
             }
         } else {
-            cached = 8192;
+            cached = 4096;
         }
     }
     return (uint32_t)cached;
@@ -2157,10 +2157,10 @@ static inline uint32_t moe_prefill_down_slab(void) {
             if (v == 0) {
                 cached = 0;
             } else {
-                cached = (v >= 512 && v <= 8192) ? (int32_t)v : 2048;
+                cached = (v >= 512 && v <= 8192) ? (int32_t)v : 0;
             }
         } else {
-            cached = 2048;
+            cached = 0;
         }
     }
     return (uint32_t)cached;
@@ -2252,7 +2252,7 @@ int32_t q4_cuda_k_hc_inject_down_act(uint64_t stream, uint64_t h_inout, uint64_t
 }
 
 int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_t *w, uint64_t act_in, uint64_t inj_in, uint64_t x_out, uint64_t h_out, uint32_t m, uint32_t flags) {
-    // 00. Wave-9 native sm_121a MXFP8 TC prefill HC Up (M > 256, non-det), consuming cached rinv directly!
+    // 00. Wave-9 native sm_121a MXFP8 TC prefill HC Up (M > 256, non-det, opt-in via Q4_HC_UP_MXFP8=1)
     if (m > 256u && !(flags & (1u << 18)) && !g_in_graph_capture && hc_mxfp8_prefill_enabled() && hc_up_mxfp8_enabled() &&
         g_glue.hc_up_mxfp8_prefill && w->hc_lowrank == 256u && w->down.k == 8192u &&
         g_last_hc_rinv_ptr != 0 && g_last_hc_h_ptr == h_in && g_last_hc_m == m) {
@@ -2271,6 +2271,41 @@ int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_
             (void *)(uintptr_t)x_out,
             (int32_t)m, (int32_t)d_stream, (void *)(uintptr_t)stream
         );
+        prof_end(PROF_HC_UP, t0, stream, m);
+        return rc;
+    }
+
+    // 00b. Wave-3 exact FP16-TC 64x128 GatedRes HC Up (M > 256, non-det, default Q4_HC_UP_MXFP8=0):
+    //      Reuses cached rinv written by fused hc_inject_down_fp16_prefill (zero extra H RMSNorm,
+    //      zero E4M3 act quant -> passes 16,384-row prefill KL <= 0.021930 at 253 ms/32K!).
+    if (m > 256u && !(flags & (1u << 18)) && !g_in_graph_capture && hc_native_enabled() &&
+        g_kern.hc_mxfp8_up_mix && w->hc_lowrank == 256u && w->down.k == 8192u &&
+        g_last_hc_rinv_ptr != 0 && g_last_hc_h_ptr == h_in && g_last_hc_m == m) {
+        uint64_t t0 = prof_begin(stream);
+        uint64_t rinv_ptr = g_last_hc_rinv_ptr;
+        g_last_hc_normed_h_ptr = 0;
+        g_last_hc_rinv_ptr = 0;
+        k_hc_mxfp8_desc_t d;
+        memset(&d, 0, sizeof(d));
+        d.h_in = (const void *)(uintptr_t)h_in;
+        d.hc_norm_w = (const void *)(uintptr_t)w->hc_norm;
+        d.w_down_fp8 = (const void *)(uintptr_t)w->down.codes;
+        d.w_down_sc = (const void *)(uintptr_t)w->down.scales;
+        d.w_up_fp8 = (const void *)(uintptr_t)w->up.codes;
+        d.w_up_sc = (const void *)(uintptr_t)w->up.scales;
+        d.act = (void *)(uintptr_t)act_in;
+        d.inj = w->has_inject ? (void *)(uintptr_t)inj_in : NULL;
+        d.x_out = (void *)(uintptr_t)x_out;
+        d.h_out = (void *)(uintptr_t)rinv_ptr;
+        d.m = (int32_t)m;
+        d.k = (int32_t)w->down.k;
+        d.low = (int32_t)w->hc_lowrank;
+        d.n_down = (int32_t)w->down.n;
+        d.n_up = (int32_t)w->up.n;
+        d.norm_dtype = 2; // Q4_DTYPE_F32
+        d.eps = w->eps;
+        d.flags = (flags & ~1u) | (1u << 16);
+        int32_t rc = g_kern.hc_mxfp8_up_mix(&d, (void *)(uintptr_t)stream);
         prof_end(PROF_HC_UP, t0, stream, m);
         return rc;
     }
