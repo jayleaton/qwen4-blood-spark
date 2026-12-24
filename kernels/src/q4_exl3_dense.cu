@@ -1176,13 +1176,14 @@ k_exl3_dense_decode_wide(const void* __restrict__ x_in,
     }
 }
 
-// Wave 6 Zero-split_z In-CTA Chunked Split-K EXL3 Dense Decode (M=16..256, 0-ULP [ROW0-INV] vs M=1!):
+// Wave 6/7 Zero-split_z In-CTA Chunked Split-K EXL3 Dense Decode (M=4..256, 0-ULP [ROW0-INV] vs M=1!):
 //   - Loops s = 0..sk-1 INSIDE one CTA (sk_grid = 1), eliminating 100% of split_z DRAM writes/reads
 //     (up to 25 MiB/layer at M=127!), counters atomics, and global __threadfence()!
 //   - Exact same 4-K-warp (kt0+kwarp, stride 4) and sequential s=0..sk-1 FP32 sum order as M=1 -> 0-ULP!
+//   - M_CAP=8  (256t, 20 KiB, 3 CTAs/SM, mma_m8 16 acc regs, 0 B spills for all K2),
 //   - M_CAP=16 (256t, 24.5 KiB, 3 CTAs/SM, 0 B spills), M_CAP=32 (256t, 32 KiB, 2 CTAs/SM, 0 B spills for K2<=12).
 template <int K2, int CB, int M_CAP>
-__global__ void __launch_bounds__(256, (M_CAP == 16) ? 3 : 2)
+__global__ void __launch_bounds__(256, (M_CAP <= 16) ? 3 : 2)
 k_exl3_dense_decode_in_cta(const void* __restrict__ x_in,
                            const uint32_t* __restrict__ trellis,
                            const half* __restrict__ svh,
@@ -1196,12 +1197,13 @@ k_exl3_dense_decode_in_cta(const void* __restrict__ x_in,
     constexpr int LW      = exl3_lane_words<K2>();          // 2  / 3  / 3
     constexpr int N_PARTS = 2;
     constexpr int NT_W    = 8 / N_PARTS;                    // 4 N-tiles/warp
-    constexpr int N_M16   = M_CAP / 16;                     // 1 or 2
+    constexpr int N_M16   = (M_CAP <= 16) ? 1 : (M_CAP / 16);
+    constexpr int ACC_C   = (M_CAP <= 8) ? 2 : 4;
     constexpr int PART_W  = NT_W * TW;
     constexpr int PART_V4 = PART_W / 4;
     constexpr int N_WARPS = 4 * N_PARTS;
     constexpr int A_ELEMS = M_CAP * 64;
-    constexpr size_t A_BYTES = 2 * A_ELEMS * sizeof(half);  // 4 or 8 KiB
+    constexpr size_t A_BYTES = 2 * A_ELEMS * sizeof(half);  // 2 KiB (M=8) / 4 KiB (M=16) / 8 KiB (M=32)
     constexpr size_t W_BYTES = static_cast<size_t>(N_WARPS) * PART_W * sizeof(uint32_t);
     constexpr size_t RED_BYTES = 4 * 8 * 128 * sizeof(float);  // 16,384 B
     constexpr size_t WORK_BYTES = ((A_BYTES + W_BYTES) > RED_BYTES) ? (A_BYTES + W_BYTES) : RED_BYTES;
@@ -1233,12 +1235,11 @@ k_exl3_dense_decode_in_cta(const void* __restrict__ x_in,
     constexpr int LD_ITERS = (PART_V4 + 31) / 32;
     uint32_t* my_w = w_smem + warp * PART_W;
     const half* xh_g = (x_in != nullptr) ? static_cast<const half*>(x_in) : g_dense_xh;
-    const int ld_r     = lane & 15;
-    const int ld_c8    = lane >> 4;
+    const int ld_r     = (M_CAP <= 8) ? imin(lane & 7, m_loc - 1) : (lane & 15);
+    const int ld_c8    = (M_CAP <= 8) ? ((lane >> 3) & 1) : (lane >> 4);
     const int a_c8_swz = ((kwarp * 2 + ld_c8) ^ (ld_r & 7)) * 8;
 
-    // Coalesced cp.async staging of [M_CAP x 64] xh_g:
-    //   M_CAP=16 (256t): tid < 128 issues 1 cp16z; M_CAP=32 (256t): 256 cp16z; M_CAP=64 (512t): 512 cp16z!
+    // Coalesced cp.async staging of [M_CAP x 64] xh_g (when !FUSED_ROT)
     const int cp_rr   = tid >> 3;
     const int cp_c8   = tid & 7;
     const int cp_dst  = cp_rr * 64 + (cp_c8 ^ (cp_rr & 7)) * 8;
@@ -1270,7 +1271,7 @@ k_exl3_dense_decode_in_cta(const void* __restrict__ x_in,
             }
         }
 
-        float acc[NT_W][2][N_M16][4];
+        float acc[NT_W][2][N_M16][ACC_C];
 #pragma unroll
         for (int i = 0; i < NT_W; ++i)
 #pragma unroll
@@ -1278,7 +1279,7 @@ k_exl3_dense_decode_in_cta(const void* __restrict__ x_in,
 #pragma unroll
                 for (int mi = 0; mi < N_M16; ++mi)
 #pragma unroll
-                    for (int c = 0; c < 4; ++c) acc[i][h][mi][c] = 0.0f;
+                    for (int c = 0; c < ACC_C; ++c) acc[i][h][mi][c] = 0.0f;
 
         const int n_steps = (kt1 - kt0 + 3) >> 2;
         auto issue_cp_a = [&](int s_idx, int st) {
@@ -1322,22 +1323,36 @@ k_exl3_dense_decode_in_cta(const void* __restrict__ x_in,
                 __syncwarp();
 
                 const half* a_cur = a_s + cur * A_ELEMS;
-                uint32_t af[N_M16][4];
+                if constexpr (M_CAP <= 8) {
+                    uint32_t a02[2];
+                    ldmatrix2(a02, a_cur + ld_r * 64 + a_c8_swz);
 #pragma unroll
-                for (int mi = 0; mi < N_M16; ++mi) {
-                    ldmatrix4(af[mi], a_cur + (mi * 16 + ld_r) * 64 + a_c8_swz);
-                }
-
-#pragma unroll
-                for (int i = 0; i < NT_W; ++i) {
-                    uint32_t lw[LW];
-                    exl3_sh_lane_words<K2>(my_w + i * TW, lane, lw);
-                    uint32_t b0[2], b1[2];
-                    exl3_decode_lane<K2, CB>(lw, lane, b0, b1);
+                    for (int i = 0; i < NT_W; ++i) {
+                        uint32_t lw[LW];
+                        exl3_sh_lane_words<K2>(my_w + i * TW, lane, lw);
+                        uint32_t b0[2], b1[2];
+                        exl3_decode_lane<K2, CB>(lw, lane, b0, b1);
+                        mma_f16_m16n8k16_m8(acc[i][0][0], a02[0], a02[1], b0);
+                        mma_f16_m16n8k16_m8(acc[i][1][0], a02[0], a02[1], b1);
+                    }
+                } else {
+                    uint32_t af[N_M16][4];
 #pragma unroll
                     for (int mi = 0; mi < N_M16; ++mi) {
-                        mma_f16_m16n8k16(acc[i][0][mi], af[mi], b0);
-                        mma_f16_m16n8k16(acc[i][1][mi], af[mi], b1);
+                        ldmatrix4(af[mi], a_cur + (mi * 16 + ld_r) * 64 + a_c8_swz);
+                    }
+
+#pragma unroll
+                    for (int i = 0; i < NT_W; ++i) {
+                        uint32_t lw[LW];
+                        exl3_sh_lane_words<K2>(my_w + i * TW, lane, lw);
+                        uint32_t b0[2], b1[2];
+                        exl3_decode_lane<K2, CB>(lw, lane, b0, b1);
+#pragma unroll
+                        for (int mi = 0; mi < N_M16; ++mi) {
+                            mma_f16_m16n8k16(acc[i][0][mi], af[mi], b0);
+                            mma_f16_m16n8k16(acc[i][1][mi], af[mi], b1);
+                        }
                     }
                 }
                 __syncwarp();
@@ -1349,9 +1364,10 @@ k_exl3_dense_decode_in_cta(const void* __restrict__ x_in,
         __syncthreads();
         float* red = reinterpret_cast<float*>(smem_raw);
         const bool is_last = (s == sk - 1);
+        constexpr int N_HF = (M_CAP <= 8) ? 1 : 2;
 #pragma unroll
         for (int mi = 0; mi < N_M16; ++mi) {
-            for (int hf = 0; hf < 2; ++hf) {
+            for (int hf = 0; hf < N_HF; ++hf) {
                 const int r_base = mi * 16 + hf * 8;
                 if (r_base >= m_loc) break;
                 const int r_cnt = imin(8, m_loc - r_base);
@@ -1359,10 +1375,17 @@ k_exl3_dense_decode_in_cta(const void* __restrict__ x_in,
                     float* dst_row = red + (kwarp * 8 + g) * 128 + n_col_off;
 #pragma unroll
                     for (int i = 0; i < NT_W; ++i) {
-                        dst_row[i * 16 + 2 * t]         = hf ? acc[i][0][mi][2] : acc[i][0][mi][0];
-                        dst_row[i * 16 + 2 * t + 1]     = hf ? acc[i][0][mi][3] : acc[i][0][mi][1];
-                        dst_row[i * 16 + 8 + 2 * t]     = hf ? acc[i][1][mi][2] : acc[i][1][mi][0];
-                        dst_row[i * 16 + 8 + 2 * t + 1] = hf ? acc[i][1][mi][3] : acc[i][1][mi][1];
+                        if constexpr (M_CAP <= 8) {
+                            dst_row[i * 16 + 2 * t]         = acc[i][0][0][0];
+                            dst_row[i * 16 + 2 * t + 1]     = acc[i][0][0][1];
+                            dst_row[i * 16 + 8 + 2 * t]     = acc[i][1][0][0];
+                            dst_row[i * 16 + 8 + 2 * t + 1] = acc[i][1][0][1];
+                        } else {
+                            dst_row[i * 16 + 2 * t]         = hf ? acc[i][0][mi][2] : acc[i][0][mi][0];
+                            dst_row[i * 16 + 2 * t + 1]     = hf ? acc[i][0][mi][3] : acc[i][0][mi][1];
+                            dst_row[i * 16 + 8 + 2 * t]     = hf ? acc[i][1][mi][2] : acc[i][1][mi][0];
+                            dst_row[i * 16 + 8 + 2 * t + 1] = hf ? acc[i][1][mi][3] : acc[i][1][mi][1];
+                        }
                     }
                 }
                 __syncthreads();
@@ -1453,7 +1476,28 @@ static inline int32_t dispatch_dense(const Q4Exl3DenseDesc* d, int sk, int64_t s
         }
     }
 
-    // For M>=8 on wide shapes (nb>=16 && k>=1024), AND M>16 on narrower shapes (nb>=4 && k>=512):
+    // Wave 7 Zero-split_z In-CTA Chunked Split-K for M=4..8 on wide shapes (nb>=48, K<=2048):
+    // PDL-chained 1x FWHT128 into L2 g_dense_xh + 3-CTA/SM cp.async in_cta<8> (eliminates 64x redundant FWHT + split_z!)
+    if (d->m >= 4 && d->m <= 8 && nb >= 48 && d->k <= 2048 && sk <= k_tiles) {
+        if (fused) {
+            const dim3 rgrid(static_cast<unsigned>((d->k + 511) / 512), static_cast<unsigned>((d->m + 3) / 4), 1);
+            int32_t rc = launch_kernel(k_exl3_rot_in_static, rgrid, dim3(128), 0, stream, d->flags,
+                                       d->x, static_cast<const half*>(d->suh), d->m, d->k, d->x_dtype);
+            if (rc != Q4_OK) return rc;
+        }
+        const void* x_arg = fused ? nullptr : d->x;
+        constexpr size_t red_b = 4 * 8 * 128 * sizeof(float);  // 16,384 B
+        const size_t comp8 = static_cast<size_t>(2 * 8 * 64) * sizeof(half) + w_bytes;
+        const size_t work8 = (comp8 > red_b) ? comp8 : red_b;
+        const size_t smem8 = work8 + static_cast<size_t>(8 * 128) * sizeof(float);  // 20,480 B (3 CTAs/SM!)
+        const dim3 grid(static_cast<unsigned>(nb), 1u, 1u);
+        return launch_kernel(k_exl3_dense_decode_in_cta<K2, CB, 8>, grid, dim3(256), smem8, stream, d->flags,
+                             x_arg, static_cast<const uint32_t*>(d->trellis),
+                             static_cast<const half*>(d->svh), static_cast<const half*>(d->bias), d->y,
+                             stride_k, stride_nb, d->m, d->n, d->k, sk, d->y_dtype, d->flags);
+    }
+
+    // For M>=16 on wide shapes (nb>=16 && k>=1024), AND M>16 on narrower shapes (nb>=4 && k>=512):
     // pre-rotate x ONCE into L2-resident g_dense_xh (PDL-chained, 4 rows/CTA), eliminating 16x-64x redundant FWHT128s
     // and unlocking zero-split_z in-CTA chunked Split-K kernels (strictly 0-ULP!).
     const bool use_prerot = fused && (d->m <= Q4_DENSE_XH_MAX_M) && (d->k <= Q4_DENSE_XH_MAX_K) &&
@@ -1468,7 +1512,7 @@ static inline int32_t dispatch_dense(const Q4Exl3DenseDesc* d, int sk, int64_t s
 
     // Wave 6 Zero-split_z In-CTA Chunked Split-K for M=16..256 (0-ULP [ROW0-INV], eliminates up to 25 MiB split_z!):
     //   - M_CAP=32 (2 CTAs/SM, 0 B spills for K2<=12): whenever nb * mb32 >= 48 (fills all 48 SMs, 2x less W than M_CAP=16!)
-    //   - M_CAP=16 (3 CTAs/SM, 0 B spills for all K2): when M=16..64, K<=2048, and nb * mb16 >= 48 (e.g. 2048->8192 M=16, 2048->4096 M=32, 512->2048 M=56)
+    //   - M_CAP=16 (3 CTAs/SM, 0 B spills for all K2): when M=16..64, K<=2048, and nb * mb16 >= 48
     if ((!fused || use_prerot) && d->m >= 16 && nb >= 4 && sk <= k_tiles) {
         const void* x_arg = use_prerot ? nullptr : d->x;
         constexpr size_t red_b = 4 * 8 * 128 * sizeof(float);  // 16,384 B
