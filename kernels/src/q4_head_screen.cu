@@ -1814,27 +1814,41 @@ k_head_compact_uni256(uint32_t* __restrict__ uni_count_out, int m, int nb, int m
         return inc - val + (warp ? warp_cnt[warp - 1] : 0u);
     };
 
-    const uint32_t total_cap = static_cast<uint32_t>(imin(nb, m * imax(1, max_hot)));
+    const int nb128 = nb >> 1;
+    const uint32_t total_cap = static_cast<uint32_t>(imin(nb128, m * imax(1, max_hot)));
     if (tid == 0) s_base = 0u;
     __syncthreads();
 
-    for (int b0 = 0; b0 < nb; b0 += 1024) {
-        const int b = b0 + tid;
-        uint32_t mw[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    // Deduplicate by 128-col EXL3 block pair (b128 = 0..nb128-1):
+    // When both 64-col halves (2*b128 and 2*b128+1) are active across the batch,
+    // rescore decodes and runs MMA on the 393 KB EXL3 trellis block ONCE!
+    for (int b0 = 0; b0 < nb128; b0 += 1024) {
+        const int b128 = b0 + tid;
+        uint32_t mlo[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        uint32_t mhi[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
         uint32_t any = 0u;
-        if (b < nb) {
-            const uint4 u0 = ld_v4_pdl(&g_head_uni_masks[b][0]);
-            const uint4 u1 = ld_v4_pdl(&g_head_uni_masks[b][4]);
-            mw[0] = u0.x; mw[1] = u0.y; mw[2] = u0.z; mw[3] = u0.w;
-            mw[4] = u1.x; mw[5] = u1.y; mw[6] = u1.z; mw[7] = u1.w;
-            any = (mw[0] | mw[1] | mw[2] | mw[3] | mw[4] | mw[5] | mw[6] | mw[7]) != 0u ? 1u : 0u;
+        if (b128 < nb128) {
+            const int b_lo = b128 * 2;
+            const uint4 lo0 = ld_v4_pdl(&g_head_uni_masks[b_lo][0]);
+            const uint4 lo1 = ld_v4_pdl(&g_head_uni_masks[b_lo][4]);
+            const uint4 hi0 = ld_v4_pdl(&g_head_uni_masks[b_lo + 1][0]);
+            const uint4 hi1 = ld_v4_pdl(&g_head_uni_masks[b_lo + 1][4]);
+            mlo[0] = lo0.x; mlo[1] = lo0.y; mlo[2] = lo0.z; mlo[3] = lo0.w;
+            mlo[4] = lo1.x; mlo[5] = lo1.y; mlo[6] = lo1.z; mlo[7] = lo1.w;
+            mhi[0] = hi0.x; mhi[1] = hi0.y; mhi[2] = hi0.z; mhi[3] = hi0.w;
+            mhi[4] = hi1.x; mhi[5] = hi1.y; mhi[6] = hi1.z; mhi[7] = hi1.w;
+            const uint32_t u = (mlo[0] | mlo[1] | mlo[2] | mlo[3] | mlo[4] | mlo[5] | mlo[6] | mlo[7]) |
+                               (mhi[0] | mhi[1] | mhi[2] | mhi[3] | mhi[4] | mhi[5] | mhi[6] | mhi[7]);
+            any = (u != 0u) ? 1u : 0u;
         }
         const uint32_t off = reduce_sum_1024(any);
         const uint32_t pos = s_base + off;
         if (any && pos < total_cap) {
-            g_head_uni_blks[pos] = static_cast<uint32_t>(b);
-            *reinterpret_cast<uint4*>(&g_head_uni_packed[pos][0]) = make_uint4(mw[0], mw[1], mw[2], mw[3]);
-            *reinterpret_cast<uint4*>(&g_head_uni_packed[pos][4]) = make_uint4(mw[4], mw[5], mw[6], mw[7]);
+            g_head_uni_blks[pos] = static_cast<uint32_t>(b128);
+            *reinterpret_cast<uint4*>(&g_head_uni_packed[2 * pos + 0][0]) = make_uint4(mlo[0], mlo[1], mlo[2], mlo[3]);
+            *reinterpret_cast<uint4*>(&g_head_uni_packed[2 * pos + 0][4]) = make_uint4(mlo[4], mlo[5], mlo[6], mlo[7]);
+            *reinterpret_cast<uint4*>(&g_head_uni_packed[2 * pos + 1][0]) = make_uint4(mhi[0], mhi[1], mhi[2], mhi[3]);
+            *reinterpret_cast<uint4*>(&g_head_uni_packed[2 * pos + 1][4]) = make_uint4(mhi[4], mhi[5], mhi[6], mhi[7]);
         }
         __syncthreads();
         if (tid == 0) s_base += warp_cnt[31];
@@ -1876,9 +1890,7 @@ k_head_rescore_exl3_exact_wide(const half* __restrict__ xh_in,
     constexpr int V4_PER_LANE = STEP_W / 128;      // 4 uint4/lane (100% coalesced!)
     constexpr int XH_STRIDE = 136;                 // 128 + 8 half -> 0 bank conflicts!
 
-    const uint32_t blk64 = ld_u32_pdl(&g_head_uni_blks[blockIdx.x]);
-    const uint32_t nb128 = blk64 >> 1;
-    const int half64     = static_cast<int>(blk64 & 1u);
+    const uint32_t nb128 = ld_u32_pdl(&g_head_uni_blks[blockIdx.x]);
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1899,18 +1911,26 @@ k_head_rescore_exl3_exact_wide(const half* __restrict__ xh_in,
     float*    red  = reinterpret_cast<float*>(smem);
 
     __shared__ int active_rows[Q4_HEAD_MAX_M];
+    __shared__ uint8_t active_halves[Q4_HEAD_MAX_M];
     __shared__ int n_total_s;
     if (tid == 0) {
-        const uint4 m0 = ld_v4_pdl(&g_head_uni_packed[blockIdx.x][0]);
-        const uint4 m1 = ld_v4_pdl(&g_head_uni_packed[blockIdx.x][4]);
-        const uint32_t mw[8] = {m0.x, m0.y, m0.z, m0.w, m1.x, m1.y, m1.z, m1.w};
+        const uint4 lo0 = ld_v4_pdl(&g_head_uni_packed[2 * blockIdx.x + 0][0]);
+        const uint4 lo1 = ld_v4_pdl(&g_head_uni_packed[2 * blockIdx.x + 0][4]);
+        const uint4 hi0 = ld_v4_pdl(&g_head_uni_packed[2 * blockIdx.x + 1][0]);
+        const uint4 hi1 = ld_v4_pdl(&g_head_uni_packed[2 * blockIdx.x + 1][4]);
+        const uint32_t mlo[8] = {lo0.x, lo0.y, lo0.z, lo0.w, lo1.x, lo1.y, lo1.z, lo1.w};
+        const uint32_t mhi[8] = {hi0.x, hi0.y, hi0.z, hi0.w, hi1.x, hi1.y, hi1.z, hi1.w};
         int n = 0;
         for (int w = 0; w < 8; ++w) {
-            uint32_t msk = mw[w];
+            uint32_t msk = mlo[w] | mhi[w];
             while (msk) {
                 const int bit = __ffs(static_cast<int>(msk)) - 1;
                 const int r = (w << 5) + bit;
-                if (r < m) active_rows[n++] = r;
+                if (r < m) {
+                    active_rows[n]   = r;
+                    active_halves[n] = static_cast<uint8_t>(((mlo[w] >> bit) & 1u) | (((mhi[w] >> bit) & 1u) << 1));
+                    ++n;
+                }
                 msk &= (msk - 1u);
             }
         }
@@ -2033,7 +2053,8 @@ k_head_rescore_exl3_exact_wide(const half* __restrict__ xh_in,
 #pragma unroll
                 for (int j = 0; j < 4; ++j) fv[j] = fv[j] * HAD_SCALE * sv[j];
 
-                const int in_half = ((4 * lane) >= half64 * 64) && ((4 * lane) < (half64 + 1) * 64);
+                const uint8_t hmask = active_halves[base_r + rl];
+                const int in_half = (lane < 16) ? (hmask & 1) : ((hmask >> 1) & 1);
                 if (write_logits && in_half) {
                     store4_typed(logits_out, Q4_DTYPE_BF16, static_cast<size_t>(row) * v + col0 + 4 * lane, fv);
                 }
@@ -2136,7 +2157,7 @@ int32_t q4_head_screen_and_rescore(const Q4HeadScreenDesc* d, Q4Stream stream) {
     const int max_hot = d->max_hot > 0 ? d->max_hot : 64;
     const int min_hot = d->min_hot > 0 ? d->min_hot : 16;
     const bool use_bn128_fast = (d->m >= 2) && (d->m <= Q4_HEAD_MAX_M) && (d->k <= Q4_HEAD_MAX_K) && (nb <= Q4_HEAD_MAX_NB);
-    const bool use_wide_rescore = use_bn128_fast && (d->m > 32);
+    const bool use_wide_rescore = use_bn128_fast;
 
     int32_t rc = Q4_OK;
     if (use_bn128_fast) {
@@ -2257,7 +2278,8 @@ int32_t q4_head_screen_and_rescore(const Q4HeadScreenDesc* d, Q4Stream stream) {
                            static_cast<uint32_t*>(d->uni_count), d->m, nb, max_hot);
         if (rc != Q4_OK) return rc;
 
-        const int rescore_grid = (d->m * max_hot < nb) ? (d->m * max_hot) : nb;
+        const int nb128 = nb >> 1;
+        const int rescore_grid = (d->m * max_hot < nb128) ? (d->m * max_hot) : nb128;
         return launch_kernel(k_head_rescore_exl3_exact_wide, dim3(static_cast<unsigned>(rescore_grid)), dim3(128),
                              smem_rescore, stream, d->flags,
                              static_cast<const half*>(d->xh),
