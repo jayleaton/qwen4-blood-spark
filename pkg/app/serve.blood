@@ -125,19 +125,44 @@ priv layer LiveTargetAndDrafter(
         if n_out == 0u64 { return }
         let res = std.sync.Shared.with_mutex<EngineBundle, Result<Vec<u32>, model.Error>>(bundle, |mut b: EngineBundle| -> Result<Vec<u32>, model.Error> {
             let tmp: Vec<u32> = Vec.filled(n_out, 0u32)
-            let r = try b.engine.prefill_batch_slots(slot_ids, tok_offsets, tok_counts, tokens, mut tmp.items.slice_mut(0u64, n_out))
-            match r {
-                .Ok(_) => {
-                    // Immediately absorb all N slots' disjoint prefill taps into their DFlash2 K/V rings
-                    // so subsequent prefill batches can never overwrite unabsorbed taps!
-                    let ab = try b.drafter.absorb_pending_taps_batch(mut b.engine, slot_ids)
-                    match ab {
-                        .Ok(_) => Result.Ok(move tmp),
-                        .Err(e) => Result.Err(move e),
+            // Keep short-prompt (<= 256 tok) concurrent prefill sub-batches <= 256 rows so they stay on the
+            // 0-ULP [ROW0-INV] exact EXL3/HC/MoE path matching single-request plain prefill regardless of arrival timing.
+            let start: u64 = 0u64
+            while start < n_out {
+                let end: u64 = start + 1u64
+                if tok_counts[start] <= 256u32 {
+                    let sub_m: u32 = tok_counts[start]
+                    while end < n_out && tok_counts[end] <= 256u32 && sub_m + tok_counts[end] <= 256u32 {
+                        sub_m += tok_counts[end]
+                        end += 1u64
+                    }
+                } else {
+                    while end < n_out && tok_counts[end] > 256u32 {
+                        end += 1u64
                     }
                 }
-                .Err(e) => Result.Err(move e),
+                let r = try b.engine.prefill_batch_slots(
+                    slot_ids[start..end],
+                    tok_offsets[start..end],
+                    tok_counts[start..end],
+                    tokens,
+                    mut tmp.items.slice_mut(start, end),
+                )
+                match r {
+                    .Ok(_) => {
+                        // Immediately absorb this sub-batch's disjoint prefill taps into their DFlash2 K/V rings
+                        // so subsequent sub-batches can never overwrite unabsorbed taps!
+                        let ab = try b.drafter.absorb_pending_taps_batch(mut b.engine, slot_ids[start..end])
+                        match ab {
+                            .Ok(_) => {}
+                            .Err(e) => return Result.Err(move e),
+                        }
+                    }
+                    .Err(e) => return Result.Err(move e),
+                }
+                start = end
             }
+            Result.Ok(move tmp)
         })
         match res {
             .Ok(tmp) => {

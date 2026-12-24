@@ -3277,7 +3277,7 @@ int32_t q4_cuda_k_exl3_prefill_linear(uint64_t stream, const q4_exl3_mat_t *w, u
         (w->n & 127u) == 0u && (w->k & 127u) == 0u) {
         return call_p10_dense_prefill(stream, w, x_bf16, y_bf16, m, flags);
     }
-    if (m >= 64u && use_exact_prefill_linear(w) && w->bpw == 6u && (w->n & 127u) == 0u && (w->k & 127u) == 0u && g_glue.exl3_prefill_tc_k12) {
+    if (m > 256u && use_exact_prefill_linear(w) && w->bpw == 6u && (w->n & 127u) == 0u && (w->k & 127u) == 0u && g_glue.exl3_prefill_tc_k12) {
         uint64_t xh_bytes = ((uint64_t)m * (uint64_t)w->k * 2u + 255u) & ~255ull;
         uint64_t ws_xh = (xh_bytes <= mxfp8_ws_bytes) ? mxfp8_ws : ensure_prefill_ws(xh_bytes);
         if (ws_xh != 0) {
@@ -3296,7 +3296,7 @@ int32_t q4_cuda_k_exl3_prefill_linear(uint64_t stream, const q4_exl3_mat_t *w, u
             return rc;
         }
     }
-    if (m < 256u || use_exact_prefill_linear(w) || !g_kern.exl3_dequant_to_mxfp8 || !g_kern.mxfp8_quantize || !g_kern.mxfp8_gemm_prefill) {
+    if (m <= 256u || use_exact_prefill_linear(w) || !g_kern.exl3_dequant_to_mxfp8 || !g_kern.mxfp8_quantize || !g_kern.mxfp8_gemm_prefill) {
         return q4_cuda_k_exl3_dense_decode_typed(stream, w, x_bf16, y_bf16, split_z, counters, m, 1, flags);
     }
     uint64_t n_tiles = ((uint64_t)w->n + 63u) / 64u;
