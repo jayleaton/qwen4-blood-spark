@@ -205,11 +205,32 @@ __device__ __forceinline__ void st_cs_u4(void* p, uint4 v) {
                  :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
 
+__device__ __forceinline__ void store4_f16_cs(half* dst, size_t idx, const float v[4]) {
+    const half2 h0 = __floats2half2_rn(v[0], v[1]);
+    const half2 h1 = __floats2half2_rn(v[2], v[3]);
+    uint2 u;
+    u.x = *reinterpret_cast<const uint32_t*>(&h0);
+    u.y = *reinterpret_cast<const uint32_t*>(&h1);
+    st_cs_u2(dst + idx, u);
+}
+
 __device__ __forceinline__ void red_add_f32(float* p, float v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("red.global.add.f32 [%0], %1;\n" :: "l"(p), "f"(v) : "memory");
 #else
     atomicAdd(p, v);
+#endif
+}
+
+__device__ __forceinline__ void red_add_f32x4(float* p, float v0, float v1, float v2, float v3) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("red.global.add.v4.f32 [%0], {%1,%2,%3,%4};\n"
+                 :: "l"(p), "f"(v0), "f"(v1), "f"(v2), "f"(v3) : "memory");
+#else
+    atomicAdd(p + 0, v0);
+    atomicAdd(p + 1, v1);
+    atomicAdd(p + 2, v2);
+    atomicAdd(p + 3, v3);
 #endif
 }
 
@@ -357,6 +378,24 @@ __device__ __forceinline__ void load4_typed_pdl(const void* p, int dtype, size_t
         v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
     } else {
         const uint2 u = ld_v2_pdl(static_cast<const half*>(p) + idx);
+        const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+        const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
+    }
+}
+
+__device__ __forceinline__ void load4_typed_evict_pdl(const void* p, int dtype, size_t idx, float (&v)[4], uint64_t pol) {
+    if (dtype == Q4_DTYPE_F32) {
+        const uint4 u = ld_v4_evict_pdl(static_cast<const float*>(p) + idx, pol);
+        v[0] = __uint_as_float(u.x); v[1] = __uint_as_float(u.y);
+        v[2] = __uint_as_float(u.z); v[3] = __uint_as_float(u.w);
+    } else if (dtype == Q4_DTYPE_BF16) {
+        const uint2 u = ld_v2_evict_pdl(static_cast<const __nv_bfloat16*>(p) + idx, pol);
+        const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+        const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+        v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
+    } else {
+        const uint2 u = ld_v2_evict_pdl(static_cast<const half*>(p) + idx, pol);
         const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
         const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
         v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
