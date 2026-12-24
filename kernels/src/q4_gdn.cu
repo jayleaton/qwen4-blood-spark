@@ -2280,10 +2280,10 @@ static int32_t dispatch_gdn_decode_pass1(const Q4GdnDecodeDesc* d, Q4Stream stre
                              static_cast<__nv_bfloat16*>(d->y),
                              d->ab_dtype, d->eps, d->flags);
     }
-    // Hybrid Wave-4 Decode/ReplaySSM Dispatch:
-    //   - M=1..4 (all) & M=5..8 (F32): single-launch k_gdn_decode_ssm_fused_m (192 CTAs = 4 CTAs/SM, 1 launch!)
-    //   - Larger M: high-occupancy 3-launch k_gdn_decode_prep -> k_gdn_decode_ssm (8 CTAs/SM) -> k_gdn_rmsnorm_gate!
-    const bool use_fused_m = (d->m <= 4) || (SSM_FMT == GDN_SSM_F32 && d->m <= 8);
+    // Hybrid Wave-7 Decode/ReplaySSM Dispatch:
+    //   - M=1..8 (all formats): single-launch k_gdn_decode_ssm_fused_m (192 CTAs = 4 CTAs/SM, 1 launch!)
+    //   - M=9..16: high-occupancy 3-launch k_gdn_decode_prep -> k_gdn_decode_ssm (8 CTAs/SM) -> k_gdn_rmsnorm_gate!
+    const bool use_fused_m = (d->m <= 8);
     if (use_fused_m) {
         fused_done = true;
         const bool use_sigmoid = (d->flags & Q4_FLAG_GDN_SIGMOID_GATE) != 0u;
@@ -2336,7 +2336,7 @@ static int32_t dispatch_gdn_wy_k2(const Q4GdnWyPrefillDesc* d,
                                   const float* lg_buf, const float* b_buf,
                                   __nv_bfloat16* y_slab, int t_off, int t_slab, Q4Stream stream) {
     const dim3 grid2(4, Q4_GDN_NV, 1);  // 128 CTAs (3 CTAs/SM = 12 active warps/SM, 1 wave!)
-    constexpr size_t smem_k2 = 27648;   // 27,648 B dynamic + 3,200 B static = 30,848 B -> 3 CTAs/SM!
+    constexpr size_t smem_k2 = 27648;   // 27,648 B dynamic + 4,224 B static = 31,872 B -> exact 3 CTAs/SM!
     return launch_kernel(k_gdn_wy_k2_c32<SSM_FMT>, grid2, dim3(128), smem_k2, stream, d->flags,
                          static_cast<const __nv_bfloat16*>(d->qkv),
                          static_cast<const __nv_bfloat16*>(d->conv_w),
@@ -2403,7 +2403,7 @@ int32_t q4_gdn_wy_prefill(const Q4GdnWyPrefillDesc* d, Q4Stream stream) {
     const bool fused_mx8   = (d->flags & Q4_FLAG_FUSED_MXFP8_OUT) && d->suh_o && d->mx_fp8 && d->mx_sc;
     const bool use_sigmoid = (d->flags & Q4_FLAG_GDN_SIGMOID_GATE) != 0u;
 
-    // L2-resident slab sizing: T_SLAB=512 keeps all intermediates in 10.1 MiB << 24 MiB GB10 L2.
+    // L2-resident slab sizing: T_SLAB=512 keeps all intermediates inside 24 MiB L2 with zero tail slab at T=2048/8192!
     const int T_SLAB = (fused_mx8 && d->t < 1024) ? 256 : 512;
     const size_t max_slab = static_cast<size_t>((d->t < T_SLAB) ? d->t : T_SLAB);
     const size_t max_chunks = (max_slab + 31) / 32;
