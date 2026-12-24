@@ -2478,7 +2478,8 @@ k_head_rescore_exl3_exact_wide(const half* __restrict__ xh_in,
                                int m, int v, int k, uint32_t flags) {
     pdl_wait();
     const uint32_t ucnt = ld_u32_pdl(&g_head_uni_cnt);
-    if (blockIdx.x >= ucnt) return;
+    const uint32_t uni_idx = static_cast<uint32_t>(blockIdx.y);
+    if (uni_idx >= ucnt) return;
 
     constexpr int K2 = 16, CB = Q4_CB_MUL1;
     constexpr int TW = exl3_tile_words<K2>();      // 64
@@ -2488,7 +2489,7 @@ k_head_rescore_exl3_exact_wide(const half* __restrict__ xh_in,
     constexpr int BATCH_M = M_GRPS * 16;           // 16 or 32 rows per trellis read!
     constexpr int XH_STRIDE = 136;                 // 128 + 8 half -> 0 bank conflicts!
 
-    const uint32_t nb128 = ld_u32_pdl(&g_head_uni_blks[blockIdx.x]);
+    const uint32_t nb128 = ld_u32_pdl(&g_head_uni_blks[uni_idx]);
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -2516,10 +2517,10 @@ k_head_rescore_exl3_exact_wide(const half* __restrict__ xh_in,
     __shared__ uint8_t active_halves[Q4_HEAD_MAX_M];
     __shared__ int n_total_s;
     if (tid == 0) {
-        const uint4 lo0 = ld_v4_pdl(&g_head_uni_packed[2 * blockIdx.x + 0][0]);
-        const uint4 lo1 = ld_v4_pdl(&g_head_uni_packed[2 * blockIdx.x + 0][4]);
-        const uint4 hi0 = ld_v4_pdl(&g_head_uni_packed[2 * blockIdx.x + 1][0]);
-        const uint4 hi1 = ld_v4_pdl(&g_head_uni_packed[2 * blockIdx.x + 1][4]);
+        const uint4 lo0 = ld_v4_pdl(&g_head_uni_packed[2 * uni_idx + 0][0]);
+        const uint4 lo1 = ld_v4_pdl(&g_head_uni_packed[2 * uni_idx + 0][4]);
+        const uint4 hi0 = ld_v4_pdl(&g_head_uni_packed[2 * uni_idx + 1][0]);
+        const uint4 hi1 = ld_v4_pdl(&g_head_uni_packed[2 * uni_idx + 1][4]);
         const uint32_t mlo[8] = {lo0.x, lo0.y, lo0.z, lo0.w, lo1.x, lo1.y, lo1.z, lo1.w};
         const uint32_t mhi[8] = {hi0.x, hi0.y, hi0.z, hi0.w, hi1.x, hi1.y, hi1.z, hi1.w};
         int n = 0;
@@ -2545,13 +2546,19 @@ k_head_rescore_exl3_exact_wide(const half* __restrict__ xh_in,
     const int col0 = static_cast<int>(nb128) * 128;
     const bool write_logits = (flags & Q4_FLAG_LOGITS_FULL) && (logits_out != nullptr);
 
-    float sv[4];
-    load4_typed(svh, Q4_DTYPE_F16, col0 + 4 * lane, sv);
+    const int base_start = static_cast<int>(blockIdx.x) * BATCH_M;
+    const int batch_step = static_cast<int>(gridDim.x) * BATCH_M;
+    const bool has_work = (base_start < n_total);
 
-    for (int base_r = 0; base_r < n_total; base_r += BATCH_M) {
+    float sv[4];
+    if (has_work) {
+        load4_typed(svh, Q4_DTYPE_F16, col0 + 4 * lane, sv);
+    }
+
+    for (int base_r = base_start; base_r < n_total; base_r += batch_step) {
         const int n_act = imin(BATCH_M, n_total - base_r);
         const bool mg_active = (mg * 16 < n_act);
-        const bool evict_w = ((flags & Q4_FLAG_EVICT_FIRST) != 0) && (base_r + BATCH_M >= n_total);
+        const bool evict_w = ((flags & Q4_FLAG_EVICT_FIRST) != 0) && (gridDim.x == 1u) && (base_r + BATCH_M >= n_total);
 
         float acc[8][2][4];
 #pragma unroll
@@ -2708,11 +2715,13 @@ k_head_rescore_exl3_exact_wide(const half* __restrict__ xh_in,
     }
 
     __shared__ int is_last_rescore;
-    __threadfence();
+    if (has_work) {
+        __threadfence();
+    }
     __syncthreads();
     if (tid == 0) {
         const uint32_t arr = atomicAdd(&g_rescore_done, 1u) + 1u;
-        is_last_rescore = (arr == ucnt) ? 1 : 0;
+        is_last_rescore = (arr == ucnt * static_cast<uint32_t>(gridDim.x)) ? 1 : 0;
         if (is_last_rescore) g_rescore_done = 0u;
     }
     __syncthreads();
@@ -2961,7 +2970,8 @@ int32_t q4_head_screen_and_rescore(const Q4HeadScreenDesc* d, Q4Stream stream) {
         const int rescore_grid = (d->m * max_hot < nb128) ? (d->m * max_hot) : nb128;
         if (d->m > 16) {
             constexpr size_t smem_rescore_2mg = 4 * 512 * sizeof(uint32_t) + 32 * 136 * sizeof(half);  // 16,896 B (2 CTAs/SM!)
-            return launch_kernel(k_head_rescore_exl3_exact_wide<2>, dim3(static_cast<unsigned>(rescore_grid)), dim3(256),
+            const unsigned n_batches = static_cast<unsigned>((d->m + 31) / 32);
+            return launch_kernel(k_head_rescore_exl3_exact_wide<2>, dim3(n_batches, static_cast<unsigned>(rescore_grid)), dim3(256),
                                  smem_rescore_2mg, stream, d->flags,
                                  static_cast<const half*>(d->xh),
                                  static_cast<const uint32_t*>(d->exl3_trellis),
@@ -2970,7 +2980,7 @@ int32_t q4_head_screen_and_rescore(const Q4HeadScreenDesc* d, Q4Stream stream) {
                                  static_cast<int32_t*>(d->out_tokens), static_cast<float*>(d->out_scores),
                                  d->m, d->v, d->k, d->flags);
         }
-        return launch_kernel(k_head_rescore_exl3_exact_wide<1>, dim3(static_cast<unsigned>(rescore_grid)), dim3(128),
+        return launch_kernel(k_head_rescore_exl3_exact_wide<1>, dim3(1u, static_cast<unsigned>(rescore_grid)), dim3(128),
                              smem_rescore_wide, stream, d->flags,
                              static_cast<const half*>(d->xh),
                              static_cast<const uint32_t*>(d->exl3_trellis),
