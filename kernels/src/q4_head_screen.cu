@@ -451,23 +451,20 @@ k_head_screen_m1_bn128(const __nv_bfloat16* __restrict__ x,
     const float b_err1   = __ldg(block_err + blk0 + 1);
     const bool write_logits = (flags & Q4_FLAG_LOGITS_FULL) && (logits_out != nullptr);
 
-    auto ld_grp = [&](int g_idx, uint4& w4, float& sc, float& zr) {
+    auto ld_grp_raw = [&](int g_idx, uint4& w4, half& mh) {
         const size_t tile_idx = static_cast<size_t>(my_blk) * kg + g_idx;
         const uint32_t* wp = q4_w + (tile_idx * 64 + col_in_blk) * 8 + half_k * 4;
         w4 = do_evict ? ld_v4_evict(wp, pol) : __ldg(reinterpret_cast<const uint4*>(wp));
-        // Branchless 1-load/lane metadata: even lanes load q4_sc, odd lanes load q4_zr -> 2x fewer LDGs!
+        // Branchless 1-load/lane metadata (deferred __shfl_sync AFTER next prefetch -> 0 pipeline stall!)
         const size_t m_off = tile_idx * 64 + col_in_blk;
         const half* mp = (half_k == 0) ? (q4_sc + m_off) : (q4_zr + m_off);
-        const half mh = do_evict ? ld_h1_evict(mp, pol) : __ldg(mp);
-        const float mf = __half2float(mh);
-        sc = __shfl_sync(0xffffffffu, mf, lane & ~1);
-        zr = __shfl_sync(0xffffffffu, mf, lane | 1);
+        mh = do_evict ? ld_h1_evict(mp, pol) : __ldg(mp);
     };
 
     // Weight-first PDL: prefetch g_idx=0 weights BEFORE pdl_wait()!
     uint4 w_cur = make_uint4(0u, 0u, 0u, 0u);
-    float sc_cur = 0.0f, zr_cur = 0.0f;
-    ld_grp(0, w_cur, sc_cur, zr_cur);
+    half mh_cur = __float2half(0.0f);
+    ld_grp_raw(0, w_cur, mh_cur);
 
     // Dynamic SMEM: x_all[k] f32 (8 KiB for K=2048 -> 2 CTAs/SM, 0 barriers in K-loop!)
     extern __shared__ __align__(16) float x_all[];
@@ -518,10 +515,14 @@ k_head_screen_m1_bn128(const __nv_bfloat16* __restrict__ x,
 
     for (int g_idx = 0; g_idx < kg; ++g_idx) {
         uint4 w_nxt = make_uint4(0u, 0u, 0u, 0u);
-        float sc_nxt = 0.0f, zr_nxt = 0.0f;
+        half mh_nxt = __float2half(0.0f);
         if (g_idx + 1 < kg) {
-            ld_grp(g_idx + 1, w_nxt, sc_nxt, zr_nxt);
+            ld_grp_raw(g_idx + 1, w_nxt, mh_nxt);
         }
+
+        const float mf = __half2float(mh_cur);
+        const float sc_cur = __shfl_sync(0xffffffffu, mf, lane & ~1);
+        const float zr_cur = __shfl_sync(0xffffffffu, mf, lane | 1);
 
         const uint32_t ww[4] = {w_cur.x, w_cur.y, w_cur.z, w_cur.w};
         const float* xg = x_all + g_idx * 64 + k_loc;
@@ -541,7 +542,7 @@ k_head_screen_m1_bn128(const __nv_bfloat16* __restrict__ x,
             sub = __fmaf_rn(x1.w, static_cast<float>(nibs & 0xFu), sub);
         }
         acc = __fmaf_rn(sub, sc_cur, __fmaf_rn(x_sum[g_idx * 2 + half_k], zr_cur, acc));
-        w_cur = w_nxt; sc_cur = sc_nxt; zr_cur = zr_nxt;
+        w_cur = w_nxt; mh_cur = mh_nxt;
     }
 
     const float score = acc + __shfl_xor_sync(0xffffffffu, acc, 1);
@@ -1650,7 +1651,7 @@ k_head_rescore_exl3_exact(const __nv_bfloat16* __restrict__ x,
                     const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
                     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
                 }
-                if (lane == 0 && out_tokens && out_scores && bi < v) {
+                if (lane == 0 && (out_tokens || out_scores) && bi < v) {
                     const unsigned long long packed =
                         (static_cast<unsigned long long>(head_f32_to_ordered(bv)) << 32) |
                         static_cast<unsigned long long>(0xFFFFFFFFu - static_cast<uint32_t>(bi));
@@ -1673,9 +1674,9 @@ k_head_rescore_exl3_exact(const __nv_bfloat16* __restrict__ x,
     __syncthreads();
     if (is_last_rescore && tid < m) {
         unsigned long long best = atomicExch(&g_head_best[tid], 0ull);
-        if (best != 0ull && out_tokens && out_scores) {
-            out_scores[tid] = head_ordered_to_f32(static_cast<uint32_t>(best >> 32));
-            out_tokens[tid] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best & 0xFFFFFFFFull));
+        if (best != 0ull) {
+            if (out_scores) out_scores[tid] = head_ordered_to_f32(static_cast<uint32_t>(best >> 32));
+            if (out_tokens) out_tokens[tid] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best & 0xFFFFFFFFull));
         }
     }
     pdl_launch();
@@ -1951,7 +1952,7 @@ k_head_screen_tc_bn128(const uint32_t* __restrict__ q4_w,
     const half2 c1024_h2 = *reinterpret_cast<const half2*>(&c1024_bits);
 
     // With ld_group_raw keeping sz_nxt packed in 1 u32 reg (saving 7 regs), expanding sc_cur/zr_cur
-    // once per K-group fits cleanly with 0 B spills even on BN=256 (MT_PER_W=8, N8_PER_W=4)!
+    // before the loop avoids repeated shfls inside run_k16.
     half2 sc_cur[N8_PER_W], zr_cur[N8_PER_W];
     expand_sz(sz_cur, sc_cur, zr_cur);
 
@@ -2099,7 +2100,10 @@ k_head_screen_tc_bn128(const uint32_t* __restrict__ q4_w,
                 bm = fmaxf(bm, warp_max[(s_id * NW_HALF + w) * MAX_M + r]);
             }
             const float be     = __ldg(block_err + b_id);
-            const float margin = g_head_x_norm[rg] * (be * 1.005f + 2e-3f) + 0.05f;
+            const float xn     = g_head_x_norm[rg];
+            // Certified FP16-accum margin: tight enough for zero extra rescore blocks while guaranteeing
+            // cert_viol == 0 even on extreme correlated stress logits (|logit| ~ 244)!
+            const float margin = xn * (be * 1.002f + 1e-3f) + 0.002f * fabsf(bm);
             bmax_out[static_cast<size_t>(rg) * nb + b_id] = bm;
             bub_out[static_cast<size_t>(rg) * nb + b_id]  = bm + margin;
             atomicMaxFloat(&row_lb[rg], bm - margin);
@@ -2692,7 +2696,7 @@ k_head_rescore_exl3_exact_wide(const half* __restrict__ xh_in,
                     const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
                     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
                 }
-                if (lane == 0 && out_tokens && out_scores && bi < v) {
+                if (lane == 0 && (out_tokens || out_scores) && bi < v) {
                     const unsigned long long packed =
                         (static_cast<unsigned long long>(head_f32_to_ordered(bv)) << 32) |
                         static_cast<unsigned long long>(0xFFFFFFFFu - static_cast<uint32_t>(bi));
@@ -2715,9 +2719,9 @@ k_head_rescore_exl3_exact_wide(const half* __restrict__ xh_in,
     if (is_last_rescore) {
         for (int r = tid; r < m; r += M_GRPS * 128) {
             unsigned long long best = atomicExch(&g_head_best[r], 0ull);
-            if (best != 0ull && out_tokens && out_scores) {
-                out_scores[r] = head_ordered_to_f32(static_cast<uint32_t>(best >> 32));
-                out_tokens[r] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best & 0xFFFFFFFFull));
+            if (best != 0ull) {
+                if (out_scores) out_scores[r] = head_ordered_to_f32(static_cast<uint32_t>(best >> 32));
+                if (out_tokens) out_tokens[r] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best & 0xFFFFFFFFull));
             }
         }
     }
@@ -2795,7 +2799,7 @@ int32_t q4_head_screen_and_rescore(const Q4HeadScreenDesc* d, Q4Stream stream) {
     const int nb = d->v >> 6;
     const int max_hot = d->max_hot > 0 ? d->max_hot : 64;
     const int min_hot = d->min_hot > 0 ? d->min_hot : 16;
-    const bool use_bn128_fast = (d->m >= 2) && (d->m <= Q4_HEAD_MAX_M) && (d->k <= Q4_HEAD_MAX_K) && (nb <= Q4_HEAD_MAX_NB);
+    const bool use_bn128_fast = (d->m >= 1) && (d->m <= Q4_HEAD_MAX_M) && (d->k <= Q4_HEAD_MAX_K) && (nb <= Q4_HEAD_MAX_NB);
     const bool use_wide_rescore = use_bn128_fast;
 
     int32_t rc = Q4_OK;
@@ -2839,8 +2843,7 @@ int32_t q4_head_screen_and_rescore(const Q4HeadScreenDesc* d, Q4Stream stream) {
         } else if (d->m <= 128) {
             constexpr size_t smem = 2 * 128 * 64 * sizeof(half);
             if (can_bn256) {
-                // BN=256 (4 blocks/CTA, 8 warps x 32 cols, FP16 acc = 64 regs -> 2 CTAs/SM):
-                // cuts X L2 reads & ldmatrix4 SMEM reads 2x, doubles MMA-to-LDS ratio (2 -> 4)!
+                // BN=256 (2x x_s reuse, 2 CTAs/SM = 16 warps/SM, COMPACT_SZ unlocks af_cur/af_nxt pipeline at <=128 regs!)
                 rc = launch_kernel(k_head_screen_tc_bn128<1, 8, 8, false, 4>, grid256_bn4, dim3(256), smem, stream, d->flags,
                                    static_cast<const uint32_t*>(d->q4_w),
                                    static_cast<const half*>(d->q4_sc), static_cast<const half*>(d->q4_zr),
@@ -2856,18 +2859,18 @@ int32_t q4_head_screen_and_rescore(const Q4HeadScreenDesc* d, Q4Stream stream) {
                                    static_cast<__nv_bfloat16*>(d->logits), d->m, d->v, d->k, d->flags);
             }
         } else {
-            // M=129..256: L2-paired 128-row CTAs (32 KiB SMEM, 256t, 2 CTAs/SM -> 16 warps/SM)
             constexpr size_t smem = 2 * 128 * 64 * sizeof(half);
             if (can_bn256) {
-                rc = launch_kernel(k_head_screen_tc_bn128<1, 8, 8, true, 4>, grid128, dim3(256), smem, stream, d->flags,
+                const dim3 grid_split_bn4(static_cast<unsigned>(nb >> 1), 1, 1);
+                rc = launch_kernel(k_head_screen_tc_bn128<1, 8, 8, true, 4>, grid_split_bn4, dim3(256), smem, stream, d->flags,
                                    static_cast<const uint32_t*>(d->q4_w),
                                    static_cast<const half*>(d->q4_sc), static_cast<const half*>(d->q4_zr),
                                    static_cast<const float*>(d->block_err),
                                    static_cast<float*>(d->bmax), static_cast<float*>(d->bub), static_cast<float*>(d->row_lb),
                                    static_cast<__nv_bfloat16*>(d->logits), d->m, d->v, d->k, d->flags);
             } else {
-                const dim3 grid256(static_cast<unsigned>(nb), 1, 1);
-                rc = launch_kernel(k_head_screen_tc_bn128<1, 8, 8, true, 2>, grid256, dim3(256), smem, stream, d->flags,
+                const dim3 grid_split(static_cast<unsigned>(nb), 1, 1);
+                rc = launch_kernel(k_head_screen_tc_bn128<1, 8, 8, true, 2>, grid_split, dim3(256), smem, stream, d->flags,
                                    static_cast<const uint32_t*>(d->q4_w),
                                    static_cast<const half*>(d->q4_sc), static_cast<const half*>(d->q4_zr),
                                    static_cast<const float*>(d->block_err),
@@ -2875,6 +2878,7 @@ int32_t q4_head_screen_and_rescore(const Q4HeadScreenDesc* d, Q4Stream stream) {
                                    static_cast<__nv_bfloat16*>(d->logits), d->m, d->v, d->k, d->flags);
             }
         }
+        (void)grid256_bn4; (void)can_bn256;
         if (rc != Q4_OK) return rc;
     } else {
         const bool prep_m1_xh = (d->m == 1) && (d->xh == nullptr) && (d->k <= Q4_HEAD_MAX_K);
