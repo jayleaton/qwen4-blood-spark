@@ -2328,9 +2328,9 @@ int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_
         return rc;
     }
 
-    // 0a. High-M batched verify (M = 97..256), deterministic distinct-batch prefill (FLAG_DET_PREFILL),
-    //     or exact FP16-TC HC Up fallback when Q4_HC_UP_MXFP8=0, reusing cached rinv!
-    //     For M = 64..96 (default hc_up_mix_max_m = 96), fall through to k_hc_gated_up_mix_tc.
+    // 0a. Exact 0-ULP FP16-TC HC Up (k_hc_gated_up_tc_det, 1.0x W_up read per 64 rows):
+    //     Handles batched verify M = 64..256 (matching fused hc_inject_down_act_prefill_tc) and
+    //     deterministic distinct-batch prefill (FLAG_DET_PREFILL), reusing cached rinv!
     if (m >= 64u && (m > hc_up_mix_max_m() || (flags & (1u << 18)) || !hc_up_mxfp8_enabled()) &&
         (m <= 256u || (flags & (1u << 18)) || !hc_up_mxfp8_enabled()) && !g_in_graph_capture &&
         hc_up_tc_enabled() && g_glue.hc_gated_up_prefill_tc &&
@@ -2540,14 +2540,41 @@ int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_
     return g_kern.hc_mxfp8_up_mix(&d, (void *)(uintptr_t)stream);
 }
 
+static inline uint32_t choose_gb10_sk_c(uint32_t n, uint32_t k) {
+    const uint32_t nb = n >> 7;
+    const uint32_t k_supers = k >> 7;
+    if (nb >= 96u) return 1u;
+    if (nb == 64u && k_supers >= 6u) return 3u;
+    if (nb == 32u && k_supers >= 6u) return 6u;
+    if (nb == 16u && k_supers >= 12u) return 12u;
+    if (nb == 16u && k_supers >= 4u) return 4u;
+    if (nb == 4u && k_supers >= 16u) return 16u;
+    if (nb == 4u && k_supers >= 12u) return 12u;
+    if (nb < 48u && k_supers >= 3u) {
+        uint32_t sk = (96u + nb - 1u) / nb;
+        if (sk > k_supers) sk = k_supers;
+        if (sk > 12u) sk = 12u;
+        return sk < 1u ? 1u : sk;
+    }
+    return 1u;
+}
+
 int32_t q4_cuda_k_exl3_dense_decode_typed(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_out, uint64_t split_z, uint64_t counters, uint32_t m, int32_t y_dtype, uint32_t flags) {
-    // High-M batched decode/verify (M >= 64, N >= 2048): dispatch to 0-ULP batch-invariant BM=32 EXL3 FP16 TC
-    // (exact choose_gb10_sk + 4-warp reduction order -> 24/24 bit-exact parity, skips N=512 shared expert!).
-    if (y_dtype == 1 && m >= 64u && !g_in_graph_capture &&
-        (w->bpw == 4u || w->bpw == 6u) && w->n >= 2048u && (w->n & 127u) == 0u && (w->k & 127u) == 0u &&
-        g_glue.exl3_dense_tc_det) {
+    // Hybrid 0-ULP batch-invariant EXL3 FP16 TC dispatch:
+    //   M = 33..64, N >= 512  : BN=32 split-K (M_TILES=4, 2 CTAs/SM, L2-resident <=2 MiB split_part)
+    //   M > 64,     N >= 2048 : single-pass BM=32/64 BN=128 (zero split_part DRAM traffic!)
+    if (y_dtype == 1 && !g_in_graph_capture &&
+        split_z != 0 && counters != 0 &&
+        (w->bpw == 4u || w->bpw == 6u) && (w->n & 127u) == 0u && (w->k & 127u) == 0u &&
+        g_glue.exl3_dense_tc_det &&
+        ((m >= 33u && m <= 64u && w->n >= 512u) || (m > 64u && w->n >= 2048u))) {
         uint64_t xh_bytes = ((uint64_t)m * (uint64_t)w->k * 2u + 255u) & ~255ull;
-        uint64_t ws_xh = ensure_prefill_ws(xh_bytes);
+        uint64_t sp_bytes = 0ull;
+        if (m <= 64u) {
+            uint32_t sk = choose_gb10_sk_c(w->n, w->k);
+            sp_bytes = ((uint64_t)sk * (uint64_t)m * (uint64_t)w->n * 4u + 255u) & ~255ull;
+        }
+        uint64_t ws_xh = ensure_prefill_ws(xh_bytes + sp_bytes);
         if (ws_xh != 0) {
             uint64_t t0 = prof_begin(stream);
             int32_t rc = g_glue.exl3_dense_tc_det(

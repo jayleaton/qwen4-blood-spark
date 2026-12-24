@@ -70,10 +70,8 @@ pub struct Dflash2Drafter {
     pub batch_rend_dev: cuda_ffi.DevPtr
     pub batch_anchors_dev: cuda_ffi.DevPtr
     pub max_blk_rows: u32
-    pub graph_exec: u64
-    pub graph_k2: u32
-    pub graph_exec_step2: u64
-    pub graph_k2_step2: u32
+    pub graph_exec: [u64; 8]
+    pub graph_exec_step2: [u64; 8]
     pub absorb_graph_exec: [u64; 8]
     pub scores_host: [u8; 64]
     pub batch_ids_host: Vec<u8>
@@ -216,10 +214,8 @@ pub fn Dflash2Drafter.load_from_dir(
         batch_rend_dev: p[22],
         batch_anchors_dev: p[23],
         max_blk_rows: max_blk,
-        graph_exec: 0u64,
-        graph_k2: 0u32,
-        graph_exec_step2: 0u64,
-        graph_k2_step2: 0u32,
+        graph_exec: [0u64; 8],
+        graph_exec_step2: [0u64; 8],
         absorb_graph_exec: [0u64; 8],
         scores_host: [0u8; 64],
         batch_ids_host: Vec.filled(row_i32_cap, 0u8),
@@ -284,10 +280,8 @@ pub fn Dflash2Drafter.load_synthetic(
         batch_rend_dev: p[22],
         batch_anchors_dev: p[23],
         max_blk_rows: max_blk,
-        graph_exec: 0u64,
-        graph_k2: 0u32,
-        graph_exec_step2: 0u64,
-        graph_k2_step2: 0u32,
+        graph_exec: [0u64; 8],
+        graph_exec_step2: [0u64; 8],
         absorb_graph_exec: [0u64; 8],
         scores_host: [0u8; 64],
         batch_ids_host: Vec.filled(row_i32_cap, 0u8),
@@ -488,7 +482,8 @@ pub fn Dflash2Drafter.draft_dflash2(
     try {
         cuda_ffi.Cuda.memcpy_htod_async(drafter.blk_ids, ids_buf[0u64..(block_rows.to_u64() * 4u64)], s)?
 
-        if can_graph {
+        if can_graph && k2 >= 1u64 && k2 <= 8u64 {
+            let gidx = k2 - 1u64
             let meta_buf: [u8; 16] = [0u8; 16]
             pack_u32_le(mut meta_buf, 0u64, start_pos)
             pack_u32_le(mut meta_buf, 1u64, r_begin)
@@ -496,11 +491,7 @@ pub fn Dflash2Drafter.draft_dflash2(
             pack_u32_le(mut meta_buf, 3u64, anchor_token)
             cuda_ffi.Cuda.memcpy_htod_async(drafter.meta_dev, meta_buf[0u64..16u64], s)?
 
-            if drafter.graph_exec == 0u64 || drafter.graph_k2 != k2.to_u32() {
-                if drafter.graph_exec != 0u64 {
-                    cuda_ffi.Cuda.graph_exec_destroy(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec })?
-                    drafter.graph_exec = 0u64
-                }
+            if drafter.graph_exec[gidx] == 0u64 {
                 cuda_ffi.Cuda.graph_begin_capture(s)?
                 let n_df_layers = drafter.drafter_weights.layers.len()
                 cuda_ffi.Cuda.g_dflash2_embed_rms(s, engine.model_weights.embed_tokens, drafter.blk_ids, drafter.drafter_weights.layers[0].input_ln, drafter.blk_h, drafter.blk_xn, block_rows, d, engine.model_config.vocab_size, eps)?
@@ -562,10 +553,9 @@ pub fn Dflash2Drafter.draft_dflash2(
                 let gh = cuda_ffi.Cuda.graph_end_capture(s)?
                 let ex = cuda_ffi.Cuda.graph_instantiate(gh)?
                 cuda_ffi.Cuda.graph_destroy(gh)?
-                drafter.graph_exec = ex.raw
-                drafter.graph_k2 = k2.to_u32()
+                drafter.graph_exec[gidx] = ex.raw
             }
-            cuda_ffi.Cuda.graph_launch(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec }, s)?
+            cuda_ffi.Cuda.graph_launch(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec[gidx] }, s)?
         } else {
             let n_df_layers = drafter.drafter_weights.layers.len()
             cuda_ffi.Cuda.g_dflash2_embed_rms(s, engine.model_weights.embed_tokens, drafter.blk_ids, drafter.drafter_weights.layers[0].input_ln, drafter.blk_h, drafter.blk_xn, block_rows, d, engine.model_config.vocab_size, eps)?
@@ -706,7 +696,8 @@ pub fn Dflash2Drafter.draft_dflash2(
             }
             try {
                 cuda_ffi.Cuda.memcpy_htod_async(drafter.blk_ids, ids_buf2[0u64..(step2_rows.to_u64() * 4u64)], s)?
-                if can_graph {
+                if can_graph && k2_ext >= 1u64 && k2_ext <= 8u64 {
+                    let gidx2 = k2_ext - 1u64
                     let meta_buf2: [u8; 16] = [0u8; 16]
                     pack_u32_le(mut meta_buf2, 0u64, start_pos)
                     pack_u32_le(mut meta_buf2, 1u64, r_begin)
@@ -714,11 +705,7 @@ pub fn Dflash2Drafter.draft_dflash2(
                     pack_u32_le(mut meta_buf2, 3u64, d7_anchor)
                     cuda_ffi.Cuda.memcpy_htod_async(drafter.meta_dev, meta_buf2[0u64..16u64], s)?
 
-                    if drafter.graph_exec_step2 == 0u64 || drafter.graph_k2_step2 != k2_ext.to_u32() {
-                        if drafter.graph_exec_step2 != 0u64 {
-                            cuda_ffi.Cuda.graph_exec_destroy(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec_step2 })?
-                            drafter.graph_exec_step2 = 0u64
-                        }
+                    if drafter.graph_exec_step2[gidx2] == 0u64 {
                         cuda_ffi.Cuda.graph_begin_capture(s)?
                         let n_df_layers2 = drafter.drafter_weights.layers.len()
                         cuda_ffi.Cuda.g_dflash2_embed_rms(s, engine.model_weights.embed_tokens, drafter.blk_ids, drafter.drafter_weights.layers[0].input_ln, drafter.blk_h, drafter.blk_xn, step2_rows, d, engine.model_config.vocab_size, eps)?
@@ -780,10 +767,9 @@ pub fn Dflash2Drafter.draft_dflash2(
                         let gh2 = cuda_ffi.Cuda.graph_end_capture(s)?
                         let ex2 = cuda_ffi.Cuda.graph_instantiate(gh2)?
                         cuda_ffi.Cuda.graph_destroy(gh2)?
-                        drafter.graph_exec_step2 = ex2.raw
-                        drafter.graph_k2_step2 = k2_ext.to_u32()
+                        drafter.graph_exec_step2[gidx2] = ex2.raw
                     }
-                    cuda_ffi.Cuda.graph_launch(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec_step2 }, s)?
+                    cuda_ffi.Cuda.graph_launch(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec_step2[gidx2] }, s)?
                 } else {
                     let n_df_layers2 = drafter.drafter_weights.layers.len()
                     cuda_ffi.Cuda.g_dflash2_embed_rms(s, engine.model_weights.embed_tokens, drafter.blk_ids, drafter.drafter_weights.layers[0].input_ln, drafter.blk_h, drafter.blk_xn, step2_rows, d, engine.model_config.vocab_size, eps)?
@@ -1326,13 +1312,13 @@ pub fn Dflash2Drafter.draft_mtp(
 }
 
 pub fn Dflash2Drafter.free_all(move drafter: Dflash2Drafter) -> () needs { cuda_ffi.Cuda } fails { Error } {
-    if drafter.graph_exec != 0u64 {
-        try { cuda_ffi.Cuda.graph_exec_destroy(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec })? } catch { e => fail from_cuda(move e) }
-    }
-    if drafter.graph_exec_step2 != 0u64 {
-        try { cuda_ffi.Cuda.graph_exec_destroy(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec_step2 })? } catch { e => fail from_cuda(move e) }
-    }
     for i in 0u64..8u64 {
+        if drafter.graph_exec[i] != 0u64 {
+            try { cuda_ffi.Cuda.graph_exec_destroy(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec[i] })? } catch { e => fail from_cuda(move e) }
+        }
+        if drafter.graph_exec_step2[i] != 0u64 {
+            try { cuda_ffi.Cuda.graph_exec_destroy(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec_step2[i] })? } catch { e => fail from_cuda(move e) }
+        }
         if drafter.absorb_graph_exec[i] != 0u64 {
             try { cuda_ffi.Cuda.graph_exec_destroy(cuda_ffi.GraphExecHandle { raw: drafter.absorb_graph_exec[i] })? } catch { e => fail from_cuda(move e) }
         }
