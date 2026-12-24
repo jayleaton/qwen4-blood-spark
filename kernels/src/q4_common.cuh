@@ -330,19 +330,35 @@ __device__ __forceinline__ void mma_bf16_m16n8k16(float (&d)[4], const uint32_t 
 }
 
 // Native sm_121a / sm_120a block-scaled MXFP8 MMA (m16n8k32, UE8M0 scale per 32 elements)
-__device__ __forceinline__ void mma_mxfp8_m16n8k32(float (&d)[4], const uint32_t (&a)[4],
-                                                   uint32_t b0, uint32_t b1,
-                                                   uint32_t sfa, uint32_t sfb) {
+template <int SUB>
+__device__ __forceinline__ void mma_mxfp8_m16n8k32_sub(float (&d)[4], const uint32_t (&a)[4],
+                                                       uint32_t b0, uint32_t b1,
+                                                       uint32_t sfa, uint32_t sfb) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
-    asm volatile(
-        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {0, 0}, {%11}, {0, 0};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
-          "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+    if constexpr (SUB == 0) {
+        asm volatile(
+            "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {0, 0}, {%11}, {0, 0};\n"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+              "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+    } else {
+        asm volatile(
+            "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {1, 0}, {%11}, {1, 0};\n"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+              "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+    }
 #else
     (void)d; (void)a; (void)b0; (void)b1; (void)sfa; (void)sfb;
 #endif
+}
+
+__device__ __forceinline__ void mma_mxfp8_m16n8k32(float (&d)[4], const uint32_t (&a)[4],
+                                                   uint32_t b0, uint32_t b1,
+                                                   uint32_t sfa, uint32_t sfb) {
+    mma_mxfp8_m16n8k32_sub<0>(d, a, b0, b1, sfa, sfb);
 }
 
 // ---- Vector Load / Store & Math Helpers ----
