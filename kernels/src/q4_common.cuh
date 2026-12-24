@@ -159,9 +159,39 @@ __device__ __forceinline__ void st_cs_f4(float4* p, float4 v) {
                  :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
 }
 
+__device__ __forceinline__ void st_cs_u32(void* p, uint32_t v) {
+    asm volatile("st.global.cs.u32 [%0], %1;\n" :: "l"(p), "r"(v) : "memory");
+}
+
 __device__ __forceinline__ void st_cs_u2(void* p, uint2 v) {
     asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};\n"
                  :: "l"(p), "r"(v.x), "r"(v.y) : "memory");
+}
+
+__device__ __forceinline__ uint2 ld_v2_evict_pdl(const void* p, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint2 v;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;\n"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(p), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return ld_v2_pdl(p);
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_v4_evict_pdl(const void* p, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint4 v;
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;\n"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p), "l"(pol));
+    return v;
+#else
+    (void)pol;
+    return ld_v4_pdl(p);
+#endif
 }
 
 __device__ __forceinline__ float ex2_approx_f32(float x) {
@@ -173,6 +203,32 @@ __device__ __forceinline__ float ex2_approx_f32(float x) {
 __device__ __forceinline__ void st_cs_u4(void* p, uint4 v) {
     asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n"
                  :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+
+__device__ __forceinline__ void red_add_f32(float* p, float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("red.global.add.f32 [%0], %1;\n" :: "l"(p), "f"(v) : "memory");
+#else
+    atomicAdd(p, v);
+#endif
+}
+
+__device__ __forceinline__ void red_add_f16x2(half2* p, half2 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    const uint32_t raw = *reinterpret_cast<const uint32_t*>(&v);
+    asm volatile("red.global.add.noftz.f16x2 [%0], %1;\n" :: "l"(p), "r"(raw) : "memory");
+#else
+    atomicAdd(p, v);
+#endif
+}
+
+__device__ __forceinline__ void red_add_bf16x2(__nv_bfloat162* p, __nv_bfloat162 v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    const uint32_t raw = *reinterpret_cast<const uint32_t*>(&v);
+    asm volatile("red.global.add.noftz.bf16x2 [%0], %1;\n" :: "l"(p), "r"(raw) : "memory");
+#else
+    atomicAdd(p, v);
+#endif
 }
 
 __device__ __forceinline__ uint32_t smem_ptr(const void* p) {
@@ -270,6 +326,17 @@ __device__ __forceinline__ float sigmoid_f32(float x) {
     return 1.0f / (1.0f + __expf(-x));
 }
 
+__device__ __forceinline__ float fast_sigmoid_f32(float x) {
+    float ex, r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(ex) : "f"(x * -1.4426950408889634f));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.0f + ex));
+    return r;
+}
+
+__device__ __forceinline__ float fast_silu_f32(float x) {
+    return x * fast_sigmoid_f32(x);
+}
+
 __device__ __forceinline__ void load4_typed_pdl(const void* p, int dtype, size_t idx, float (&v)[4]) {
     if (dtype == Q4_DTYPE_F32) {
         const uint4 u = ld_v4_pdl(static_cast<const float*>(p) + idx);
@@ -346,6 +413,35 @@ __device__ __forceinline__ uint32_t pack4_e4m3(float v0, float v1, float v2, flo
     const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v0 * inv, v1 * inv), __NV_SATFINITE, __NV_E4M3);
     const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v2 * inv, v3 * inv), __NV_SATFINITE, __NV_E4M3);
     return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
+__device__ __forceinline__ uint2 pack8_e4m3(const float (&f)[8], float inv) {
+    return make_uint2(pack4_e4m3(f[0], f[1], f[2], f[3], inv),
+                      pack4_e4m3(f[4], f[5], f[6], f[7], inv));
+}
+
+// 4-shuffle register transpose: unpacks 8 rows x 64 K-bytes loaded as uint4 per lane
+// (row = lane >> 2, 16B chunk = lane & 3) directly into mma_mxfp8_m16n8k32 B operands
+// for sub=0 (k=0..31: b0_0, b1_0) and sub=1 (k=32..63: b0_1, b1_1). Zero SMEM!
+__device__ __forceinline__ void mxfp8_repack_b_u4(uint4 w, int t4,
+                                                  uint32_t& b0_0, uint32_t& b1_0,
+                                                  uint32_t& b0_1, uint32_t& b1_1) {
+    const uint32_t p0 = (t4 & 1) ? w.x : w.y;
+    const uint32_t p1 = (t4 & 1) ? w.z : w.w;
+    const uint32_t q0 = __shfl_xor_sync(0xffffffffu, p0, 1);
+    const uint32_t q1 = __shfl_xor_sync(0xffffffffu, p1, 1);
+    const uint32_t r0 = (t4 & 1) ? q0 : w.x;
+    const uint32_t r1 = (t4 & 1) ? w.y : q0;
+    const uint32_t r2 = (t4 & 1) ? q1 : w.z;
+    const uint32_t r3 = (t4 & 1) ? w.w : q1;
+    const uint32_t s0 = (t4 & 2) ? r0 : r2;
+    const uint32_t s1 = (t4 & 2) ? r1 : r3;
+    const uint32_t t0 = __shfl_xor_sync(0xffffffffu, s0, 2);
+    const uint32_t t1 = __shfl_xor_sync(0xffffffffu, s1, 2);
+    b0_0 = (t4 & 2) ? t0 : r0;
+    b1_0 = (t4 & 2) ? t1 : r1;
+    b0_1 = (t4 & 2) ? r2 : t0;
+    b1_1 = (t4 & 2) ? r3 : t1;
 }
 
 // ---- Exact EXL3 Trellis Primitives (mul1 / mcg / 3inst + FWHT128) ----
@@ -440,6 +536,41 @@ __device__ __forceinline__ __half2_raw exl3_decode2_mul1_x128(uint32_t s0, uint3
                             __half2half2(__ushort_as_half(0x3aee)),
                             __half2half2(__ushort_as_half(0xe531)));
     return static_cast<__half2_raw>(r);
+}
+
+// Fused * 128.0f (2^7) decode -> packed 2x E4M3 (constant UE8M0 scale 120 = 2^-7, 0 saturation!)
+template <int CB>
+__device__ __forceinline__ uint16_t exl3_decode2_x128_e4m3(uint32_t s0, uint32_t s1) {
+    if constexpr (CB == Q4_CB_MUL1) {
+        const __half2_raw h2 = exl3_decode2_mul1_x128(s0, s1);
+        return static_cast<uint16_t>(__nv_cvt_halfraw2_to_fp8x2(h2, __NV_SATFINITE, __NV_E4M3));
+    } else {
+        const uint32_t u = exl3_decode2<CB>(s0, s1);
+        const float2 f = __half22float2(*reinterpret_cast<const half2*>(&u));
+        return static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(f.x * 128.0f, f.y * 128.0f), __NV_SATFINITE, __NV_E4M3));
+    }
+}
+
+// Repack 4-lane EXL3 K=16 E4M3 column (2x row-pairs/lane) into mma_mxfp8_m16n8k32 B operand (4 contiguous K bytes/lane)
+__device__ __forceinline__ uint32_t exl3_repack_k16_e4m3(uint32_t p, int lane) {
+    const int s0 = (lane & ~3) | ((lane & 1) << 1);
+    const uint32_t v0 = __shfl_sync(0xffffffffu, p, s0);
+    const uint32_t v1 = __shfl_sync(0xffffffffu, p, s0 | 1);
+    return (lane & 2) ? __byte_perm(v0, v1, 0x7632u) : __byte_perm(v0, v1, 0x5410u);
+}
+
+// Decode a single 16x16 EXL3 tile directly into 2 mma_mxfp8_m16n8k32 K=16 halves (lo=cols 0..7, hi=cols 8..15)
+template <int K2, int CB>
+__device__ __forceinline__ void exl3_decode_k16_e4m3(const uint32_t (&w)[exl3_lane_words<K2>()], int lane,
+                                                     uint32_t& b_lo, uint32_t& b_hi) {
+    uint32_t s[8];
+    exl3_lane_states<K2>(w, lane, s);
+    const uint32_t p_lo = static_cast<uint32_t>(exl3_decode2_x128_e4m3<CB>(s[0], s[1])) |
+                         (static_cast<uint32_t>(exl3_decode2_x128_e4m3<CB>(s[2], s[3])) << 16);
+    const uint32_t p_hi = static_cast<uint32_t>(exl3_decode2_x128_e4m3<CB>(s[4], s[5])) |
+                         (static_cast<uint32_t>(exl3_decode2_x128_e4m3<CB>(s[6], s[7])) << 16);
+    b_lo = exl3_repack_k16_e4m3(p_lo, lane);
+    b_hi = exl3_repack_k16_e4m3(p_hi, lane);
 }
 
 template <int K2, int CB>
