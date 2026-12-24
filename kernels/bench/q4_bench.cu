@@ -930,7 +930,7 @@ bool test_parity_hc_mxfp8(Q4Stream stream) {
     Q4_CHECK(q4_cuda_malloc(&d_wus, wu_sc.size())); Q4_CHECK(q4_cuda_memcpy_h2d(d_wus, wu_sc.data(), wu_sc.size()));
 
     const float eps = 1e-6f;
-    for (int m : {1, 4, 16, 32, 64, 128, 256, 512}) {
+    for (int m : {1, 4, 16, 32, 64, 128, 256, 512, 3072}) {
         std::vector<__nv_bfloat16> h_h(m * k);
         for (auto& v : h_h) v = __float2bfloat16(rng.uniform(-1.0f, 1.0f));
 
@@ -1030,7 +1030,7 @@ bool test_parity_hc_mxfp8(Q4Stream stream) {
         Q4_CHECK(q4_cuda_malloc(&d_wgs, wg_sc.size()));  Q4_CHECK(q4_cuda_memcpy_h2d(d_wgs, wg_sc.data(), wg_sc.size()));
 
         const int d_stream = k / 4;
-        for (int m : {1, 8, 16, 128, 256, 512}) {
+        for (int m : {1, 8, 16, 128, 256, 512, 3072}) {
             std::vector<__nv_bfloat16> h_h(static_cast<size_t>(m) * k);
             for (auto& v : h_h) v = __float2bfloat16(rng.uniform(-1.0f, 1.0f));
             std::vector<int> check_rows = (m <= 16) ? std::vector<int>{0, m - 1}
@@ -3035,7 +3035,7 @@ void run_cold_microbenches(Q4Stream stream) {
         // Restore valid expert_ids in [0..E_alloc)
         Q4_CHECK(q4_cuda_memcpy_h2d(d_ids, h_ids.data(), max_m * topk * 4));
 
-        for (int m : {1, 4, 8, 16, 32, 64, 128, 256}) {
+        for (int m : {1, 4, 8, 16, 32, 64, 122, 128, 256}) {
             Q4MoeExl3DecodeDesc md{};
             md.x = d_x; md.xd = d_xd; md.expert_ids = d_ids; md.expert_wts = d_wts;
             md.gate_trellis = d_gtr; md.gate_suh = d_gsuh; md.gate_svh = d_gsvh;
@@ -3251,8 +3251,8 @@ void run_cold_microbenches(Q4Stream stream) {
         Q4_CHECK(q4_cuda_free(d_a)); Q4_CHECK(q4_cuda_free(d_asc));
         Q4_CHECK(q4_cuda_free(d_w)); Q4_CHECK(q4_cuda_free(d_wsc)); Q4_CHECK(q4_cuda_free(d_y));
 
-        // HC MXFP8 Decode (8192->272->2048, M=1..256 + Prefill M=2048) + Qwen4 GatedResidual (bit 16)
-        const int max_hm = 2048, k = 8192, low = 256, n_down = 272, n_up = 2048;
+        // HC MXFP8 Decode (8192->272->2048, M=1..256 + Prefill M=2048, 8192) + Qwen4 GatedResidual (bit 16)
+        const int max_hm = 8192, k = 8192, low = 256, n_down = 272, n_up = 2048;
         void *d_h, *d_nw, *d_wdf, *d_wds, *d_wuf, *d_wus, *d_wgf, *d_wgs, *d_act, *d_inj, *d_xo, *d_sp, *d_cnt;
         Q4_CHECK(q4_cuda_malloc(&d_h, static_cast<size_t>(max_hm) * k * 2));
         Q4_CHECK(q4_cuda_malloc(&d_nw, k * 4));
@@ -3270,7 +3270,7 @@ void run_cold_microbenches(Q4Stream stream) {
         Q4_CHECK(q4_cuda_memset_async(d_cnt, 0, 256 * 4, stream));
 
         const double hc_bytes = (static_cast<double>(n_down) * k + static_cast<double>(n_up) * low) * (1.0 + 1.0 / 32.0);
-        for (int m : {1, 8, 16, 32, 64, 128, 256, 2048}) {
+        for (int m : {1, 8, 16, 32, 64, 128, 256, 2048, 8192}) {
             Q4HcMxfp8Desc d{};
             d.h_in = d_h; d.hc_norm_w = d_nw;
             d.w_down_fp8 = d_wdf; d.w_down_sc = d_wds;
@@ -3294,7 +3294,7 @@ void run_cold_microbenches(Q4Stream stream) {
             double us = bench_cold_graph_us(flusher, stream, [&]() {
                 Q4_CHECK(q4_hc_mxfp8_down_act(&d, stream));
                 Q4_CHECK(q4_hc_mxfp8_up_mix(&d, stream));
-            });
+            }, (m >= 8192) ? 2 : 3, (m >= 8192) ? 7 : 11);
             if (m == 8)  sum_hc_m8_us  = us;
             if (m == 16) sum_hc_m16_us = us;
             if (m <= 256) {
@@ -3302,15 +3302,21 @@ void run_cold_microbenches(Q4Stream stream) {
                 std::printf("  HC MXFP8 Down+Up PDL M=%4d         : %7.2f us | %6.1f GB/s | %5.1f%% DRAM roof\n",
                             m, us, gbs, 100.0 * gbs / GB10_DRAM_ROOF_GBS);
             } else {
+                double us_d = bench_cold_graph_us(flusher, stream, [&]() {
+                    Q4_CHECK(q4_hc_mxfp8_down_act(&d, stream));
+                }, 2, 7);
+                double us_u = bench_cold_graph_us(flusher, stream, [&]() {
+                    Q4_CHECK(q4_hc_mxfp8_up_mix(&d, stream));
+                }, 2, 7);
                 double flops = 2.0 * m * (static_cast<double>(n_down) * k + static_cast<double>(n_up) * low);
                 double tf = (flops / 1e12) / (us / 1e6);
-                std::printf("  HC MXFP8 Prefill     M=%4d         : %7.2f us | %6.1f TFLOPS | %5.1f%% MXFP8 roof (80L = %.2f ms)\n",
-                            m, us, tf, 100.0 * tf / GB10_MXFP8_ROOF_TFLOP, us * 80.0 / 1000.0);
+                std::printf("  HC MXFP8 Prefill     M=%4d         : %7.2f us (Dn=%.1f Up=%.1f) | %6.1f TF | 80L = %.2f ms\n",
+                            m, us, us_d, us_u, tf, us * 80.0 / 1000.0);
             }
         }
         // Qwen4 GatedResidual (bit 16): Down (8192->256) + Up (256->8192, sigmoid gate + weighted sum -> 2048)
         const double hcg_bytes = (static_cast<double>(low) * k + static_cast<double>(k) * low) * (1.0 + 1.0 / 32.0);
-        for (int m : {1, 8, 16, 128, 256, 2048}) {
+        for (int m : {1, 8, 16, 128, 256, 2048, 8192}) {
             Q4HcMxfp8Desc dg{};
             dg.h_in = d_h; dg.hc_norm_w = d_nw;
             dg.w_down_fp8 = d_wdf; dg.w_down_sc = d_wds;
@@ -3324,16 +3330,22 @@ void run_cold_microbenches(Q4Stream stream) {
             double us = bench_cold_graph_us(flusher, stream, [&]() {
                 Q4_CHECK(q4_hc_mxfp8_down_act(&dg, stream));
                 Q4_CHECK(q4_hc_mxfp8_up_mix(&dg, stream));
-            });
+            }, (m >= 8192) ? 2 : 3, (m >= 8192) ? 7 : 11);
             if (m <= 256) {
                 double gbs = (hcg_bytes / 1e9) / (us / 1e6);
                 std::printf("  HC GatedRes (bit16)  M=%4d         : %7.2f us | %6.1f GB/s | %5.1f%% DRAM roof\n",
                             m, us, gbs, 100.0 * gbs / GB10_DRAM_ROOF_GBS);
             } else {
+                double us_d = bench_cold_graph_us(flusher, stream, [&]() {
+                    Q4_CHECK(q4_hc_mxfp8_down_act(&dg, stream));
+                }, 2, 7);
+                double us_u = bench_cold_graph_us(flusher, stream, [&]() {
+                    Q4_CHECK(q4_hc_mxfp8_up_mix(&dg, stream));
+                }, 2, 7);
                 double flops = 2.0 * m * (static_cast<double>(low) * k + static_cast<double>(k) * low);
                 double tf = (flops / 1e12) / (us / 1e6);
-                std::printf("  HC GatedRes Prefill  M=%4d         : %7.2f us | %6.1f TFLOPS | %5.1f%% MXFP8 roof (80L = %.2f ms)\n",
-                            m, us, tf, 100.0 * tf / GB10_MXFP8_ROOF_TFLOP, us * 80.0 / 1000.0);
+                std::printf("  HC GatedRes Prefill  M=%4d         : %7.2f us (Dn=%.1f Up=%.1f) | %6.1f TF | 80L = %.2f ms\n",
+                            m, us, us_d, us_u, tf, us * 80.0 / 1000.0);
             }
         }
         // Cold 80-call in-graph HC Down+Up PDL chain (Standard + Qwen4 GatedResidual)
@@ -3552,7 +3564,7 @@ void run_cold_microbenches(Q4Stream stream) {
         }
 
         const double shadow_bytes = static_cast<double>(q4w_bytes + 2 * q4s_bytes);  // 286.06 MB
-        for (int m : {1, 8, 16, 32, 64, 128, 256}) {
+        for (int m : {1, 8, 16, 32, 64, 122, 128, 256}) {
             Q4HeadScreenDesc hd{};
             hd.x = d_x; hd.xh = d_xh;
             hd.q4_w = d_q4w; hd.q4_sc = d_q4sc; hd.q4_zr = d_q4zr; hd.block_err = d_berr;
