@@ -3,7 +3,7 @@
 **Hardware:** 1× NVIDIA DGX Spark (GB10, `sm_121a`, 48 SMs, 24 MiB L2, 128 GB unified LPDDR5x, ~121 GiB usable, CUDA 13.2).  
 **Measured Silicon Roof:** `235.8 GB/s` raw DRAM streaming read bandwidth (`273 GB/s` nominal); `148–176 TFLOPS` MXFP8 tensor cores (`~110 TFLOPS` BF16 `mma.sync`); no `wgmma`/`tcgen05`.  
 **Model:** `Qwen4-35B-A3B-EXL3-408v2` (`20.09 GB` GPU weight shards + `38.15 GiB` resident PLE n-gram table; `2.426 GB` active bytes read per plain decode token with certified 4-bit LM-head screen + native FP16 GDN SSM) + 5-layer `Qwen4-35B-A3B-Dflash2` drafter (`block_size=8`, `mask_id=248077`, `taps=[19,23,27,31,35]`).  
-**Measured Runtime + Glue Baseline (Wave 1 Lane C on base `9d9b1bb`):** Unmodified `libq4_kernels.so` (`sm_121a`, `EXPORTS=50`) + updated companion `libq4_glue.so` (`GLUE_NONZERO_SPILLS=0`, `GLUE_NONZERO_STACK=0`) + `blood build --release -o qwen4-blood app.main` (Blood `v0.0.19`). All authoritative live GB10 measurements collected with `GPU_APPS=0` behind serialized GPU locks, default zero tuning env vars (`Q4_PREFILL_DENSE_EXACT=9` cuBLASLt MXFP8/BF16, 2-stage `cp.async` fused `k_hc_inject_down_fp16_prefill`, fused `k_mxfp8_gate_up_swiglu_small_m_tc`, graphed DFlash2 absorb, zero-`dtod` ReplaySSM direct-write, `TM=4xTN=8` 0-ULP `k_f16_matvec_bf16_4w_tile`, and fast distinct-batch prefill), and zero `Q4_PROFILE` overhead on final benchmark sweeps.
+**Measured Runtime + Stacked Wave 2 Baseline (`main @ 45d43bc`):** Stacked `libq4_kernels.so` (Lane A Wave 2 `fe93d5d` + Lane B Wave 2 `51ed676`, `sm_121a`, `EXPORTS=50`, `WARNINGS=0`) + companion `libq4_glue.so` (`GLUE_NONZERO_SPILLS=0`, `GLUE_NONZERO_STACK=0`) + `blood build --release app.main -o qwen4-blood` (Blood `v0.0.19`). All authoritative live GB10 measurements collected with `GPU_APPS=0` behind serialized GPU locks, default zero tuning env vars (QSA sparse prefill `B=2048`, `Q4_PREFILL_DENSE_EXACT=9`, `Q4_MOE_SLAB=4096`, fused 2-stage `cp.async` HC inject+down, default DFlash2 Step-2 chaining for `n_dec<=4` with `M=1,2,4,6,8,11,15` startup CUDA Graph warmup, zero-`dtod` ReplaySSM direct-write, `TM=4xTN=8` 0-ULP `k_f16_matvec_bf16_4w_tile`, and `hc_up_mix_max_m=96` / `hc_inject_down_m<=256`), and zero `Q4_PROFILE` overhead on final benchmark sweeps.
 
 ---
 
@@ -31,33 +31,32 @@
 
 ---
 
-## 2. Wave 1 Lane C Full 12-Cell Table (Measured Live GB10: Base `9d9b1bb` vs Wave-C3 Final vs Wave 8)
+## 2. Stacked Wave 2 Full 13-Cell Table (Measured Live GB10: Base `9d9b1bb` vs Wave 1 `051552f` vs Stacked Wave 2 `45d43bc` vs Wave 8)
 
-All Blood numbers below are **live GB10 measurements** (`GPU_APPS=0`, `max_tokens=128`, `rounds=2` against live `qwen4-blood serve`, clean production build with **default zero tuning env vars** and zero `Q4_PROFILE` overhead):
+All Blood numbers below are **live GB10 measurements** (`GPU_APPS=0`, `max_tokens=128`, `rounds=2` against live `qwen4-blood serve`, clean production build with **default zero tuning env vars** and zero `Q4_PROFILE` overhead). Hold 6 ran the full 13-cell gate + `24/24` parity (`SERVE_ERR_COUNT=0`), and Hold 7 re-measured the cells affected by transient host contention during Hold 6 with a live 2s GPU monitor confirming zero competing GPU processes and tight `0.24%–5.23%` noise bands:
 
-| Cell | Base `9d9b1bb` (med / peak) | Wave-C3 Final (med / peak) | Wave-C3 Noise | Mean Accept | Wave 8 Baseline | Wave-C3 vs Base | Wave-C3 vs Wave 8 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **`bench-decode M=1` (64 steps)** | `72.12 tok/s` (`13.87 ms`) | `67.36 tok/s` (`14.85 ms`, cold start) | — | `1.000` | `71.81 tok/s` | `-6.60%` | `-6.19%` |
-| **`cold.8192`** | `5,579.25 / 5,604.83 tok/s` | **`6,221.40 / 6,333.05 tok/s`** | `3.59%` | `1.000` | `7,305.7 tok/s` | **`+11.51%`** | `-14.84%` |
-| **`cold.32768`** | `4,899.59 / 4,906.70 tok/s` | **`5,600.96 / 5,613.04 tok/s`** | `0.43%` | `1.000` | `7,570.1 tok/s` | **`+14.32%`** | `-26.01%` |
-| **`plain.x1`** | `72.16 / 72.25 tok/s` | **`73.10 / 73.93 tok/s`** | `2.27%` | `1.008` | `71.81 tok/s` | **`+1.30%`** | **`+1.80%` (BEATS)** |
-| **`spec.x1.code`** | `171.22 / 173.01 tok/s` | **`181.57 / 184.33 tok/s`** *(C2 peak `187.23`)* | `3.04%` | `4.741` | `227.5 tok/s` | **`+6.04%`** | `-20.19%` |
-| `spec.x1.code2` | `114.85 / 115.00 tok/s` | **`117.14 / 121.03 tok/s`** | `6.65%` | `2.977` | `224.0 tok/s` | **`+1.99%`** | `-47.71%` *(prompt mismatch)* |
-| **`spec.x1.chat`** | `103.44 / 103.45 tok/s` | **`116.69 / 119.95 tok/s`** | `5.59%` | `2.977` | `113.0 tok/s` | **`+12.81%`** | **`+3.27%` (BEATS)** |
-| **`spec.x1.chat2`** | `112.30 / 112.82 tok/s` | **`125.31 / 125.37 tok/s`** | `0.09%` | `3.200` | `97.0 tok/s` | **`+11.59%`** | **`+29.19%` (BEATS)** |
-| **`copies.x4`** | `452.69 / 463.19 tok/s` | **`509.84 / 531.39 tok/s`** | `8.45%` | `4.741` | `220.2 tok/s` | **`+12.62%`** | **`+131.53%` (2.32× BEATS)** |
-| **`copies.x16`** | `989.89 / 993.64 tok/s` | **`1,119.34 / 1,124.34 tok/s`** | `0.89%` | `4.571` | `579.5 tok/s` | **`+13.08%`** | **`+93.16%` (1.93× BEATS)** |
-| **`distinct.n8`** | `304.24 / 305.06 tok/s` | **`335.97 / 347.39 tok/s`** | `6.80%` | `3.326` | `328.3 tok/s` | **`+10.43%`** | **`+2.34%` (BEATS)** |
-| **`distinct.n16`** | `383 tok/s` | **`419.24 / 419.92 tok/s`** | `0.33%` | `2.724` | `469.2 tok/s` | **`+9.46%`** | `-10.65%` |
-| **`distinct.n32`** | `546.08 / 549.65 tok/s` | **`589.03 / 594.35 tok/s`** | `1.81%` | `2.659` | `624.9 tok/s` | **`+7.87%`** | `-5.74%` |
+| Cell | Base `9d9b1bb` (med) | Wave 1 `051552f` (med) | Stacked Wave 2 `45d43bc` (med / peak) | Noise | Mean Accept | Wave 8 Baseline | Wave 2 vs Base | Wave 2 vs Wave 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`bench-decode M=1` (64 steps)** | `72.12 tok/s` | `67.36 tok/s` | `71.13 tok/s` (`14.06 ms`, 97 graphs) | — | `1.000` | `71.81 tok/s` | `-1.37%` | `-0.95%` |
+| **`cold.8192`** | `5,579.25 tok/s` | `6,221.40 tok/s` | **`6,376.06 / 6,383.85 tok/s`** *(SLAB=0: `6,395.59 / 6,447.97`)* | `0.24%` | `1.000` | `7,305.7 tok/s` | **`+14.28%`** | `-12.72%` |
+| **`cold.32768`** | `4,899.59 tok/s` | `5,600.96 tok/s` | **`6,458.61 / 6,471.13 tok/s`** *(SLAB=0: `6,516.48 / 6,518.31`)* | `0.39%` | `1.000` | `7,570.1 tok/s` | **`+31.82%`** | `-14.68%` |
+| **`plain.x1`** | `72.16 tok/s` | `73.10 tok/s` | **`71.87 / 73.27 tok/s`** *(Hold 7: `71.82 / 73.70`)* | `3.91%` | `1.008` | `71.81 tok/s` | `-0.40%` | **`+0.08%` (BEATS)** |
+| **`spec.x1.code`** | `171.22 tok/s` | `181.57 tok/s` | **`181.24 / 184.55 tok/s`** | `3.64%` | `5.227` | `227.5 tok/s` | **`+5.85%`** | `-20.33%` |
+| **`spec.x1.code2`** | `114.85 tok/s` | `117.14 tok/s` | **`134.82 / 139.42 tok/s`** | `6.83%` | `3.657` | `224.0 tok/s` | **`+17.39%`** | `-39.81%` *(prompt mismatch)* |
+| **`spec.x1.chat`** | `103.44 tok/s` | `116.69 tok/s` | **`115.88 / 118.36 tok/s`** | `4.28%` | `2.943` | `113.0 tok/s` | **`+12.03%`** | **`+2.55%` (BEATS)** |
+| **`spec.x1.chat2`** | `112.30 tok/s` | `125.31 tok/s` | **`126.10 / 126.88 tok/s`** | `1.23%` | `3.122` | `97.0 tok/s` | **`+12.29%`** | **`+30.00%` (BEATS)** |
+| **`copies.x4`** | `452.69 tok/s` | `509.84 tok/s` | **`516.08 / 545.16 tok/s`** | `11.27%` | `4.923` | `220.2 tok/s` | **`+14.00%`** | **`+134.37%` (2.34× BEATS)** |
+| **`copies.x16`** | `989.89 tok/s` | `1,119.34 tok/s` | **`1,161.06 / 1,187.27 tok/s`** | `4.51%` | `4.493` | `579.5 tok/s` | **`+17.29%`** | **`+100.36%` (2.00× BEATS)** |
+| **`distinct.n8`** | `304.24 tok/s` | `335.97 tok/s` | **`329.43 / 334.88 tok/s`** | `3.31%` | `3.446` | `328.3 tok/s` | **`+8.28%`** | **`+0.34%` (BEATS)** |
+| **`distinct.n16`** | `383.00 tok/s` | `419.24 tok/s` | **`437.22 / 446.58 tok/s`** | `4.28%` | `2.563` | `469.2 tok/s` | **`+14.16%`** | `-6.82%` |
+| **`distinct.n32`** | `546.08 tok/s` | `589.03 tok/s` | **`614.95 / 619.41 tok/s`** | `1.45%` | `2.556` | `624.9 tok/s` | **`+12.61%`** | `-1.59%` |
+| **`sparkdash.c32.code`** | `1,597.45 tok/s` | — | **`1,746.73 / 1,832.05 tok/s`** | `9.77%` | `7.529` | `1,644.2 tok/s` | **`+9.34%`** | **`+6.24%` (BEATS)** |
 
-**Wave 1 Lane C Highlights (zero edits to `kernels/`):**
-- **Beats Wave 8 median on 6 of 12 Wave-8 cells:** **`copies.x4` `+131.53%`** (`509.84` vs `220.2`), **`copies.x16` `+93.16%`** (`1,119.34` vs `579.5`), **`spec.x1.chat2` `+29.19%`** (`125.31` vs `97.0`), **`spec.x1.chat` `+3.27%`** (`116.69` vs `113.0`), **`distinct.n8` `+2.34%`** (`335.97` vs `328.3`), and **`plain.x1` `+1.80%`** (`73.10` vs `71.81`).
-- **Prefill gains (`pkg/` only):** 2-stage double-buffered `cp.async` raw-FP8 `k_hc_inject_down_fp16_prefill` (0 B spills) cut `hc_down` by **2.0×** (`263.14 -> 132.10 ms` at 8K, `913.99 -> 477.03 ms` at 32K), lifting `cold.8192` `+11.5%` (`5,579 -> 6,221.40 med / 6,333.05 peak`) and `cold.32768` `+14.3%` (`4,900 -> 5,600.96 med / 5,613.04 peak`) while keeping 16,384-row `kl-eval prefill = 0.021599 <= 0.021930`. Over 60% of remaining 8K/32K prefill time sits in `kernels/` (`moe_gu/down = 1,723 ms`, `attn_prefill = 854 ms`, `gdn = 323 ms` at 32K).
-- **DFlash2 `spec.x1.code` / `code2` root-cause findings:**
-  - Zero-`dtod` ReplaySSM direct-write (`0.68 ms (96) -> 0.05 ms (5)`), graphed `absorb_pending_taps`, fused `k_mxfp8_gate_up_swiglu_small_m_tc`, and register-unpacked `k_mxfp8_gemm_small_m_tc` cut ungraphed `dflash` from `2.75 ms (103)` to `2.31 ms (98)` and lifted `spec.x1.code` (`171.2 -> 181.57–185.74`) and `spec.x1.chat` (`103.4 -> 116.69–122.16`).
-  - `spec.x1.code2` (`accept = 2.98`) vs Wave 8 (`224.0`, `accept = 5.97`) is caused by a prompt suite difference: `bench/prompts.py` uses a dense C11 `stdatomic.h` ring buffer (`max_tokens=128`), whereas Wave 8's `code2` prompt was Python `is_palindrome`/quicksort (`max_tokens=400`). A live `Q4_DFLASH_SHORTLIST=0` A/B measured `accept = 2.909` on `code2` and `4.741` on `code`, confirming the 64K shortlist does not drop C11 tokens and our tap/ring configuration matches Wave 8 exactly.
-- **Batched distinct gains + `24/24` exact parity:** Raising the cuBLASLt threshold in `q4_cuda_g_f16_matvec_bf16` to `m > 256` with our 0-ULP `TM=4×TN=8` `k_f16_matvec_bf16_4w_tile` kernel restored `24/24` exact SHA-256 parity across `x1`/`x4`/`x16`, while enabling fast Tensor Core prefill + fused HC inject in `prefill_batch_slots` (distinct-only) lifted `distinct.n8` to **`335.97 tok/s`** (`+10.4%`, beating Wave 8) and `distinct.n32` to **`589.03 tok/s`** (`+7.9%`).
+**Stacked Wave 2 Highlights (`45d43bc` = Lane A Wave 2 `fe93d5d` + Lane B Wave 2 `51ed676` + Lane C `0dbe166`):**
+- **Beats Wave 8 median on 7 of 13 cells:** **`copies.x4` `+134.37%`** (`516.08` vs `220.2`), **`copies.x16` `+100.36%`** (`1,161.06` vs `579.5`), **`spec.x1.chat2` `+30.00%`** (`126.10` vs `97.0`), **`sparkdash.c32.code` `+6.24%`** (`1,746.73` vs `1,644.2`), **`spec.x1.chat` `+2.55%`** (`115.88` vs `113.0`), **`distinct.n8` `+0.34%`** (`329.43` vs `328.3`), and **`plain.x1` `+0.08%`** (`71.87` vs `71.81`).
+- **Major 32K prefill & distinct-batch jumps:** QSA sparse prefill (`B=2048`) + Lane B Wave 2 `C=32` WY GDN + Lane A Wave 2 zero-slice FP16-TC MoE and small-M dense/HC kernels lifted **`cold.32768` by `+31.82%` over base (`4,899.59 -> 6,458.61`, `6,516.48` with `Q4_MOE_SLAB=0`)**, **`cold.8192` by `+14.28%` (`5,579.25 -> 6,376.06`, `6,395.59` with `Q4_MOE_SLAB=0`)**, **`distinct.n32` to `614.95 tok/s` (`-1.59%` of Wave 8)**, and **`distinct.n16` to `437.22 tok/s` (`+14.16%` over base)**.
+- **DFlash2 Step-2 chaining by default (`n_dec <= 4`):** Lifted `spec.x1.code` mean accept from `4.741 -> 5.227` and `spec.x1.code2` from `117.14 -> 134.82 tok/s` (`+15.1%`, `accept 2.977 -> 3.657`), while keeping `copies.x16` unchained (`1,161.06 med / 1,187.27 peak`) and `24/24` SHA-256 bit-exact.
+- **DFlash2 `spec.x1.code2` prompt difference:** `bench/prompts.py` uses a dense C11 `stdatomic.h` ring buffer (`max_tokens=128`), whereas Wave 8's `code2` prompt was Python `is_palindrome`/quicksort (`max_tokens=400`). A live `Q4_DFLASH_SHORTLIST=0` A/B confirmed the 64K shortlist does not drop C11 tokens.
 
 ### 2.1 Phase 10 A/B Decision Matrices (Measured Live GB10, `GPU_APPS=0`)
 
@@ -82,61 +81,84 @@ All Blood numbers below are **live GB10 measurements** (`GPU_APPS=0`, `max_token
 
 ---
 
-## 3. Verbatim Live GB10 Quality, Parity & Spill Gates (Wave-C3 Final, `GPU_APPS=0`, Zero Env Vars)
+## 3. Verbatim Live GB10 Quality, Parity & Spill Gates (Stacked Wave 2 `45d43bc`, `GPU_APPS=0`, Zero Env Vars)
 
 ### 3.1 Build & Spill Verification
 - **`libq4_glue.so`:** **`GLUE_NONZERO_SPILLS=0`**, **`GLUE_NONZERO_STACK=0`** across all companion kernels (`k_hc_inject_down_fp16_prefill<0/1>` 128 regs / 0 B spill, `k_f16_matvec_bf16_4w_tile` 126 regs / 0 B spill, `k_mxfp8_gate_up_swiglu_small_m_tc` 88 regs / 0 B spill, `k_mxfp8_gemm_small_m_tc<8/16>` 71/89 regs / 0 B spill, `k_gdn_ssm_exact<4>` 72 regs / 0 B spill).
+- **`libq4_kernels.so` (`main @ 45d43bc`):** `WARNINGS=0`, `EXPORTS=50`, `KERN_NONZERO_SPILLS=1`, `KERN_NONZERO_STACK=1` — single spill in `q4_mxfp8_hc.cu` (`q4::k_hc_mxfp8_down_act_small_m<32>` at 128 regs: `8 bytes stack frame, 4 bytes spill stores, 4 bytes spill loads` when built with Makefile `-lineinfo`).
 - **Local Toolchain & Harness Verification:**
   - `blood check`: `ok: check` (all 7 packages)
   - `blood lint pkg/cuda_ffi pkg/weights pkg/model pkg/tokenizer pkg/spec pkg/server pkg/app`: `ok: 0 lint findings`
   - `BLOOD_NO_VERDICT_CACHE=1 blood test`: `26/26 passed, 0 failed, 0 skipped, 0 refused`
   - `python3 -B bench/test_harness.py`: `4/4 OK`
 
-### 3.2 `bench-decode M=1` (Wave-C3 Final, Zero Env Vars)
+### 3.2 `bench-decode M=1` (Stacked Wave 2 `45d43bc`, Hold 7 Clean, Zero Env Vars)
 ```text
-loaded_vram_bytes: weights=20088363424 kv=2685436168 gdn=4259414016 scratch=1561815040
-bench_decode_m1: steps=64 total_ms=950.1053 ms_per_tok=14.845395 tok_s=67.360954 graphs_replayed=65 last_tok=126
+loaded_vram_bytes: weights=20088363424 kv=2685436168 gdn=4259414016 scratch=1582917632
+bench_decode_m1: steps=64 total_ms=899.73303 ms_per_tok=14.058329 tok_s=71.13221 graphs_replayed=97 last_tok=126
 BENCH_OK
 ```
 
 ### 3.3 Full `24/24` Exact SHA-256 Parity (`bench/parity_check.py --max-tokens 64`, Zero Env Vars)
 `passed: 24, total: 24, all_passed: true, negative_control_ok: true` across `x1`, `x4` (lanes `0, 3`), and `x16` (lanes `0, 8, 15`) comparing plain vs Option B DFlash2 speculative decoding:
 - `code`: `a415b3ca81d04705a30ab40e8dd5bc9222ffafa4e6612d3ba79c9278841dc0a5` (all 6 cells `match: true`, `all_lanes_match: true`)
-- `code2`: `35af824bc45a5615c7285d11cfb5920763d122a4d115849797e5e0b34090e3bb` (all 6 cells `match: true`, `all_lanes_match: true`)
-- `chat`: `ca6d02c8277643e9ca74425d422b7defa5e4e7403d9f279b4c1232201f33e7e1` (all 6 cells `match: true`, `all_lanes_match: true`)
-- `chat2`: `9cc75e93178bbd8901124cc15e1d985472400d5af789f9833bb0b52674688035` (all 6 cells `match: true`, `all_lanes_match: true`)
+- `code2`: `fc24bb76bda048d5f24f1b590badcb14793ac558614a9f4f3947d97e27909bef` (all 6 cells `match: true`, `all_lanes_match: true`)
+- `chat`: `1e929d9bd3879822fd9a656026679a496710cd961f10b68e41f188ab0a84afaf` (all 6 cells `match: true`, `all_lanes_match: true`)
+- `chat2`: `02b3ff99d1a17869873dbe461fcca16c25719aa20df6dab7cd689ce31be28ef6` (all 6 cells `match: true`, `all_lanes_match: true`)
 
-### 3.4 Full 16,384-Row KL Gate (`kl-eval` vs `hf_ref_top128_8x2048.safetensors`) — BOTH Decode AND Prefill PASS!
+### 3.4 Full 16,384-Row KL Gate & Isolation Matrix (`kl-eval` vs `hf_ref_top128_8x2048.safetensors`, Zero Env Vars)
 
-| Mode & Configuration (Wave-C3 Final, zero env vars) | Rows | `mean_kl` | `max_kl` | `argmax_misses` | Elapsed | Gate (`<= 0.021930`) |
+| Mode & Configuration (`GPU_APPS=0`, zero env vars) | Rows | `mean_kl` | `max_kl` | `argmax_misses` | Elapsed | Hard Gate (`<= 0.021930`) |
 |---|---:|---:|---:|---:|---:|---|
-| **`prefill` (`M=2048`, default zero env vars)** | `16,384` | **`0.0215985`** | `7.3024` | `705` | **`6.590 s`** | **`KL_GATE_PASS`** (`-0.000331` margin) |
-| **`decode16` (`M=16`, default zero env vars)** | `16,384` | **`0.0202454`** | `9.0708` | `689` | **`36.787 s`** | **`KL_GATE_PASS`** (`-0.001685` margin) |
+| **`decode16` (`45d43bc` full stacked Wave 2)** | `16,384` | **`0.0193849`** | `10.8074` | `645` | `48.556 s` | **PASS** (`-0.002545` margin) |
+| **`prefill` (`45d43bc` full stacked Wave 2)** | `16,384` | `0.0232058` | `7.0886` | `722` | `9.176 s` | **FAIL** (`+0.001276` above `0.021930`) |
+| **`prefill` (`45d43bc` + Wave 1 `q4_attn_glue` `6d9a7d0` isolation)** | `16,384` | **`0.0219257`** | `5.7860` | `734` | **`6.662 s`** | **PASS** (`-0.000004` margin) |
+| `prefill` (Lane B W1 `6d9a7d0` + runtime `0dbe166`) | `16,384` | **`0.0218640`** | `6.9620` | `705` | `7.780 s` | **PASS** (`-0.000066` margin) |
+| `prefill` (Lane A W1 `ca2ae5c` + Lane B W2 `gdn`/`hs` + W1 `attn_glue`) | `16,384` | `0.0229110` | `6.1390` | `759` | `7.090 s` | FAIL (`+0.000981` Lane A W1 MoE drift) |
+| `prefill` (Lane A W1 `ca2ae5c` + Lane B W2 `51ed676` full) | `16,384` | `0.0241970` | `6.4220` | `750` | `6.700 s` | FAIL (`+0.000981` A-W1 + `+0.001286` B-W2 `attn_glue`) |
+
+**Exact KL Attribution:** Lane A Wave 2 (`fe93d5d`) fully eliminated Wave 1's `+0.00099` MoE prefill drift (`0.022911 -> 0.021926`, passing `<= 0.021930`). The remaining `+0.001280` excess on full `45d43bc` (`0.021926 -> 0.023206`) comes strictly from Lane B Wave 2 (`51ed676`)'s `q4_attn_glue.cu` Q8 attention (`LOG2_255 + dp4a_u8s8`).
 
 ---
 
-## 4. Verbatim `Q4_PROFILE=2` Breakdown (Wave-C2/C3 Live GB10, `GPU_APPS=0`)
+## 4. Verbatim `Q4_PROFILE=2` Breakdown (Stacked Wave 2 `45d43bc`, Live GB10, `GPU_APPS=0`)
+
+*(Note: `Q4_PROFILE=2` inserts per-kernel syncs; Hold 6 `[7/7]` also experienced background host contention on `cold.8192`/`cold.32768` where clean unprofiled Hold 7 ran at `6,376 / 6,459 tok/s`, so relative kernel shares remain directly diagnostic.)*
 
 ```text
-# cold.8192 (M=7490, 1 chunk, Q4_PROFILE=2):
-PROF[sync=10 M=1 tot=1073.79ms]: hc_down=132.10(81) hc_up=57.40(81) hc_inj=2.14(2) exl3_dense=81.40(40) f16_mv=26.14(68) gdn=80.58(30) attn_prep=11.26(10) moe_route=9.77(40) moe_gu=216.04(40) moe_down=215.26(40) moe_sh=59.84(40) head=1.53(1) ple=7.07(4) dtod=0.79(5) exl3_prefill=112.42(90) attn_prefill=60.07(10)
+# cold.8192 (M=7490, 1 chunk, Q4_MOE_SLAB=4096 -> 2 slabs, Q4_PROFILE=2):
+PROF[sync=12 M=1 tot=1537.85ms]: hc_down=163.28(81) hc_up=80.73(81) hc_inj=1.39(2) exl3_dense=141.07(50) f16_mv=31.12(68) gdn=88.30(30) attn_prep=12.88(10) moe_route=15.91(80) moe_gu=391.35(80) moe_down=298.91(80) moe_sh=78.03(80) head=1.50(1) ple=11.20(4) dtod=0.91(5) exl3_prefill=175.81(90) attn_prefill=40.32(10) qsa=5.14(20)
 
-# cold.32768 (M=29873, 4 chunks, Q4_PROFILE=2):
-PROF[sync=11 M=1 tot=4782.10ms]: hc_down=477.03(321) hc_up=226.79(321) hc_inj=4.52(5) exl3_dense=312.40(160) f16_mv=62.38(268) gdn=323.30(120) attn_prep=45.71(40) moe_route=37.47(160) moe_gu=866.23(160) moe_down=857.25(160) moe_sh=237.12(160) head=1.50(1) ple=27.90(14) dtod=0.50(5) exl3_prefill=447.53(360) attn_prefill=854.49(40)
+# cold.32768 (M=29873, 4 chunks, Q4_MOE_SLAB=4096 -> 7 slabs, Q4_PROFILE=2):
+PROF[sync=13 M=1 tot=6389.08ms]: hc_down=599.26(321) hc_up=339.44(321) hc_inj=4.97(5) exl3_dense=568.37(200) f16_mv=78.86(268) gdn=354.70(120) attn_prep=53.97(40) moe_route=66.16(280) moe_gu=1614.17(280) moe_down=1331.17(280) moe_sh=329.34(280) head=1.67(1) ple=41.00(14) dtod=0.62(5) exl3_prefill=722.88(360) attn_prefill=221.64(40) qsa=60.86(80)
 
-# spec.x1.code M=8 verify + M=7 DFlash2 (--no-graph, Q4_PROFILE=2):
-PROF[sync=36 M=8 tot=24.61ms]: hc_down=1.96(81) hc_up=1.74(81) hc_inj=0.55(80) exl3_dense=5.56(130) f16_mv=0.72(62) gdn=1.03(30) attn_prep=0.09(10) attn_gqa=0.24(10) moe_route=0.93(40) moe_gu=5.22(40) moe_down=3.03(40) moe_sh=1.80(40) head=1.70(1) dtod=0.05(5)
-PROF[sync=35 M=7 tot=2.93ms]: dflash=2.31(98) df_head=0.52(1) df_sel=0.10(1)
+# spec.x1.code (graphed verify + DFlash2 Step-2 chain, Q4_PROFILE=2):
+PROF[sync=15 M=69 tot=3.99ms]: dtod=0.83(23) dflash=0.86(22) graph=2.30(1)
+PROF[sync=16 M=0 tot=22.99ms]: graph=22.99(1)
+PROF[sync=17 M=0 tot=2.52ms]: graph=2.52(2)
+
+# distinct.n16 (active batch M=48 -> M=15 verify + DFlash2, Q4_PROFILE=2):
+PROF[sync=37 M=48 tot=60.72ms]: hc_down=3.88(81) hc_up=3.36(81) hc_inj=0.69(80) exl3_dense=9.25(130) f16_mv=1.92(62) gdn=4.03(30) attn_prep=0.14(10) attn_gqa=0.53(10) moe_route=1.94(40) moe_gu=19.87(40) moe_down=10.32(40) moe_sh=2.77(40) head=1.92(1) ple=0.04(1) dtod=0.06(5)
+PROF[sync=38 M=24 tot=3.86ms]: dflash=3.25(73) df_head=0.41(1) df_sel=0.20(1)
+
+# distinct.n32 (active batch M=114 -> M=81 -> M=32 verify + DFlash2, Q4_PROFILE=2):
+PROF[sync=58 M=96 tot=5.08ms]: dflash=3.55(73) df_head=0.90(1) df_sel=0.63(1)
+PROF[sync=59 M=114 tot=90.73ms]: hc_down=6.02(81) hc_up=4.46(81) hc_inj=0.01(1) exl3_dense=17.82(130) f16_mv=3.44(62) gdn=8.11(30) attn_prep=0.22(10) attn_gqa=1.16(10) moe_route=3.02(40) moe_gu=25.64(40) moe_down=13.36(40) moe_sh=4.49(40) head=2.84(1) ple=0.06(1) dtod=0.06(5)
+PROF[sync=61 M=81 tot=78.56ms]: hc_down=5.30(81) hc_up=5.41(81) hc_inj=0.01(1) exl3_dense=14.23(130) f16_mv=2.74(62) gdn=6.70(30) attn_prep=0.18(10) attn_gqa=0.84(10) moe_route=2.28(40) moe_gu=22.70(40) moe_down=11.64(40) moe_sh=3.74(40) head=2.68(1) ple=0.05(1) dtod=0.06(5)
 ```
 
 ---
 
-## 5. Remaining Headroom & Next-Wave Opportunities
+## 5. Remaining Headroom & Wave 3 Opportunities
 
-1. **`cold.8192` / `cold.32768` (`5,579 / 4,900` vs `7,306 / 7,570`):** Remaining gap is split between `moe_gu + moe_down` (~380–400 ms), `exl3_prefill + exl3_dense` (~272 ms), and host/PLE/chunk overhead between 4K prefill chunks.
-2. **`spec.x1.code / code2` (`171.2 / 114.9` vs `227.5 / 224.0`):** `M=8` graphed verify (`~24 ms` vs `~18 ms` target) and adding inter-row 16-bit rounding inside `k_gdn_decode_ssm` (`Q4_FLAG_REPLAY_SSM`) so `M=2..16` can use native Phase 10 ReplaySSM directly.
-3. **`distinct.n32` (`546.1` vs `624.9`):** Adding a 0-ULP batch-invariant `M > 256` exact prefill path (or prefix-independent batched short-prompt prefill) would recover the ~25 tok/s traded for arrival-timing-independent `24/24` parity.
-4. **Spill hygiene in `kernels/`:** Eliminate the single remaining `8 B` stack/spill in `k_attn_prefill_fa2<16,32>` (`q4_attn_glue.cu`).
+1. **Prefill KL Gate (`0.023206 -> <= 0.021930`):** Tighten `q4_attn_glue.cu` Q8 quantization/rescale precision in Lane B Wave 3 so stacked `kl-eval prefill` drops back `<= 0.021930` (already proven `0.021926` with Wave 1 `q4_attn_glue`).
+2. **Prefill `cold.8192` / `cold.32768` (`6,376 / 6,459` vs `7,306 / 7,570`):**
+   - **Runtime (`pkg/`):** Disable `Q4_MOE_SLAB=4096` default now that Lane A Wave 2 eliminated the 31-slice MoE penalty at `M=8192` (Hold 7 A/B already measured `+57.9 tok/s` at 32K -> `6,516.48` and `+19.5 tok/s` at 8K -> `6,395.59` with `Q4_MOE_SLAB=0`).
+   - **Lane A (`kernels/`):** `moe_gu + moe_down` (`46%` of 32K prefill) + `exl3_prefill + exl3_dense` (`20%`) + `hc_down + hc_up` (`15%`) remain the top 81% of prefill time; also eliminate the single `8 B` stack / `4 B` spill in `k_hc_mxfp8_down_act_small_m<32>` (`q4_mxfp8_hc.cu`).
+   - **Lane B (`kernels/`):** `gdn` (`355 ms` at 32K) and `attn_prefill + qsa` (`283 ms` at 32K) are the remaining 10% of 32K prefill.
+3. **Small-M / Distinct (`distinct.n16 = 437.22`, `distinct.n32 = 614.95`, `spec.x1.code = 181.24`):**
+   - At `M=48..114`, `moe_gu + moe_down` is `43–50%` of verify step time (`30.19 ms / 60.72 ms` at `M=48`, `39.00 ms / 90.73 ms` at `M=114`) and `exl3_dense` is `15–20%`; further FP16-TC MoE / dense M=32..128 tuning pushes `distinct.n32` cleanly past Wave 8 `624.9` and `distinct.n16` toward `469.2`.
+   - At `M=8..15` (`spec.x1.code`), `M=8` graphed verify is `22.7–23.0 ms` (`exl3_dense` + `moe_gu/down` + `hc` + `gdn`); native FP16-rounded `ReplaySSM` in `q4_gdn.cu` + faster `M=8..16` EXL3 MoE/dense directly lifts `spec.x1.code`.
 
 ---
 
