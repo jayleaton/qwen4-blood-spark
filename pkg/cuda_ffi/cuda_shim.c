@@ -538,6 +538,7 @@ typedef struct {
     int32_t (*dflash2_kv_absorb)(const void *, const void *, void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, float, float, void *);
     int32_t (*dflash2_kv_absorb_dev)(const void *, const void *, const void *, void *, void *, int32_t, int32_t, int32_t, int32_t, float, float, void *);
     int32_t (*dflash2_kv_absorb_batched)(const void *, const void *, const void *, const void *, void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float, float, void *);
+    int32_t (*hc_inject_down_act_m16)(void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, float, uint32_t, void *);
 } q4_glue_t;
 
 static q4_glue_t g_glue;
@@ -707,6 +708,15 @@ static inline int hc_up_tc_enabled(void) {
     static int cached = -1;
     if (__builtin_expect(cached < 0, 0)) {
         const char *e = getenv("Q4_HC_UP_TC");
+        cached = (e && e[0] == '0') ? 0 : 1;
+    }
+    return cached;
+}
+
+static inline int hc_m16_fused_enabled(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_HC_M16_FUSED");
         cached = (e && e[0] == '0') ? 0 : 1;
     }
     return cached;
@@ -1788,6 +1798,7 @@ static void try_load_glue_near(const char *kernels_cpath) {
     g_glue.dflash2_kv_absorb = dlsym(glib, "q4g_dflash2_kv_absorb");
     g_glue.dflash2_kv_absorb_dev = dlsym(glib, "q4g_dflash2_kv_absorb_dev");
     g_glue.dflash2_kv_absorb_batched = dlsym(glib, "q4g_dflash2_kv_absorb_batched");
+    g_glue.hc_inject_down_act_m16 = dlsym(glib, "q4g_hc_inject_down_act_m16");
 }
 
 static void warmup_cublaslt_plans(void);
@@ -2019,6 +2030,33 @@ int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weight
         return rc;
     }
 
+    // 1a. Fused M=2..16 single-pass RMSNorm + weight-reuse HC Down+Act (0-ULP [ROW0-INV], CUDA-Graph safe):
+    //     Eliminates 34x redundant H RMSNorm across CTAs at M=2..16 and exports rinv to split_part + 262144!
+    //     (M=1 stays on native 1-launch PDL kernel so single-token decode pays zero extra kernel-launch barrier.)
+    if (m >= 2u && m <= 16u && hc_m16_fused_enabled() && g_glue.hc_inject_down_act_m16 &&
+        w->down.k == 8192u && w->hc_lowrank == 256u && split_part != 0 && counters != 0) {
+        uint64_t t0 = prof_begin(stream);
+        g_last_hc_h_ptr = h_in;
+        g_last_hc_rinv_ptr = split_part + 262144ull;
+        g_last_hc_m = m;
+        int32_t rc = g_glue.hc_inject_down_act_m16(
+            (void *)(uintptr_t)h_in,
+            NULL,
+            NULL,
+            (const void *)(uintptr_t)w->hc_norm,
+            (const void *)(uintptr_t)w->down.codes,
+            (const void *)(uintptr_t)w->down.scales,
+            (void *)(uintptr_t)act_out,
+            w->has_inject ? (void *)(uintptr_t)inj_out : NULL,
+            (void *)(uintptr_t)split_part,
+            (void *)(uintptr_t)counters,
+            (int32_t)m, (int32_t)w->down.n, (int32_t)w->down.k, (int32_t)w->hc_lowrank,
+            w->eps, flags, (void *)(uintptr_t)stream
+        );
+        prof_end(PROF_HC_DOWN, t0, stream, m);
+        return rc;
+    }
+
     // 1b. Medium/High-M batched verify (M = 64..256) and deterministic distinct-batch prefill (FLAG_DET_PREFILL):
     //     BM=64/BN=64/SK=8 0-ULP FP16-TC HC Down+Act (0-ULP bit-exact with M=1, shares rinv with HC Up!).
     if (m >= 64u && (m <= 256u || (flags & (1u << 18))) && !g_in_graph_capture && hc_up_tc_enabled() && w->down.k == 8192u && w->hc_lowrank == 256u &&
@@ -2235,6 +2273,30 @@ int32_t q4_cuda_k_hc_inject_down_act(uint64_t stream, uint64_t h_inout, uint64_t
         prof_end(PROF_HC_DOWN, t0, stream, m);
         return rc;
     }
+    // Fused 0-ULP bit-exact inject + single-pass RMSNorm + weight-reuse HC Down+Act for M = 2..16 (CUDA-Graph safe).
+    if (m >= 2u && m <= 16u && hc_m16_fused_enabled() && g_glue.hc_inject_down_act_m16 &&
+        w->down.k == 8192u && w->hc_lowrank == 256u && split_part != 0 && counters != 0) {
+        uint64_t t0 = prof_begin(stream);
+        g_last_hc_h_ptr = h_inout;
+        g_last_hc_rinv_ptr = split_part + 262144ull;
+        g_last_hc_m = m;
+        int32_t rc = g_glue.hc_inject_down_act_m16(
+            (void *)(uintptr_t)h_inout,
+            (const void *)(uintptr_t)y_prev,
+            (const void *)(uintptr_t)inj_prev,
+            (const void *)(uintptr_t)w->hc_norm,
+            (const void *)(uintptr_t)w->down.codes,
+            (const void *)(uintptr_t)w->down.scales,
+            (void *)(uintptr_t)act_out,
+            w->has_inject ? (void *)(uintptr_t)inj_out : NULL,
+            (void *)(uintptr_t)split_part,
+            (void *)(uintptr_t)counters,
+            (int32_t)m, (int32_t)w->down.n, (int32_t)w->down.k, (int32_t)w->hc_lowrank,
+            w->eps, flags, (void *)(uintptr_t)stream
+        );
+        prof_end(PROF_HC_DOWN, t0, stream, m);
+        return rc;
+    }
     // Fused 0-ULP bit-exact inject + rinv_det + BM=64/BN=64/SK=8 HC Down+Act for batched verify (M = 64..256).
     if (m >= 64u && (m <= 256u || (flags & (1u << 18))) && !g_in_graph_capture && hc_up_tc_enabled() &&
         w->down.k == 8192u && w->hc_lowrank == 256u && g_glue.hc_inject_down_act_prefill_tc &&
@@ -2356,13 +2418,15 @@ int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_
     }
 
     // 0. Lane 2 Phase 9 Native Qwen4 GatedResidual HC Up+Mix (Q4_FLAG_HC_GATED_RESIDUAL = 1u << 16):
-    //    Consumes static .bss g_hc_rinv written by q4_hc_mxfp8_down_act (zero extra H RMSNorm pass!).
-    //    - M = 1..256: 0-ULP [ROW0-INV] FP16 Tensor Core (PDL chained from hc_down_act!)
-    //    - M = 257..8192: wide 64x64 exact FP16 Tensor Core prefill (cos=0.999990, zero E4M3 act quant!)
+    //    Consumes either external rinv_ptr (written by fused M=1..16 hc_inject_down_act_m16)
+    //    or static .bss g_hc_rinv written by q4_hc_mxfp8_down_act (zero extra H RMSNorm pass!).
     if (hc_native_enabled() && g_kern.hc_mxfp8_up_mix && m <= 8192u &&
-        w->down.k == 8192u && w->hc_lowrank == 256u && g_last_hc_rinv_ptr == 0) {
+        w->down.k == 8192u && w->hc_lowrank == 256u &&
+        (g_last_hc_rinv_ptr == 0 || (m <= 16u && g_last_hc_h_ptr == h_in && g_last_hc_m == m))) {
         uint64_t t0 = prof_begin(stream);
+        uint64_t rinv_ptr = (g_last_hc_rinv_ptr != 0 && g_last_hc_h_ptr == h_in && g_last_hc_m == m) ? g_last_hc_rinv_ptr : 0ull;
         g_last_hc_normed_h_ptr = 0;
+        g_last_hc_rinv_ptr = 0;
         k_hc_mxfp8_desc_t d;
         memset(&d, 0, sizeof(d));
         d.h_in = (const void *)(uintptr_t)h_in;
@@ -2374,7 +2438,7 @@ int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_
         d.act = (void *)(uintptr_t)act_in;
         d.inj = w->has_inject ? (void *)(uintptr_t)inj_in : NULL;
         d.x_out = (void *)(uintptr_t)x_out;
-        d.h_out = NULL; // Read static .bss g_hc_rinv[8192 * 4] written by q4_hc_mxfp8_down_act
+        d.h_out = (void *)(uintptr_t)rinv_ptr; // External rinv (M<=16 fused) or NULL (static .bss g_hc_rinv)
         d.m = (int32_t)m;
         d.k = (int32_t)w->down.k;
         d.low = (int32_t)w->hc_lowrank;
@@ -2540,41 +2604,17 @@ int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_
     return g_kern.hc_mxfp8_up_mix(&d, (void *)(uintptr_t)stream);
 }
 
-static inline uint32_t choose_gb10_sk_c(uint32_t n, uint32_t k) {
-    const uint32_t nb = n >> 7;
-    const uint32_t k_supers = k >> 7;
-    if (nb >= 96u) return 1u;
-    if (nb == 64u && k_supers >= 6u) return 3u;
-    if (nb == 32u && k_supers >= 6u) return 6u;
-    if (nb == 16u && k_supers >= 12u) return 12u;
-    if (nb == 16u && k_supers >= 4u) return 4u;
-    if (nb == 4u && k_supers >= 16u) return 16u;
-    if (nb == 4u && k_supers >= 12u) return 12u;
-    if (nb < 48u && k_supers >= 3u) {
-        uint32_t sk = (96u + nb - 1u) / nb;
-        if (sk > k_supers) sk = k_supers;
-        if (sk > 12u) sk = 12u;
-        return sk < 1u ? 1u : sk;
-    }
-    return 1u;
-}
-
 int32_t q4_cuda_k_exl3_dense_decode_typed(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_out, uint64_t split_z, uint64_t counters, uint32_t m, int32_t y_dtype, uint32_t flags) {
     // Hybrid 0-ULP batch-invariant EXL3 FP16 TC dispatch:
-    //   M = 33..64, N >= 512  : BN=32 split-K (M_TILES=4, 2 CTAs/SM, L2-resident <=2 MiB split_part)
-    //   M > 64,     N >= 2048 : single-pass BM=32/64 BN=128 (zero split_part DRAM traffic!)
+    //   M = 1..64             : Lane A Wave 6 zero-split_z in-CTA native EXL3 decode
+    //   M > 64,   N >= 2048   : single-pass BM=32/64 BN=128 (or native when Q4_EXL3_GLUE_MAX_M=0)
     if (y_dtype == 1 && !g_in_graph_capture &&
         split_z != 0 && counters != 0 &&
         (w->bpw == 4u || w->bpw == 6u) && (w->n & 127u) == 0u && (w->k & 127u) == 0u &&
         g_glue.exl3_dense_tc_det &&
-        ((m >= 33u && m <= 64u && w->n >= 512u) || (m > 64u && w->n >= 2048u))) {
+        (m > 64u && w->n >= 2048u)) {
         uint64_t xh_bytes = ((uint64_t)m * (uint64_t)w->k * 2u + 255u) & ~255ull;
-        uint64_t sp_bytes = 0ull;
-        if (m <= 64u) {
-            uint32_t sk = choose_gb10_sk_c(w->n, w->k);
-            sp_bytes = ((uint64_t)sk * (uint64_t)m * (uint64_t)w->n * 4u + 255u) & ~255ull;
-        }
-        uint64_t ws_xh = ensure_prefill_ws(xh_bytes + sp_bytes);
+        uint64_t ws_xh = ensure_prefill_ws(xh_bytes);
         if (ws_xh != 0) {
             uint64_t t0 = prof_begin(stream);
             int32_t rc = g_glue.exl3_dense_tc_det(

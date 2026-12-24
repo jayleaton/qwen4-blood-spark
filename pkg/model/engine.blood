@@ -363,6 +363,7 @@ pub struct Qwen4Engine {
     pub gdn_pool: GdnStatePool
     pub arena: ScratchArena
     pub graphs: DecodeGraphCache
+    pub commit_gdn_graph: u64
     pub stream: cuda_ffi.StreamHandle
     pub dflash_tap_layers: [u32; 5]
     pub kernels_abi_version: i32
@@ -489,6 +490,7 @@ pub fn Qwen4Engine.load_from_dir(
         gdn_pool,
         arena,
         graphs: DecodeGraphCache.new(),
+        commit_gdn_graph: 0u64,
         stream,
         dflash_tap_layers: [19u32, 23u32, 27u32, 31u32, 35u32],
         kernels_abi_version: abi_ver,
@@ -552,6 +554,7 @@ pub fn Qwen4Engine.load_synthetic(model_config: weights.Qwen4Config, engine_conf
         gdn_pool,
         arena,
         graphs: DecodeGraphCache.new(),
+        commit_gdn_graph: 0u64,
         stream,
         dflash_tap_layers: [19u32, 23u32, 27u32, 31u32, 35u32],
         kernels_abi_version: 1i32,
@@ -1672,50 +1675,110 @@ pub fn Qwen4Engine.flush_pending_gdn_commits(mut engine: Qwen4Engine) -> () need
         cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_slot_ids_dev, engine.host_slot_ids.view_of()[0u64..meta_bytes], s)?
         cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_slot_row_off_dev, engine.host_slot_row_off.view_of()[0u64..meta_bytes], s)?
         cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_slot_row_cnt_dev, engine.host_slot_row_cnt.view_of()[0u64..meta_bytes], s)?
-        if engine.ple_table.is_some() {
-            cuda_ffi.Cuda.g_ple_conv_replay_batched(
-                s,
-                engine.arena.replay_ple_key,
-                engine.gdn_pool.ple_conv,
-                engine.arena.batch_slot_ids_dev,
-                engine.arena.batch_slot_row_off_dev,
-                engine.arena.batch_slot_row_cnt_dev,
-                n_u32,
-                d * 4u32,
-            )?
-        }
-        let gdn_idx: u32 = 0u32
-        for l in 0u64..engine.model_weights.layers.len() {
-            let lw = engine.model_weights.layers[l]
-            if lw.attn is .Gdn(g) {
-                let gi = gdn_idx.to_u64()
-                cuda_ffi.Cuda.g_gdn_state_replay_batched(
+        if n == 1u64 && engine.config.enable_cuda_graph {
+            if engine.commit_gdn_graph == 0u64 {
+                cuda_ffi.Cuda.graph_begin_capture(s)?
+                let cap_ok = try {
+                    if engine.ple_table.is_some() {
+                        cuda_ffi.Cuda.g_ple_conv_replay_batched(
+                            s,
+                            engine.arena.replay_ple_key,
+                            engine.gdn_pool.ple_conv,
+                            engine.arena.batch_slot_ids_dev,
+                            engine.arena.batch_slot_row_off_dev,
+                            engine.arena.batch_slot_row_cnt_dev,
+                            1u32,
+                            d * 4u32,
+                        )?
+                    }
+                    let gdn_idx: u32 = 0u32
+                    for l in 0u64..engine.model_weights.layers.len() {
+                        let lw = engine.model_weights.layers[l]
+                        if lw.attn is .Gdn(g) {
+                            let gi = gdn_idx.to_u64()
+                            cuda_ffi.Cuda.g_gdn_state_replay_batched(
+                                s,
+                                engine.arena.replay_qkv.offset(gi * engine.arena.replay_qkv_stride),
+                                engine.arena.replay_a.offset(gi * engine.arena.replay_a_stride),
+                                engine.arena.replay_b.offset(gi * engine.arena.replay_b_stride),
+                                g.conv1d,
+                                g.a_log,
+                                g.dt_bias,
+                                engine.gdn_pool.conv_live,
+                                engine.gdn_pool.ssm_live,
+                                engine.arena.batch_slot_ids_dev,
+                                engine.arena.batch_slot_row_off_dev,
+                                engine.arena.batch_slot_row_cnt_dev,
+                                1u32,
+                                num_gdn,
+                                gdn_idx,
+                                flags,
+                            )?
+                            gdn_idx += 1u32
+                        }
+                    }
+                    true
+                } catch {
+                    e => {
+                        let _ = (try cuda_ffi.Cuda.graph_end_capture(s)).ok()
+                        fail e
+                    }
+                }
+                let _ = cap_ok
+                let gh = cuda_ffi.Cuda.graph_end_capture(s)?
+                let ex = cuda_ffi.Cuda.graph_instantiate(gh)?
+                cuda_ffi.Cuda.graph_destroy(gh)?
+                engine.commit_gdn_graph = ex.raw
+            }
+            cuda_ffi.Cuda.graph_launch(cuda_ffi.GraphExecHandle { raw: engine.commit_gdn_graph }, s)?
+        } else {
+            if engine.ple_table.is_some() {
+                cuda_ffi.Cuda.g_ple_conv_replay_batched(
                     s,
-                    engine.arena.replay_qkv.offset(gi * engine.arena.replay_qkv_stride),
-                    engine.arena.replay_a.offset(gi * engine.arena.replay_a_stride),
-                    engine.arena.replay_b.offset(gi * engine.arena.replay_b_stride),
-                    g.conv1d,
-                    g.a_log,
-                    g.dt_bias,
-                    engine.gdn_pool.conv_live,
-                    engine.gdn_pool.ssm_live,
+                    engine.arena.replay_ple_key,
+                    engine.gdn_pool.ple_conv,
                     engine.arena.batch_slot_ids_dev,
                     engine.arena.batch_slot_row_off_dev,
                     engine.arena.batch_slot_row_cnt_dev,
                     n_u32,
-                    num_gdn,
-                    gdn_idx,
-                    flags,
+                    d * 4u32,
                 )?
-                gdn_idx += 1u32
+            }
+            let gdn_idx: u32 = 0u32
+            for l in 0u64..engine.model_weights.layers.len() {
+                let lw = engine.model_weights.layers[l]
+                if lw.attn is .Gdn(g) {
+                    let gi = gdn_idx.to_u64()
+                    cuda_ffi.Cuda.g_gdn_state_replay_batched(
+                        s,
+                        engine.arena.replay_qkv.offset(gi * engine.arena.replay_qkv_stride),
+                        engine.arena.replay_a.offset(gi * engine.arena.replay_a_stride),
+                        engine.arena.replay_b.offset(gi * engine.arena.replay_b_stride),
+                        g.conv1d,
+                        g.a_log,
+                        g.dt_bias,
+                        engine.gdn_pool.conv_live,
+                        engine.gdn_pool.ssm_live,
+                        engine.arena.batch_slot_ids_dev,
+                        engine.arena.batch_slot_row_off_dev,
+                        engine.arena.batch_slot_row_cnt_dev,
+                        n_u32,
+                        num_gdn,
+                        gdn_idx,
+                        flags,
+                    )?
+                    gdn_idx += 1u32
+                }
             }
         }
     } catch {
         e => fail from_cuda(move e)
     }
-    engine.pending_commit_slots = Vec.with_capacity<u32>(64u64)
-    engine.pending_commit_row_off = Vec.with_capacity<u32>(64u64)
-    engine.pending_commit_acc_len = Vec.with_capacity<u32>(64u64)
+    while engine.pending_commit_slots.len() > 0u64 {
+        let _ = (try engine.pending_commit_slots.pop()).ok()
+        let _ = (try engine.pending_commit_row_off.pop()).ok()
+        let _ = (try engine.pending_commit_acc_len.pop()).ok()
+    }
 }
 
 /// Resets `slot`'s KV sequence cursor, PLE token history, and clears its 30-layer GDN + PLE conv state.
@@ -1750,7 +1813,14 @@ pub fn Qwen4Engine.ensure_graph_captured(mut engine: Qwen4Engine, slot: u32, m: 
     } catch {
         e => fail from_cuda(move e)
     }
-    engine.enqueue_forward_decode(slot, m, m, replay_ssm, true)?
+    try {
+        engine.enqueue_forward_decode(slot, m, m, replay_ssm, true)?
+    } catch {
+        e => {
+            let _ = (try cuda_ffi.Cuda.graph_end_capture(engine.stream)).ok()
+            fail e
+        }
+    }
     let gexec = try {
         let gh = cuda_ffi.Cuda.graph_end_capture(engine.stream)?
         let ex = cuda_ffi.Cuda.graph_instantiate(gh)?
@@ -1851,19 +1921,27 @@ pub fn Qwen4Engine.verify_drafts(
     engine.kv_pool.ensure_capacity(slot, end_pos, engine.stream)?
     engine.ple_id_hist_snap[si] = engine.ple_id_hist[si]
 
-    let verify_toks: Vec<u32> = Vec.with_capacity<u32>(m.to_u64())
-    verify_toks.push(anchor_token)
-    for i in 0u64..draft_tokens.len() { verify_toks.push(draft_tokens[i]) }
     engine.last_verify_m[si] = m
     engine.last_verify_base_pos[si] = base_pos
     engine.last_verify_row_off[si] = 0u32
-    for i in 0u64..m.to_u64() {
-        if i < 17u64 { engine.last_verify_tokens[si][i] = verify_toks[i] }
-    }
-    engine.stage_ple_tokens(slot, verify_toks.view_of())?
-
-    for i in 0u64..m.to_u64() {
-        pack_u32_le(mut engine.host_i32_scratch, i, verify_toks[i])
+    if m <= 17u32 {
+        let verify_toks = [0u32; 17]
+        verify_toks[0] = anchor_token
+        for i in 0u64..draft_tokens.len() { verify_toks[i + 1u64] = draft_tokens[i] }
+        for i in 0u64..m.to_u64() {
+            engine.last_verify_tokens[si][i] = verify_toks[i]
+            pack_u32_le(mut engine.host_i32_scratch, i, verify_toks[i])
+        }
+        engine.stage_ple_tokens(slot, verify_toks[0u64..m.to_u64()])?
+    } else {
+        let verify_toks: Vec<u32> = Vec.with_capacity<u32>(m.to_u64())
+        verify_toks.push(anchor_token)
+        for i in 0u64..draft_tokens.len() { verify_toks.push(draft_tokens[i]) }
+        for i in 0u64..m.to_u64() {
+            if i < 17u64 { engine.last_verify_tokens[si][i] = verify_toks[i] }
+            pack_u32_le(mut engine.host_i32_scratch, i, verify_toks[i])
+        }
+        engine.stage_ple_tokens(slot, verify_toks.view_of())?
     }
     let pos_buf = [0u8; 64]
     for i in 0u64..m.to_u64() {
@@ -2461,6 +2539,9 @@ pub fn Qwen4Engine.dflash_prefill_tap_ptr(engine: Qwen4Engine, tap_idx: u32) -> 
 }
 
 pub fn Qwen4Engine.free_all(move engine: Qwen4Engine) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    if engine.commit_gdn_graph != 0u64 {
+        try { cuda_ffi.Cuda.graph_exec_destroy(cuda_ffi.GraphExecHandle { raw: engine.commit_gdn_graph })? } catch { e => fail from_cuda(move e) }
+    }
     engine.graphs.destroy_all()?
     ScratchArena.free_all(move engine.arena)?
     GdnStatePool.free_all(move engine.gdn_pool)?
