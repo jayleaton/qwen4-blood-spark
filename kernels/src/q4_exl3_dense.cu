@@ -772,15 +772,16 @@ k_exl3_to_mxfp8(const uint32_t* __restrict__ trellis,
                                 static_cast<size_t>(kt) * stride_k + static_cast<size_t>(nh * 4) * TW;
     uint32_t* my_w = w_tmp + warp * TW;
     const bool do_ld = (lane < V4_TILE);
+    const uint64_t pol_evict = l2_evict_first_pol();
 
-    uint4 pf = do_ld ? __ldg(reinterpret_cast<const uint4*>(tile_base + lane * 4))
+    uint4 pf = do_ld ? ld_v4_evict(tile_base + lane * 4, pol_evict)
                      : make_uint4(0u, 0u, 0u, 0u);
 
 #pragma unroll
     for (int nt_loc = 0; nt_loc < 4; ++nt_loc) {
         if (do_ld) *reinterpret_cast<uint4*>(my_w + lane * 4) = pf;
         if (nt_loc + 1 < 4 && do_ld) {
-            pf = __ldg(reinterpret_cast<const uint4*>(tile_base + (nt_loc + 1) * TW + lane * 4));
+            pf = ld_v4_evict(tile_base + (nt_loc + 1) * TW + lane * 4, pol_evict);
         }
         __syncwarp();
 
@@ -843,7 +844,14 @@ k_exl3_to_mxfp8(const uint32_t* __restrict__ trellis,
     }
     float inv = 0.0f;
     const uint8_t sc = ue8m0_from_amax(amax, inv);
-    dst_sc[blk] = sc;
+    // Coalesce 4 consecutive scale bytes (2 n_cols x 2 K-blocks) into one 32-bit store!
+    const uint32_t sc0 = static_cast<uint32_t>(sc);
+    const uint32_t sc1 = __shfl_xor_sync(0xffffffffu, sc0, 1);
+    const uint32_t sc2 = __shfl_xor_sync(0xffffffffu, sc0, 2);
+    const uint32_t sc3 = __shfl_xor_sync(0xffffffffu, sc1, 2);
+    if ((tid & 3) == 0) {
+        *reinterpret_cast<uint32_t*>(dst_sc) = sc0 | (sc1 << 8) | (sc2 << 16) | (sc3 << 24);
+    }
 
     uint4 out0, out1;
     out0.x = pack4_e4m3(vals[ 0], vals[ 1], vals[ 2], vals[ 3], inv);
@@ -1834,8 +1842,24 @@ k_exl3_dense_prefill_fp16_256n(const void* __restrict__ x_in,
                         load4_typed(y_out, y_dtype, y_off, ov);
 #pragma unroll
                         for (int j = 0; j < 4; ++j) v[j] += ov[j];
+                        store4_typed(y_out, y_dtype, y_off, v);
+                    } else if (y_dtype == Q4_DTYPE_BF16) {
+                        const __nv_bfloat162 p0 = __floats2bfloat162_rn(v[0], v[1]);
+                        const __nv_bfloat162 p1 = __floats2bfloat162_rn(v[2], v[3]);
+                        const uint32_t r0 = *reinterpret_cast<const uint32_t*>(&p0);
+                        const uint32_t r1 = *reinterpret_cast<const uint32_t*>(&p1);
+                        asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n"
+                                     :: "l"(static_cast<__nv_bfloat16*>(y_out) + y_off), "r"(r0), "r"(r1) : "memory");
+                    } else if (y_dtype == Q4_DTYPE_F16) {
+                        const half2 p0 = __floats2half2_rn(v[0], v[1]);
+                        const half2 p1 = __floats2half2_rn(v[2], v[3]);
+                        const uint32_t r0 = *reinterpret_cast<const uint32_t*>(&p0);
+                        const uint32_t r1 = *reinterpret_cast<const uint32_t*>(&p1);
+                        asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n"
+                                     :: "l"(static_cast<half*>(y_out) + y_off), "r"(r0), "r"(r1) : "memory");
+                    } else {
+                        store4_typed(y_out, y_dtype, y_off, v);
                     }
-                    store4_typed(y_out, y_dtype, y_off, v);
                 }
                 {
                     const float4 u = *reinterpret_cast<const float4*>(ep1 + rr * 132 + 4 * lane);
@@ -1849,8 +1873,24 @@ k_exl3_dense_prefill_fp16_256n(const void* __restrict__ x_in,
                         load4_typed(y_out, y_dtype, y_off, ov);
 #pragma unroll
                         for (int j = 0; j < 4; ++j) v[j] += ov[j];
+                        store4_typed(y_out, y_dtype, y_off, v);
+                    } else if (y_dtype == Q4_DTYPE_BF16) {
+                        const __nv_bfloat162 p0 = __floats2bfloat162_rn(v[0], v[1]);
+                        const __nv_bfloat162 p1 = __floats2bfloat162_rn(v[2], v[3]);
+                        const uint32_t r0 = *reinterpret_cast<const uint32_t*>(&p0);
+                        const uint32_t r1 = *reinterpret_cast<const uint32_t*>(&p1);
+                        asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n"
+                                     :: "l"(static_cast<__nv_bfloat16*>(y_out) + y_off), "r"(r0), "r"(r1) : "memory");
+                    } else if (y_dtype == Q4_DTYPE_F16) {
+                        const half2 p0 = __floats2half2_rn(v[0], v[1]);
+                        const half2 p1 = __floats2half2_rn(v[2], v[3]);
+                        const uint32_t r0 = *reinterpret_cast<const uint32_t*>(&p0);
+                        const uint32_t r1 = *reinterpret_cast<const uint32_t*>(&p1);
+                        asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n"
+                                     :: "l"(static_cast<half*>(y_out) + y_off), "r"(r0), "r"(r1) : "memory");
+                    } else {
+                        store4_typed(y_out, y_dtype, y_off, v);
                     }
-                    store4_typed(y_out, y_dtype, y_off, v);
                 }
             }
         }
@@ -1883,6 +1923,8 @@ k_exl3_rot_f16_static(const void* __restrict__ x, const half* __restrict__ suh,
     const int k_off = blk * 128 + 4 * lane;
     float sc[4];
     load4_typed(suh, Q4_DTYPE_F16, k_off, sc);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sc[j] *= HAD_SCALE;
 
     pdl_wait();
     half* dst = reinterpret_cast<half*>(g_dense_pf_a_fp8);
@@ -1897,7 +1939,6 @@ k_exl3_rot_f16_static(const void* __restrict__ x, const half* __restrict__ suh,
         else         load4_typed_pdl(x, x_dtype, static_cast<size_t>(row) * kdim + k_off, v);
         v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
         fwht128(v, lane);
-        v[0] *= HAD_SCALE; v[1] *= HAD_SCALE; v[2] *= HAD_SCALE; v[3] *= HAD_SCALE;
         store4_typed(dst, Q4_DTYPE_F16, static_cast<size_t>(row) * kdim + k_off, v);
     }
     pdl_launch();
@@ -1916,11 +1957,12 @@ k_exl3_rot_quant_static(const void* __restrict__ x, const half* __restrict__ suh
     float sc[4] = {1.f, 1.f, 1.f, 1.f};
     if constexpr (FUSED_ROT) {
         load4_typed(suh, Q4_DTYPE_F16, k_off, sc);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sc[j] *= HAD_SCALE;
     }
 
     pdl_wait();
     const int k_sc = kdim >> 5;
-    const int sc_c = blk * 4 + (lane >> 3);
     const bool evict_x = (static_cast<size_t>(m) * static_cast<size_t>(kdim) >= 2097152ull);
     const uint64_t pol = evict_x ? l2_evict_first_pol() : 0ull;
 
@@ -1934,7 +1976,6 @@ k_exl3_rot_quant_static(const void* __restrict__ x, const half* __restrict__ suh
         if constexpr (FUSED_ROT) {
             v[0] *= sc[0]; v[1] *= sc[1]; v[2] *= sc[2]; v[3] *= sc[3];
             fwht128(v, lane);
-            v[0] *= HAD_SCALE; v[1] *= HAD_SCALE; v[2] *= HAD_SCALE; v[3] *= HAD_SCALE;
         }
         float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
@@ -1944,8 +1985,13 @@ k_exl3_rot_quant_static(const void* __restrict__ x, const half* __restrict__ suh
         const uint8_t sc8 = ue8m0_from_amax(amax, inv);
         *reinterpret_cast<uint32_t*>(g_dense_pf_a_fp8 + static_cast<size_t>(row) * kdim + k_off) =
             pack4_e4m3(v[0], v[1], v[2], v[3], inv);
-        if ((lane & 7) == 0) {
-            g_dense_pf_a_sc[static_cast<size_t>(row) * k_sc + sc_c] = sc8;
+        const uint32_t e0 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(sc8), 0);
+        const uint32_t e1 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(sc8), 8);
+        const uint32_t e2 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(sc8), 16);
+        const uint32_t e3 = __shfl_sync(0xffffffffu, static_cast<uint32_t>(sc8), 24);
+        if (lane == 0) {
+            *reinterpret_cast<uint32_t*>(g_dense_pf_a_sc + static_cast<size_t>(row) * k_sc + blk * 4) =
+                e0 | (e1 << 8) | (e2 << 16) | (e3 << 24);
         }
     }
     pdl_launch();
@@ -2247,10 +2293,13 @@ static int32_t dispatch_dense_prefill(const Q4Exl3DenseDesc* d, int64_t stride_k
 
     constexpr size_t smem = 128 * 128 * sizeof(half) + 8 * TW * sizeof(uint32_t);  // 33,792..34,816 B
     if (fused_rot && d->k <= Q4_DENSE_PF_MAX_K) {
-        // Pre-rotate X ONCE into L2-hot FP16 (reusing 32 MiB g_dense_pf_a_fp8) + double-buffered FP16-TC GEMM:
-        // Eliminates 16x-64x redundant FWHT128s while keeping exact cos=1.000000 (0.000000 KL drift)!
+        // Pre-rotate X ONCE into L2-hot FP16 (reusing g_dense_pf_a_fp8) + double-buffered FP16-TC GEMM:
+        // Cap chunk_m so X_rot (<= 12 MiB) + EXL3 trellis (~6.3 MiB) stay simultaneously inside GB10's 24 MiB L2
+        // with zero X_rot DRAM spill/re-read and exact 48-SM full-wave alignment (chunk_m=1536 -> 96 CTAs @ 2048)!
         const int max_m_raw = static_cast<int>((sizeof(g_dense_pf_a_fp8) / sizeof(half)) / static_cast<size_t>(d->k));
-        const int chunk_m   = (max_m_raw >= 128) ? (max_m_raw & ~127) : max_m_raw;
+        int chunk_m = (max_m_raw >= 128) ? (max_m_raw & ~127) : max_m_raw;
+        const int l2_m = static_cast<int>((12ull * 1024 * 1024) / (static_cast<size_t>(d->k) * sizeof(half))) & ~127;
+        if (l2_m >= 512 && l2_m < chunk_m) chunk_m = l2_m;
         if (chunk_m >= 128) {
             const size_t x_esize = (d->x_dtype == Q4_DTYPE_F32) ? 4u : 2u;
             const size_t y_esize = (d->y_dtype == Q4_DTYPE_F32) ? 4u : 2u;
