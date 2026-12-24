@@ -150,6 +150,8 @@ pub service Cuda {
     fn g_mxfp8_gemm(stream: StreamHandle, x_bf16: DevPtr, w: Mxfp8MatDesc, y_bf16: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
     fn g_mxfp8_gate_up_swiglu(stream: StreamHandle, x_bf16: DevPtr, w_gate: Mxfp8MatDesc, w_up: Mxfp8MatDesc, y_bf16: DevPtr, tmp_up_bf16: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
     fn g_kl_row_stats(stream: StreamHandle, logits_f32: DevPtr, ref_top_ix: DevPtr, ref_top_lp: DevPtr, ref_residual: DevPtr, out_kl: DevPtr, out_argmax: DevPtr, m: u32, v: u32, k_ref: u32) -> () fails { CudaError }
+    fn g_qsa_prep_pool(stream: StreamHandle, idx_qk: DevPtr, q_nw: DevPtr, k_nw: DevPtr, q_idx_out: DevPtr, k_pool_out: DevPtr, t: u32, start_pos: u32, rope_dim: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
+    fn g_qsa_score_blockmask(stream: StreamHandle, q_idx: DevPtr, k_pool: DevPtr, block_mask: DevPtr, t: u32, s: u32, q_offset: u32, budget_blocks: u32) -> () fails { CudaError }
 
     fn net_listen(host: str, port: u16) -> i32 fails { CudaError }
     fn net_accept_nb(listen_fd: i32) -> i32 fails { CudaError }
@@ -687,6 +689,14 @@ pub layer Live: Cuda needs { Sys } {
         check_kern(Sys.g_kl_row_stats(stream.raw, logits_f32.raw, ref_top_ix.raw, ref_top_lp.raw, ref_residual.raw, out_kl.raw, out_argmax.raw, m, v, k_ref), "q4g_kl_row_stats")?
     }
 
+    fn g_qsa_prep_pool(stream: StreamHandle, idx_qk: DevPtr, q_nw: DevPtr, k_nw: DevPtr, q_idx_out: DevPtr, k_pool_out: DevPtr, t: u32, start_pos: u32, rope_dim: u32, rope_theta: f32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_qsa_prep_pool(stream.raw, idx_qk.raw, q_nw.raw, k_nw.raw, q_idx_out.raw, k_pool_out.raw, t, start_pos, rope_dim, rope_theta, eps), "q4g_qsa_prep_pool")?
+    }
+
+    fn g_qsa_score_blockmask(stream: StreamHandle, q_idx: DevPtr, k_pool: DevPtr, block_mask: DevPtr, t: u32, s: u32, q_offset: u32, budget_blocks: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_qsa_score_blockmask(stream.raw, q_idx.raw, k_pool.raw, block_mask.raw, t, s, q_offset, budget_blocks), "q4g_qsa_score_blockmask")?
+    }
+
     fn net_listen(host: str, port: u16) -> i32 fails { CudaError } {
         let fd: i32 = -1i32
         check_drv(Sys.net_listen(std.bytes.of_str(host), port, mut fd), "net_listen")?
@@ -888,6 +898,8 @@ pub layer Mock: Cuda {
     fn g_mxfp8_gemm(_s: StreamHandle, _x: DevPtr, _w: Mxfp8MatDesc, _y: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
     fn g_mxfp8_gate_up_swiglu(_s: StreamHandle, _x: DevPtr, _wg: Mxfp8MatDesc, _wu: Mxfp8MatDesc, _y: DevPtr, _tu: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
     fn g_kl_row_stats(_s: StreamHandle, _l: DevPtr, _ix: DevPtr, _lp: DevPtr, _res: DevPtr, _ok: DevPtr, _oa: DevPtr, _m: u32, _v: u32, _kr: u32) -> () fails { CudaError } {}
+    fn g_qsa_prep_pool(_s: StreamHandle, _iqk: DevPtr, _qnw: DevPtr, _knw: DevPtr, _qi: DevPtr, _kp: DevPtr, _t: u32, _sp: u32, _rd: u32, _rt: f32, _ep: f32) -> () fails { CudaError } {}
+    fn g_qsa_score_blockmask(_s: StreamHandle, _qi: DevPtr, _kp: DevPtr, _bm: DevPtr, _t: u32, _s2: u32, _qo: u32, _bb: u32) -> () fails { CudaError } {}
 
     fn net_listen(_host: str, _port: u16) -> i32 fails { CudaError } { -1i32 }
     fn net_accept_nb(_listen_fd: i32) -> i32 fails { CudaError } { -1i32 }

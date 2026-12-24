@@ -342,8 +342,8 @@ priv fn ShardPool.load_layer(mut pool: ShardPool, lp: str, layer_idx: u32, is_fu
         let index_qk_proj = pool.load_exl3("${lp}.self_attn.indexer.index_qk_proj")?
         let (q_norm, _) = pool.upload_bf16_plus_bias_to_bf16("${lp}.self_attn.q_norm.weight", 1.0f32)?
         let (k_norm, _) = pool.upload_bf16_plus_bias_to_bf16("${lp}.self_attn.k_norm.weight", 1.0f32)?
-        let (idx_q_norm, _) = pool.upload_tensor("${lp}.self_attn.indexer.q_layernorm.weight")?
-        let (idx_k_norm, _) = pool.upload_tensor("${lp}.self_attn.indexer.k_layernorm.weight")?
+        let (idx_q_norm, _) = pool.upload_bf16_plus_bias_to_bf16("${lp}.self_attn.indexer.q_layernorm.weight", 1.0f32)?
+        let (idx_k_norm, _) = pool.upload_bf16_plus_bias_to_bf16("${lp}.self_attn.indexer.k_layernorm.weight", 1.0f32)?
         LayerAttnWeights.Full(FullAttnLayerWeights { q_proj, k_proj, v_proj, o_proj, index_qk_proj, q_norm, k_norm, idx_q_norm, idx_k_norm })
     } else {
         let in_proj_qkv = pool.load_exl3("${lp}.linear_attn.in_proj_qkv")?

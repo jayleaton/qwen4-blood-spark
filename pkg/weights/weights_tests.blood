@@ -203,6 +203,8 @@ priv layer FsBackedMock(file_bytes: Vec<u8>): cuda_ffi.Cuda {
     fn g_mxfp8_gemm(_s: cuda_ffi.StreamHandle, _x: cuda_ffi.DevPtr, _w: cuda_ffi.Mxfp8MatDesc, _y: cuda_ffi.DevPtr, _m: u32, _fl: u32) -> () fails { cuda_ffi.CudaError } {}
     fn g_mxfp8_gate_up_swiglu(_s: cuda_ffi.StreamHandle, _x: cuda_ffi.DevPtr, _wg: cuda_ffi.Mxfp8MatDesc, _wu: cuda_ffi.Mxfp8MatDesc, _y: cuda_ffi.DevPtr, _tu: cuda_ffi.DevPtr, _m: u32, _fl: u32) -> () fails { cuda_ffi.CudaError } {}
     fn g_kl_row_stats(_s: cuda_ffi.StreamHandle, _l: cuda_ffi.DevPtr, _ix: cuda_ffi.DevPtr, _lp: cuda_ffi.DevPtr, _rs: cuda_ffi.DevPtr, _kl: cuda_ffi.DevPtr, _am: cuda_ffi.DevPtr, _m: u32, _v: u32, _kr: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn g_qsa_prep_pool(_s: cuda_ffi.StreamHandle, _iqk: cuda_ffi.DevPtr, _qnw: cuda_ffi.DevPtr, _knw: cuda_ffi.DevPtr, _qi: cuda_ffi.DevPtr, _kp: cuda_ffi.DevPtr, _t: u32, _sp: u32, _rd: u32, _rt: f32, _ep: f32) -> () fails { cuda_ffi.CudaError } {}
+    fn g_qsa_score_blockmask(_s: cuda_ffi.StreamHandle, _qi: cuda_ffi.DevPtr, _kp: cuda_ffi.DevPtr, _bm: cuda_ffi.DevPtr, _t: u32, _s2: u32, _qo: u32, _bb: u32) -> () fails { cuda_ffi.CudaError } {}
     fn net_listen(_h: str, _p: u16) -> i32 fails { cuda_ffi.CudaError } { -1i32 }
     fn net_accept_nb(_l: i32) -> i32 fails { cuda_ffi.CudaError } { -1i32 }
     fn net_recv_nb(_f: i32, mut _b: [u8]) -> i32 fails { cuda_ffi.CudaError } { -1i32 }

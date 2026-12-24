@@ -90,6 +90,10 @@ pub struct ScratchArena {
     pub batch_slot_ids_dev: cuda_ffi.DevPtr
     pub batch_slot_row_off_dev: cuda_ffi.DevPtr
     pub batch_slot_row_cnt_dev: cuda_ffi.DevPtr
+    pub qsa_k_pool: cuda_ffi.DevPtr
+    pub qsa_k_pool_layer_stride: u64
+    pub qsa_k_pool_max_tokens: u32
+    pub qsa_block_mask: cuda_ffi.DevPtr
 }
 
 priv fn align256(x: u64) -> u64 {
@@ -172,6 +176,10 @@ pub fn ScratchArena.alloc(model_config: weights.Qwen4Config, engine_config: Engi
     let rple_sz = align256(dec_m * hc_w * 2u64)
     let b_rslot_sz = align256(max_m * 4u64)
     let b_slot_meta_sz = align256(64u64 * 4u64)
+    let qsa_max_tok: u64 = if kv_cont_max > 32768u64 { 32768u64 } else { kv_cont_max }
+    let qsa_layer_stride = align256((qsa_max_tok / 4u64) * model_config.indexer_head_dim.to_u64() * 2u64)
+    let qsa_k_pool_sz = qsa_layer_stride * model_config.full_attn_layer_count().to_u64()
+    let qsa_mask_sz = align256(((max_m + 3u64) / 4u64) * 16u64 * 4u64)
 
     let total = h_sz + x_sz + act_sz + inj_sz + rinv_sz + qkv_sz + z_sz + v_sz + q_sz + qg_sz
         + ab_sz * 2u64 + attn_out_sz + moe_out_sz
@@ -181,6 +189,7 @@ pub fn ScratchArena.alloc(model_config: weights.Qwen4Config, engine_config: Engi
         + tok_sz + pos_sz + out_tok_sz + out_sc_sz + tap_sz * 5u64 + pf_tap_sz * 5u64
         + rqkv_sz + rab_sz * 2u64 + rple_sz
         + b_rslot_sz + b_slot_meta_sz * 3u64
+        + qsa_k_pool_sz + qsa_mask_sz
 
     let base = try { cuda_ffi.Cuda.mem_alloc(total)? } catch { e => fail from_cuda(move e) }
     let off: u64 = 0u64
@@ -232,7 +241,9 @@ pub fn ScratchArena.alloc(model_config: weights.Qwen4Config, engine_config: Engi
     let batch_row_slot_dev = base.offset(off); off += b_rslot_sz
     let batch_slot_ids_dev = base.offset(off); off += b_slot_meta_sz
     let batch_slot_row_off_dev = base.offset(off); off += b_slot_meta_sz
-    let batch_slot_row_cnt_dev = base.offset(off)
+    let batch_slot_row_cnt_dev = base.offset(off); off += b_slot_meta_sz
+    let qsa_k_pool = base.offset(off); off += qsa_k_pool_sz
+    let qsa_block_mask = base.offset(off)
 
     ScratchArena {
         base,
@@ -286,6 +297,10 @@ pub fn ScratchArena.alloc(model_config: weights.Qwen4Config, engine_config: Engi
         batch_slot_ids_dev,
         batch_slot_row_off_dev,
         batch_slot_row_cnt_dev,
+        qsa_k_pool,
+        qsa_k_pool_layer_stride: qsa_layer_stride,
+        qsa_k_pool_max_tokens: qsa_max_tok.to_u32(),
+        qsa_block_mask,
     }
 }
 
@@ -382,6 +397,8 @@ pub struct Qwen4Engine {
     pub cached_tap_pos: u32
     pub cached_tap_count: u32
     pub prefill_taps_owner: u32
+    pub qsa_k_owner: u32
+    pub qsa_k_valid_len: u32
     pub mock_mode: bool
 }
 
@@ -506,6 +523,8 @@ pub fn Qwen4Engine.load_from_dir(
         cached_tap_pos: 0u32,
         cached_tap_count: 0u32,
         prefill_taps_owner: 0u32,
+        qsa_k_owner: 999999u32,
+        qsa_k_valid_len: 0u32,
         mock_mode: false,
     }
 }
@@ -567,6 +586,8 @@ pub fn Qwen4Engine.load_synthetic(model_config: weights.Qwen4Config, engine_conf
         cached_tap_pos: 0u32,
         cached_tap_count: 0u32,
         prefill_taps_owner: 0u32,
+        qsa_k_owner: 999999u32,
+        qsa_k_valid_len: 0u32,
         mock_mode: true,
     }
 }
@@ -688,13 +709,18 @@ priv fn Qwen4Engine.enqueue_forward_decode(
     let gdn_idx: u32 = 0u32
     let attn_idx: u32 = 0u32
     let attn_scale: f32 = 0.0625f32 // 1 / sqrt(256)
+    let has_pending_mlp_inj: bool = false
 
     for l in 0u64..engine.model_weights.layers.len() {
         let lw = engine.model_weights.layers[l]
         try {
-            // 0. PLE n-gram injection at start of layer 1 (before layer 1 attn HC)
+            // 0. PLE n-gram injection at start of layer 1 (must flush any pending MLP inject into h_buf first)
             if has_ple_table {
                 if lw.ple is .Some(ple) {
+                    if has_pending_mlp_inj {
+                        cuda_ffi.Cuda.g_hc_apply_inject(s, engine.arena.h_buf, engine.arena.moe_out, engine.arena.inj_buf, m, d)?
+                        has_pending_mlp_inj = false
+                    }
                     cuda_ffi.Cuda.g_f16_matvec_bf16(s, engine.arena.ple_emb_buf, ple.key_proj, engine.arena.qkv_buf, m, d * 4u32, ple_dim)?
                     cuda_ffi.Cuda.g_f16_matvec_bf16(s, engine.arena.ple_emb_buf, ple.value_proj, engine.arena.ple_val_buf, m, d, ple_dim)?
                     if replay_ssm {
@@ -705,8 +731,13 @@ priv fn Qwen4Engine.enqueue_forward_decode(
                 }
             }
 
-            // 1. Attention Hyper-Connection pre-mix (Down+Act -> exact GatedResidual Up-Mix)
-            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+            // 1. Attention Hyper-Connection pre-mix (fuses previous layer's deferred MLP inject when available!)
+            if has_pending_mlp_inj {
+                cuda_ffi.Cuda.k_hc_inject_down_act(s, engine.arena.h_buf, engine.arena.moe_out, engine.arena.inj_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                has_pending_mlp_inj = false
+            } else {
+                cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+            }
             cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, m, flags)?
 
             // 1b. Exact DFlash2 target hidden-state tap: post-attn-HC x_buf at layer (tapped + 1),
@@ -750,22 +781,23 @@ priv fn Qwen4Engine.enqueue_forward_decode(
                 }
             }
 
-            // 2b. Attention Hyper-Connection residual inject: H += 2*sigmoid(inj) * x_buf
-            cuda_ffi.Cuda.g_hc_apply_inject(s, engine.arena.h_buf, engine.arena.x_buf, engine.arena.inj_buf, m, d)?
-
-            // 3. MLP Hyper-Connection + Routed/Shared MoE + Residual Inject
-            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+            // 2b + 3. Fused Attention HC inject -> MLP HC down + MLP HC up + MoE (defer MLP inject into next layer!)
+            cuda_ffi.Cuda.k_hc_inject_down_act(s, engine.arena.h_buf, engine.arena.x_buf, engine.arena.inj_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
             cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, m, flags)?
             cuda_ffi.Cuda.k_moe_decode(s, lw.moe, engine.arena.x_buf, engine.arena.moe_out, engine.arena.moe_scratch, engine.arena.moe_scratch_bytes, m, flags)?
-            cuda_ffi.Cuda.g_hc_apply_inject(s, engine.arena.h_buf, engine.arena.moe_out, engine.arena.inj_buf, m, d)?
+            has_pending_mlp_inj = true
         } catch {
             e => fail from_cuda(move e)
         }
     }
 
-    // 5. Final HC mixer (collapse 4 streams -> x_buf [M, 2048]) + optional LM-head screen
+    // 5. Final HC mixer (fuse last layer's deferred MLP inject -> final_hc down) + optional LM-head screen
     try {
-        cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+        if has_pending_mlp_inj {
+            cuda_ffi.Cuda.k_hc_inject_down_act(s, engine.arena.h_buf, engine.arena.moe_out, engine.arena.inj_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+        } else {
+            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+        }
         cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, m, flags)?
         if run_head {
             cuda_ffi.Cuda.k_head_screen_and_rescore(s, engine.model_weights.head_screen, engine.arena.x_buf, engine.arena.out_tokens_dev, engine.arena.out_scores_dev, cuda_ffi.DevPtr.null(), engine.arena.head_scratch, m, flags)?
@@ -805,13 +837,18 @@ priv fn Qwen4Engine.enqueue_forward_decode_batched(
     let gdn_idx: u32 = 0u32
     let attn_idx: u32 = 0u32
     let attn_scale: f32 = 0.0625f32 // 1 / sqrt(256)
+    let has_pending_mlp_inj: bool = false
 
     for l in 0u64..engine.model_weights.layers.len() {
         let lw = engine.model_weights.layers[l]
         try {
-            // 0. Batched multi-slot PLE n-gram injection at start of layer 1
+            // 0. Batched multi-slot PLE n-gram injection at start of layer 1 (flush pending MLP inject first)
             if has_ple_table {
                 if lw.ple is .Some(ple) {
+                    if has_pending_mlp_inj {
+                        cuda_ffi.Cuda.g_hc_apply_inject(s, engine.arena.h_buf, engine.arena.moe_out, engine.arena.inj_buf, m, d)?
+                        has_pending_mlp_inj = false
+                    }
                     cuda_ffi.Cuda.g_f16_matvec_bf16(s, engine.arena.ple_emb_buf, ple.key_proj, engine.arena.qkv_buf, m, d * 4u32, ple_dim)?
                     cuda_ffi.Cuda.g_f16_matvec_bf16(s, engine.arena.ple_emb_buf, ple.value_proj, engine.arena.ple_val_buf, m, d, ple_dim)?
                     if replay_ssm {
@@ -860,8 +897,13 @@ priv fn Qwen4Engine.enqueue_forward_decode_batched(
                 }
             }
 
-            // 1. Attention HC pre-mix (all M rows in one launch)
-            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+            // 1. Attention HC pre-mix (all M rows in one launch, fusing previous layer's deferred MLP inject!)
+            if has_pending_mlp_inj {
+                cuda_ffi.Cuda.k_hc_inject_down_act(s, engine.arena.h_buf, engine.arena.moe_out, engine.arena.inj_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+                has_pending_mlp_inj = false
+            } else {
+                cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+            }
             cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, m, flags)?
 
             // 1b. Exact DFlash2 hidden-state taps for all M rows
@@ -960,22 +1002,23 @@ priv fn Qwen4Engine.enqueue_forward_decode_batched(
                 }
             }
 
-            // 2b. Attention HC inject
-            cuda_ffi.Cuda.g_hc_apply_inject(s, engine.arena.h_buf, engine.arena.x_buf, engine.arena.inj_buf, m, d)?
-
-            // 3. MLP HC + Grouped EXL3 MoE (M=1..128 in ONE pass!) + MLP HC inject
-            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+            // 2b + 3. Fused Attention HC inject -> MLP HC down + MLP HC up + MoE (defer MLP inject into next layer!)
+            cuda_ffi.Cuda.k_hc_inject_down_act(s, engine.arena.h_buf, engine.arena.x_buf, engine.arena.inj_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
             cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, m, flags)?
             cuda_ffi.Cuda.k_moe_decode(s, lw.moe, engine.arena.x_buf, engine.arena.moe_out, engine.arena.moe_scratch, engine.arena.moe_scratch_bytes, m, flags)?
-            cuda_ffi.Cuda.g_hc_apply_inject(s, engine.arena.h_buf, engine.arena.moe_out, engine.arena.inj_buf, m, d)?
+            has_pending_mlp_inj = true
         } catch {
             e => fail from_cuda(move e)
         }
     }
 
-    // 5. Final HC mixer + slabbed certified LM head across all M rows
+    // 5. Final HC mixer (fuse last layer's deferred MLP inject -> final_hc down) + slabbed certified LM head across all M rows
     try {
-        cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+        if has_pending_mlp_inj {
+            cuda_ffi.Cuda.k_hc_inject_down_act(s, engine.arena.h_buf, engine.arena.moe_out, engine.arena.inj_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+        } else {
+            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, m, flags)?
+        }
         cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, m, flags)?
         if run_head {
             cuda_ffi.Cuda.k_head_screen_and_rescore(s, engine.model_weights.head_screen, engine.arena.x_buf, engine.arena.out_tokens_dev, engine.arena.out_scores_dev, cuda_ffi.DevPtr.null(), engine.arena.head_scratch, m, flags)?
@@ -989,7 +1032,7 @@ priv fn Qwen4Engine.enqueue_forward_decode_batched(
 /// Uses hybrid cuBLASLt MXFP8/BF16 Tensor Core prefill GEMMs (`T > 256`), exact sigmoid GDN,
 /// NeoX RoPE + paged KV scatter + `union4` causal attention, slabbed PLE, and scores the final token.
 pub fn Qwen4Engine.prefill_chunk(mut engine: Qwen4Engine, slot: u32, tokens: [u32]) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
-    engine.prefill_chunk_opt(slot, tokens, true, true)?
+    engine.prefill_chunk_opt(slot, tokens, true, true, false, false)?
 }
 
 priv fn Qwen4Engine.prefill_chunk_opt(
@@ -998,6 +1041,8 @@ priv fn Qwen4Engine.prefill_chunk_opt(
     tokens: [u32],
     run_head: bool,
     copy_taps: bool,
+    enable_qsa: bool,
+    flush_all_h: bool,
 ) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
     if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
     if tokens.is_empty() { fail Error.InvalidArgument { msg: "empty prefill chunk" } }
@@ -1032,6 +1077,13 @@ priv fn Qwen4Engine.prefill_chunk_opt(
     let has_ple_table = engine.ple_table.is_some()
     let pt = engine.kv_pool.dev_page_tables[slot.to_u64()]
     let page_size = engine.kv_pool.config.page_size
+    let qsa_active: bool = enable_qsa
+        && t >= 64u32
+        && (start_pos & 3u32) == 0u32
+        && end_pos <= engine.arena.qsa_k_pool_max_tokens
+        && (start_pos == 0u32 || (engine.qsa_k_owner == slot && engine.qsa_k_valid_len == start_pos))
+    let qsa_budget_blks: u32 = engine.model_config.indexer_budget / 64u32
+    let qsa_rope_dim: u32 = engine.model_config.indexer_head_dim / 4u32
 
     try {
         cuda_ffi.Cuda.memcpy_htod_async(engine.arena.token_ids_dev, tok_bytes.view_of(), s)?
@@ -1106,7 +1158,22 @@ priv fn Qwen4Engine.prefill_chunk_opt(
                     cuda_ffi.Cuda.g_full_attn_qkv_prep(s, engine.arena.qkv_buf, engine.arena.z_buf, engine.arena.v_buf, fa.q_norm, fa.k_norm, engine.arena.pos_ids_dev, pt, k_cache, v_cache, engine.arena.q_buf, engine.arena.q_gate_buf, t, page_size, nq, nkv, hd, engine.model_config.rotary_dim, engine.model_config.rope_theta, eps)?
                     if t >= 4u32 && end_pos <= engine.arena.kv_cont_max_len {
                         cuda_ffi.Cuda.g_kv_gather_paged(s, k_cache, v_cache, pt, engine.arena.kv_cont_k, engine.arena.kv_cont_v, end_pos, page_size, nkv, hd)?
-                        cuda_ffi.Cuda.k_attn_prefill_union4(s, engine.arena.q_buf, engine.arena.q_gate_buf, engine.arena.kv_cont_k, engine.arena.kv_cont_v, cuda_ffi.DevPtr.null(), engine.arena.attn_out, t, end_pos, start_pos, nq, nkv, hd, 0.0625f32, flags)?
+                        let block_mask_ptr = if qsa_active {
+                            let idx_qk_buf = engine.arena.moe_out
+                            let idx_q_buf = engine.arena.moe_out.offset(align256(t.to_u64() * 640u64 * 2u64))
+                            let k_pool_layer = engine.arena.qsa_k_pool.offset(attn_idx.to_u64() * engine.arena.qsa_k_pool_layer_stride)
+                            cuda_ffi.Cuda.k_exl3_prefill_linear(s, fa.index_qk_proj, engine.arena.x_buf, idx_qk_buf, engine.arena.mxfp8_ws, engine.arena.mxfp8_ws_bytes, engine.arena.split_z, engine.arena.counters, t, flags)?
+                            cuda_ffi.Cuda.g_qsa_prep_pool(s, idx_qk_buf, fa.idx_q_norm, fa.idx_k_norm, idx_q_buf, k_pool_layer, t, start_pos, qsa_rope_dim, engine.model_config.rope_theta, eps)?
+                            if end_pos > engine.model_config.indexer_budget && qsa_budget_blks > 0u32 {
+                                cuda_ffi.Cuda.g_qsa_score_blockmask(s, idx_q_buf, k_pool_layer, engine.arena.qsa_block_mask, t, end_pos, start_pos, qsa_budget_blks)?
+                                engine.arena.qsa_block_mask
+                            } else {
+                                cuda_ffi.DevPtr.null()
+                            }
+                        } else {
+                            cuda_ffi.DevPtr.null()
+                        }
+                        cuda_ffi.Cuda.k_attn_prefill_union4(s, engine.arena.q_buf, engine.arena.q_gate_buf, engine.arena.kv_cont_k, engine.arena.kv_cont_v, block_mask_ptr, engine.arena.attn_out, t, end_pos, start_pos, nq, nkv, hd, 0.0625f32, flags)?
                     } else {
                         cuda_ffi.Cuda.g_attn_decode_gqa_dyn(s, engine.arena.q_buf, engine.arena.q_gate_buf, k_cache, v_cache, pt, engine.arena.pos_ids_dev, engine.arena.attn_out, t, page_size, nq, nkv, hd, 0.0625f32, flags)?
                     }
@@ -1128,6 +1195,12 @@ priv fn Qwen4Engine.prefill_chunk_opt(
     // 5. Final HC collapse on last token only (m = 1) + certified LM head (final chunk only!)
     let si = slot.to_u64()
     engine.kv_pool.slot_seq_lens[si] = end_pos
+    if qsa_active {
+        engine.qsa_k_owner = slot
+        engine.qsa_k_valid_len = end_pos
+    } else if engine.qsa_k_owner == slot {
+        engine.qsa_k_valid_len = 0u32
+    }
     if copy_taps {
         let keep = if t < engine.arena.dflash_prefill_cap { t } else { engine.arena.dflash_prefill_cap }
         engine.tap_pending_pos[si] = start_pos + (t - keep)
@@ -1137,13 +1210,26 @@ priv fn Qwen4Engine.prefill_chunk_opt(
         engine.prefill_taps_owner = slot
     }
     if !run_head {
+        if flush_all_h && has_pending_mlp_inj {
+            try {
+                cuda_ffi.Cuda.g_hc_apply_inject(s, engine.arena.h_buf, engine.arena.moe_out, engine.arena.inj_buf, t, d)?
+            } catch {
+                e => fail from_cuda(move e)
+            }
+        }
         return 0u32
     }
     let last_idx = (t - 1u32).to_u64()
     let h_last = engine.arena.h_buf.offset(last_idx * d.to_u64() * 8u64)
+    let moe_last = engine.arena.moe_out.offset(last_idx * d.to_u64() * 2u64)
+    let inj_last = engine.arena.inj_buf.offset(last_idx * 4u64 * 2u64)
     try {
         if has_pending_mlp_inj {
-            cuda_ffi.Cuda.g_hc_apply_inject(s, engine.arena.h_buf, engine.arena.moe_out, engine.arena.inj_buf, t, d)?
+            if flush_all_h {
+                cuda_ffi.Cuda.g_hc_apply_inject(s, engine.arena.h_buf, engine.arena.moe_out, engine.arena.inj_buf, t, d)?
+            } else {
+                cuda_ffi.Cuda.g_hc_apply_inject(s, h_last, moe_last, inj_last, 1u32, d)?
+            }
         }
         cuda_ffi.Cuda.k_hc_down_act(s, h_last, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, 1u32, flags)?
         cuda_ffi.Cuda.k_hc_up_mix(s, h_last, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, 1u32, flags)?
@@ -1201,13 +1287,16 @@ pub fn Qwen4Engine.prefill_range(mut engine: Qwen4Engine, slot: u32, tokens: [u3
         engine.kv_pool.slot_seq_lens[slot.to_u64()] = kv_offset.to_u32()
     }
     let chunk_cap: u64 = engine.config.max_prefill_chunk.to_u64()
+    let total_end_pos: u64 = kv_offset + tokens.len()
+    let enable_qsa: bool = total_end_pos > engine.model_config.indexer_budget.to_u64()
+        && total_end_pos <= engine.arena.qsa_k_pool_max_tokens.to_u64()
     let last_tok: u32 = 0u32
     let off: u64 = 0u64
     while off < tokens.len() {
         let rem = tokens.len() - off
         let step = if rem < chunk_cap { rem } else { chunk_cap }
         let is_last = (off + step) >= tokens.len()
-        last_tok = engine.prefill_chunk_opt(slot, tokens[off..(off + step)], is_last, is_last)?
+        last_tok = engine.prefill_chunk_opt(slot, tokens[off..(off + step)], is_last, is_last, enable_qsa, false)?
         off += step
     }
     // Save exact post-prefill GPU snapshot for prompts <= 2048 tokens (safe on OutOfPages: skip caching).
@@ -1644,6 +1733,9 @@ pub fn Qwen4Engine.reset_slot(mut engine: Qwen4Engine, slot: u32) -> () needs { 
     engine.tap_pending_count[si] = 0u32
     engine.tap_pending_from_prefill[si] = false
     engine.tap_pending_row_off[si] = 0u32
+    if engine.qsa_k_owner == slot {
+        engine.qsa_k_valid_len = 0u32
+    }
     engine.gdn_pool.reset_slot(slot, engine.stream)?
 }
 
@@ -2233,7 +2325,7 @@ pub fn Qwen4Engine.eval_kl_ref_prefill_chunk(
     if out_kl.len() < t || out_argmax.len() < t {
         fail Error.InvalidArgument { msg: "eval_kl_ref_prefill_chunk output buffer too small" }
     }
-    let _ = engine.prefill_chunk(slot, tokens)?
+    let _ = engine.prefill_chunk_opt(slot, tokens, false, false, false, true)?
     if engine.mock_mode {
         for i in 0u64..t {
             out_kl[i] = 0.0f32

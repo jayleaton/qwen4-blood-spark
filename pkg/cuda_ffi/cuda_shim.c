@@ -525,6 +525,10 @@ typedef struct {
     int32_t (*hc_up_mxfp8_prefill)(const void *, const void *, const void *, const void *, const void *, const void *, void *, int32_t, int32_t, void *);
     int32_t (*dflash2_ring_scatter_dev)(const void *, const void *, void *, void *, const void *, int32_t, int32_t, int32_t, void *);
     int32_t (*mxfp8_gate_up_swiglu_small_m)(const void *, const void *, const void *, const void *, const void *, void *, int32_t, int32_t, int32_t, uint32_t, void *);
+    int32_t (*qsa_prep_pool)(const void *, const void *, const void *, void *, void *, int32_t, int32_t, int32_t, float, float, void *);
+    int32_t (*qsa_score_blockmask)(const void *, const void *, void *, int32_t, int32_t, int32_t, int32_t, void *);
+    int32_t (*hc_inject_down_act)(void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, float, uint32_t, void *);
+    int32_t (*hc_inject_down_act_prefill_tc)(void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, float, void *);
 } q4_glue_t;
 
 static q4_glue_t g_glue;
@@ -552,12 +556,13 @@ enum {
     PROF_GRAPH,
     PROF_EXL3_PREFILL,
     PROF_ATTN_PREFILL,
+    PROF_QSA,
     PROF_COUNT
 };
 static const char *g_prof_names[PROF_COUNT] = {
     "hc_down", "hc_up", "hc_inj", "exl3_dense", "f16_mv", "gdn",
     "attn_prep", "attn_gqa", "moe_route", "moe_gu", "moe_down", "moe_sh",
-    "head", "ple", "dtod", "dflash", "df_head", "df_sel", "graph", "exl3_prefill", "attn_prefill"
+    "head", "ple", "dtod", "dflash", "df_head", "df_sel", "graph", "exl3_prefill", "attn_prefill", "qsa"
 };
 static int g_prof_mode = -1;
 static int g_in_graph_capture = 0;
@@ -1761,6 +1766,10 @@ static void try_load_glue_near(const char *kernels_cpath) {
     g_glue.hc_up_mxfp8_prefill = dlsym(glib, "q4g_hc_up_mxfp8_prefill");
     g_glue.dflash2_ring_scatter_dev = dlsym(glib, "q4g_dflash2_ring_scatter_dev");
     g_glue.mxfp8_gate_up_swiglu_small_m = dlsym(glib, "q4g_mxfp8_gate_up_swiglu_small_m");
+    g_glue.qsa_prep_pool = dlsym(glib, "q4g_qsa_prep_pool");
+    g_glue.qsa_score_blockmask = dlsym(glib, "q4g_qsa_score_blockmask");
+    g_glue.hc_inject_down_act = dlsym(glib, "q4g_hc_inject_down_act");
+    g_glue.hc_inject_down_act_prefill_tc = dlsym(glib, "q4g_hc_inject_down_act_prefill_tc");
 }
 
 static void warmup_cublaslt_plans(void);
@@ -1993,7 +2002,7 @@ int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weight
     }
 
     // 1b. Medium/High-M batched verify (M = 64..256) and deterministic distinct-batch prefill (FLAG_DET_PREFILL):
-    //     BM=64/BN=64/SK=8 0-ULP FP16-TC HC Down+Act (0-ULP bit-exact with M=1, shares rinv with hc_gated_up_tc_det!).
+    //     BM=64/BN=64/SK=8 0-ULP FP16-TC HC Down+Act (0-ULP bit-exact with M=1, shares rinv with HC Up!).
     if (m >= 64u && (m <= 256u || (flags & (1u << 18))) && !g_in_graph_capture && hc_up_tc_enabled() && w->down.k == 8192u && w->hc_lowrank == 256u &&
         g_glue.hc_down_act_prefill_tc && g_glue.hc_gated_up_prefill_tc) {
         const uint64_t rinv_bytes = ((uint64_t)m * 4u * 4u + 255u) & ~255ull;
@@ -2107,7 +2116,37 @@ int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weight
 
 int32_t q4_cuda_g_hc_apply_inject(uint64_t stream, uint64_t h_inout, uint64_t y_in, uint64_t inj_raw, uint32_t m, uint32_t d);
 
+static inline uint32_t hc_up_mix_max_m(void) {
+    static int32_t cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_HC_UP_MIX_MAX_M");
+        if (e && e[0]) {
+            long long v = atoll(e);
+            cached = (v >= 0 && v <= 256) ? (int32_t)v : 96;
+        } else {
+            cached = 96;
+        }
+    }
+    return (uint32_t)cached;
+}
+
+static inline uint32_t moe_prefill_slab(void) {
+    static int32_t cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_MOE_SLAB");
+        if (e && e[0]) {
+            long long v = atoll(e);
+            cached = (v >= 512 && v <= 8192) ? (int32_t)v : 4096;
+        } else {
+            cached = 4096;
+        }
+    }
+    return (uint32_t)cached;
+}
+
 int32_t q4_cuda_k_hc_inject_down_act(uint64_t stream, uint64_t h_inout, uint64_t y_prev, uint64_t inj_prev, const q4_hc_weights_t *w, uint64_t act_out, uint64_t inj_out, uint64_t split_part, uint64_t counters, uint32_t m, uint32_t flags) {
+    g_last_hc_rinv_ptr = 0;
+    g_last_hc_normed_h_ptr = 0;
     g_det_prefill_mode = (flags & (1u << 18)) ? 1 : 0;
     if (m > 256u && !(flags & (1u << 18)) && !g_in_graph_capture && hc_mxfp8_prefill_enabled() &&
         w->down.k == 8192u && w->hc_lowrank == 256u && g_glue.hc_inject_down_mxfp8_prefill) {
@@ -2129,6 +2168,57 @@ int32_t q4_cuda_k_hc_inject_down_act(uint64_t stream, uint64_t h_inout, uint64_t
                 w->has_inject ? (void *)(uintptr_t)inj_out : NULL,
                 (void *)(uintptr_t)ws,
                 (int32_t)m, (int32_t)w->down.n, w->eps, (void *)(uintptr_t)stream
+            );
+            prof_end(PROF_HC_DOWN, t0, stream, m);
+            return rc;
+        }
+    }
+    // Fused 0-ULP bit-exact inject + rinv + HC Down+Act for small-M glue path (CUDA-Graph safe).
+    if (m <= hc_glue_max_m() && g_glue.hc_inject_down_act && split_part != 0) {
+        uint64_t t0 = prof_begin(stream);
+        g_last_hc_h_ptr = h_inout;
+        g_last_hc_rinv_ptr = split_part;
+        g_last_hc_m = m;
+        int32_t rc = g_glue.hc_inject_down_act(
+            (void *)(uintptr_t)h_inout,
+            (const void *)(uintptr_t)y_prev,
+            (const void *)(uintptr_t)inj_prev,
+            (const void *)(uintptr_t)w->hc_norm,
+            (const void *)(uintptr_t)w->down.codes,
+            (const void *)(uintptr_t)w->down.scales,
+            (void *)(uintptr_t)act_out,
+            w->has_inject ? (void *)(uintptr_t)inj_out : NULL,
+            (void *)(uintptr_t)split_part,
+            (int32_t)m, (int32_t)w->down.k, (int32_t)w->hc_lowrank, (int32_t)w->down.n,
+            w->eps, flags, (void *)(uintptr_t)stream
+        );
+        prof_end(PROF_HC_DOWN, t0, stream, m);
+        return rc;
+    }
+    // Fused 0-ULP bit-exact inject + rinv_det + BM=64/BN=64/SK=8 HC Down+Act for batched verify (M = 64..256).
+    if (m >= 64u && (m <= 256u || (flags & (1u << 18))) && !g_in_graph_capture && hc_up_tc_enabled() &&
+        w->down.k == 8192u && w->hc_lowrank == 256u && g_glue.hc_inject_down_act_prefill_tc &&
+        g_glue.hc_gated_up_prefill_tc) {
+        const uint64_t rinv_bytes = ((uint64_t)m * 4u * 4u + 255u) & ~255ull;
+        const uint64_t sp_bytes = (uint64_t)m * 8u * (uint64_t)w->down.n * 4u + 256u;
+        uint64_t ws = ensure_prefill_ws(rinv_bytes + sp_bytes);
+        if (ws != 0) {
+            uint64_t t0 = prof_begin(stream);
+            g_last_hc_h_ptr = h_inout;
+            g_last_hc_rinv_ptr = ws;
+            g_last_hc_m = m;
+            int32_t rc = g_glue.hc_inject_down_act_prefill_tc(
+                (void *)(uintptr_t)h_inout,
+                (const void *)(uintptr_t)y_prev,
+                (const void *)(uintptr_t)inj_prev,
+                (const void *)(uintptr_t)w->hc_norm,
+                (const void *)(uintptr_t)w->down.codes,
+                (const void *)(uintptr_t)w->down.scales,
+                (void *)(uintptr_t)act_out,
+                w->has_inject ? (void *)(uintptr_t)inj_out : NULL,
+                (void *)(uintptr_t)ws,
+                (int32_t)m, (int32_t)w->down.n, (int32_t)w->down.k, (int32_t)w->hc_lowrank,
+                w->eps, (void *)(uintptr_t)stream
             );
             prof_end(PROF_HC_DOWN, t0, stream, m);
             return rc;
@@ -2163,9 +2253,11 @@ int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_
         return rc;
     }
 
-    // 0a. Medium/High-M batched verify (M = 64..256), deterministic distinct-batch prefill (FLAG_DET_PREFILL),
+    // 0a. High-M batched verify (M = 97..256), deterministic distinct-batch prefill (FLAG_DET_PREFILL),
     //     or exact FP16-TC HC Up fallback when Q4_HC_UP_MXFP8=0, reusing cached rinv!
-    if (m >= 64u && (m <= 256u || (flags & (1u << 18)) || !hc_up_mxfp8_enabled()) && !g_in_graph_capture &&
+    //     For M = 64..96 (default hc_up_mix_max_m = 96), fall through to k_hc_gated_up_mix_tc.
+    if (m >= 64u && (m > hc_up_mix_max_m() || (flags & (1u << 18)) || !hc_up_mxfp8_enabled()) &&
+        (m <= 256u || (flags & (1u << 18)) || !hc_up_mxfp8_enabled()) && !g_in_graph_capture &&
         hc_up_tc_enabled() && g_glue.hc_gated_up_prefill_tc &&
         w->hc_lowrank == 256u && w->down.k == 8192u && g_last_hc_rinv_ptr != 0 && g_last_hc_h_ptr == h_in && g_last_hc_m == m) {
         uint64_t t0 = prof_begin(stream);
@@ -2556,6 +2648,47 @@ int32_t q4_cuda_k_attn_decode_gqa(uint64_t stream, uint64_t q, uint64_t q_gate, 
     return g_kern.attn_decode_gqa(&d, (void *)(uintptr_t)stream);
 }
 
+static inline int qsa_sparse_enabled(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_QSA_SPARSE");
+        cached = (e && e[0] == '0') ? 0 : 1;
+    }
+    return cached;
+}
+
+int32_t q4_cuda_g_qsa_prep_pool(uint64_t stream, uint64_t idx_qk_bf16, uint64_t q_nw_bf16, uint64_t k_nw_bf16, uint64_t q_idx_out_bf16, uint64_t k_pool_out_bf16, uint32_t t, uint32_t start_pos, uint32_t rope_dim, float rope_theta, float eps) {
+    if (!qsa_sparse_enabled()) return 0;
+    if (!g_glue.qsa_prep_pool) return -6;
+    uint64_t t0 = prof_begin(stream);
+    int32_t rc = g_glue.qsa_prep_pool(
+        (const void *)(uintptr_t)idx_qk_bf16,
+        (const void *)(uintptr_t)q_nw_bf16,
+        (const void *)(uintptr_t)k_nw_bf16,
+        (void *)(uintptr_t)q_idx_out_bf16,
+        (void *)(uintptr_t)k_pool_out_bf16,
+        (int32_t)t, (int32_t)start_pos, (int32_t)rope_dim,
+        rope_theta, eps, (void *)(uintptr_t)stream
+    );
+    prof_end(PROF_QSA, t0, stream, t);
+    return rc;
+}
+
+int32_t q4_cuda_g_qsa_score_blockmask(uint64_t stream, uint64_t q_idx_bf16, uint64_t k_pool_bf16, uint64_t block_mask_u32, uint32_t t, uint32_t s, uint32_t q_offset, uint32_t budget_blocks) {
+    if (!qsa_sparse_enabled()) return 0;
+    if (!g_glue.qsa_score_blockmask) return -6;
+    uint64_t t0 = prof_begin(stream);
+    int32_t rc = g_glue.qsa_score_blockmask(
+        (const void *)(uintptr_t)q_idx_bf16,
+        (const void *)(uintptr_t)k_pool_bf16,
+        (void *)(uintptr_t)block_mask_u32,
+        (int32_t)t, (int32_t)s, (int32_t)q_offset,
+        (int32_t)budget_blocks, (void *)(uintptr_t)stream
+    );
+    prof_end(PROF_QSA, t0, stream, t);
+    return rc;
+}
+
 int32_t q4_cuda_k_attn_prefill_union4(uint64_t stream, uint64_t q, uint64_t q_gate, uint64_t k, uint64_t v, uint64_t block_mask, uint64_t y_out, uint32_t t, uint32_t s, uint32_t q_offset, uint32_t nq, uint32_t nkv, uint32_t hd, float scale, uint32_t flags) {
     if (!g_kern.attn_prefill_union4) return -6;
     k_attn_union4_desc_t d;
@@ -2564,7 +2697,7 @@ int32_t q4_cuda_k_attn_prefill_union4(uint64_t stream, uint64_t q, uint64_t q_ga
     d.q_gate = (const void *)(uintptr_t)q_gate;
     d.k = (const void *)(uintptr_t)k;
     d.v = (const void *)(uintptr_t)v;
-    d.block_mask = (const void *)(uintptr_t)block_mask;
+    d.block_mask = qsa_sparse_enabled() ? (const void *)(uintptr_t)block_mask : NULL;
     d.y = (void *)(uintptr_t)y_out;
     d.t = (int32_t)t;
     d.s = (int32_t)s;
@@ -2591,7 +2724,7 @@ int32_t q4_cuda_k_moe_decode(uint64_t stream, const q4_moe_weights_t *w, uint64_
     // 1. Native sm_121a MXFP8 TC Grouped MoE Prefill for M > 256 (keeps M=1..256 decode 0-ULP exact!)
     if (m > 256u && !(flags & (1u << 18)) && g_glue.swiglu_mul && g_glue.f16_matvec_bf16 && g_glue.shared_expert_accum_f32 &&
         w->num_experts <= 256u && w->top_k <= 8u) {
-        const uint32_t slab = 8192u;
+        const uint32_t slab = moe_prefill_slab();
         const uint64_t k = w->hidden_size;
         const uint64_t inter = w->inter_size;
         const uint64_t topk = w->top_k;
@@ -3974,12 +4107,16 @@ static void warmup_cublaslt_plans(void) {
     if (warmed || !g_drv.initialized) return;
     warmed = 1;
     if (!ensure_cublaslt()) return;
-    // Pre-populate common 8K/2K prefill heuristics and trigger cuBLASLt cubin init before request #1.
+    // Pre-populate common 8K/4K/2K prefill heuristics and trigger cuBLASLt cubin init before request #1.
     static const uint32_t mx_shapes[][3] = {
         {8192u, 8192u, 2048u},
         {8192u, 4096u, 2048u},
         {8192u, 512u,  2048u},
         {8192u, 2048u, 512u},
+        {4096u, 8192u, 2048u},
+        {4096u, 4096u, 2048u},
+        {4096u, 512u,  2048u},
+        {4096u, 2048u, 512u},
         {2048u, 8192u, 2048u},
         {2048u, 4096u, 2048u},
         {2048u, 512u,  2048u},
@@ -3989,13 +4126,21 @@ static void warmup_cublaslt_plans(void) {
     static const uint32_t bf_shapes[][3] = {
         {8192u, 2048u, 4096u},
         {8192u, 1024u, 2048u},
+        {8192u, 640u,  2048u},
         {8192u, 512u,  2048u},
         {8192u, 2048u, 512u},
         {8192u, 32u,   2048u},
+        {4096u, 2048u, 4096u},
+        {4096u, 1024u, 2048u},
+        {4096u, 640u,  2048u},
+        {4096u, 512u,  2048u},
+        {4096u, 2048u, 512u},
+        {4096u, 32u,   2048u},
         {2048u, 8192u, 256u},
         {2048u, 2048u, 256u},
         {2048u, 2048u, 4096u},
         {2048u, 1024u, 2048u},
+        {2048u, 640u,  2048u},
         {2048u, 512u,  2048u},
         {2048u, 2048u, 512u},
         {2048u, 32u,   2048u},
@@ -4007,25 +4152,37 @@ static void warmup_cublaslt_plans(void) {
     for (size_t i = 0; i < sizeof(bf_shapes) / sizeof(bf_shapes[0]); ++i) {
         (void)get_bf16_plan(bf_shapes[i][0], bf_shapes[i][1], bf_shapes[i][2], bf_shapes[i][1]);
     }
-    // Execute one tiny 128x128x128 BF16 + MXFP8 GEMM so cuBLASLt kernels are loaded onto the GPU now.
-    uint64_t sc = ensure_lt_scratch(1024u * 1024u);
+    // Execute small + large-M (4096) BF16 & MXFP8 GEMMs so cuBLASLt prefill cubins are loaded onto the GPU before request #1.
+    const uint64_t warm_bytes = 96ull * 1024ull * 1024ull;
+    uint64_t sc = ensure_lt_scratch(warm_bytes);
     if (sc != 0) {
-        g_drv.cuMemsetD8Async((CUdeviceptr)sc, 0, 1024u * 1024u, NULL);
+        g_drv.cuMemsetD8Async((CUdeviceptr)sc, 0, warm_bytes, NULL);
         (void)run_cublaslt_bf16_gemm(0, sc, sc + 65536u, sc + 131072u, 128u, 128u, 128u);
-        q4_lt_plan_t *mp = get_mxfp8_plan(128u, 128u, 128u, 128u);
-        if (mp && mp->ws_need <= g_lt.ws_bytes) {
-            const void *a_sc = (const void *)(uintptr_t)(sc + 262144u);
-            const void *b_sc = (const void *)(uintptr_t)(sc + 278528u);
-            g_drv.cuMemsetD8Async((CUdeviceptr)(sc + 262144u), 127, 32768u, NULL);
-            if (g_lt.matmulDescSetAttr(mp->desc, Q4_LT_DESC_A_SCALE_PTR, &a_sc, sizeof(a_sc)) == 0 &&
-                g_lt.matmulDescSetAttr(mp->desc, Q4_LT_DESC_B_SCALE_PTR, &b_sc, sizeof(b_sc)) == 0) {
-                float one = 1.0f, zero = 0.0f;
-                (void)g_lt.matmul(g_lt.handle, mp->desc, &one,
-                    (const void *)(uintptr_t)sc, mp->a_lay,
-                    (const void *)(uintptr_t)(sc + 65536u), mp->b_lay,
-                    &zero, (const void *)(uintptr_t)(sc + 131072u), mp->c_lay,
-                    (void *)(uintptr_t)(sc + 131072u), mp->c_lay,
-                    &mp->algo, (void *)(uintptr_t)g_lt.ws_ptr, g_lt.ws_bytes, NULL);
+        (void)run_cublaslt_bf16_gemm(0, sc, sc + 33554432ull, sc + 50331648ull, 4096u, 2048u, 4096u);
+        (void)run_cublaslt_bf16_gemm(0, sc, sc + 16777216ull, sc + 20971520ull, 4096u, 640u, 2048u);
+        const uint32_t warm_mx[][3] = {
+            {128u,  128u,  128u},
+            {4096u, 8192u, 2048u},
+            {4096u, 4096u, 2048u},
+            {4096u, 512u,  2048u},
+            {4096u, 2048u, 512u},
+        };
+        const void *a_sc = (const void *)(uintptr_t)(sc + 88ull * 1024ull * 1024ull);
+        const void *b_sc = (const void *)(uintptr_t)(sc + 92ull * 1024ull * 1024ull);
+        g_drv.cuMemsetD8Async((CUdeviceptr)(sc + 88ull * 1024ull * 1024ull), 127, 8ull * 1024ull * 1024ull, NULL);
+        for (size_t wi = 0; wi < sizeof(warm_mx) / sizeof(warm_mx[0]); ++wi) {
+            q4_lt_plan_t *mp = get_mxfp8_plan(warm_mx[wi][0], warm_mx[wi][1], warm_mx[wi][2], warm_mx[wi][1]);
+            if (mp && mp->ws_need <= g_lt.ws_bytes) {
+                if (g_lt.matmulDescSetAttr(mp->desc, Q4_LT_DESC_A_SCALE_PTR, &a_sc, sizeof(a_sc)) == 0 &&
+                    g_lt.matmulDescSetAttr(mp->desc, Q4_LT_DESC_B_SCALE_PTR, &b_sc, sizeof(b_sc)) == 0) {
+                    float one = 1.0f, zero = 0.0f;
+                    (void)g_lt.matmul(g_lt.handle, mp->desc, &one,
+                        (const void *)(uintptr_t)sc, mp->a_lay,
+                        (const void *)(uintptr_t)(sc + 16ull * 1024ull * 1024ull), mp->b_lay,
+                        &zero, (const void *)(uintptr_t)(sc + 32ull * 1024ull * 1024ull), mp->c_lay,
+                        (void *)(uintptr_t)(sc + 32ull * 1024ull * 1024ull), mp->c_lay,
+                        &mp->algo, (void *)(uintptr_t)g_lt.ws_ptr, g_lt.ws_bytes, NULL);
+                }
             }
         }
         g_drv.cuStreamSynchronize(NULL);
@@ -4095,6 +4252,23 @@ int32_t q4_cuda_k_exl3_prefill_linear(uint64_t stream, const q4_exl3_mat_t *w, u
         return q4_cuda_k_exl3_dense_decode_typed(stream, w, x_bf16, y_bf16, split_z, counters, m, 1, flags);
     }
     const int mode = prefill_dense_exact_mode();
+    if (m > 256u && mode == 11 && !g_in_graph_capture &&
+        (w->bpw == 4u || w->bpw == 5u || w->bpw == 6u || w->bpw == 8u) &&
+        (w->n & 127u) == 0u && (w->k & 127u) == 0u) {
+        int is_sh = (w->n == 512u || w->k == 512u);
+        int is_idx = (w->n == 640u && w->k == 2048u);
+        int use_native_mx = (w->n >= 4096u || (is_sh && sh_mxfp8_enabled()) || is_idx) &&
+                            g_kern.exl3_dense_decode && (w->bpw == 4u || w->bpw == 6u || w->bpw == 8u);
+        if (use_native_mx) {
+            return call_p10_dense_prefill(stream, w, x_bf16, y_bf16, m, flags);
+        }
+        if (ensure_cublaslt()) {
+            uint64_t t0 = prof_begin(stream);
+            int32_t rc = run_cublaslt_bf16_exl3(stream, w, x_bf16, y_bf16, m);
+            prof_end(PROF_EXL3_DENSE, t0, stream, m);
+            if (rc == 0) return 0;
+        }
+    }
     if (m > 256u && (mode == 9 || mode == 10) && !g_in_graph_capture &&
         (w->bpw == 4u || w->bpw == 5u || w->bpw == 6u || w->bpw == 8u) &&
         (w->n & 127u) == 0u && (w->k & 127u) == 0u && ensure_cublaslt()) {

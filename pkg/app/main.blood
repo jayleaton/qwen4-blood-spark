@@ -204,7 +204,19 @@ pub fn run_bench_decode(model_dir: str, kernels_so: str, steps: u32) -> u8 needs
         }
     }
 
-    let _ = (try engine.kv_pool.ensure_capacity(0u32, 64u32 + steps, engine.stream)).ok()
+    let _ = (try engine.kv_pool.ensure_capacity(0u32, 128u32 + steps, engine.stream)).ok()
+    // Warm up M=1 CUDA Graph capture and GPU boost clocks before timing
+    for _ in 0u32..32u32 {
+        tok = try {
+            engine.decode_step_graphed(0u32, tok)?
+        } catch {
+            e => {
+                print_line("ERROR: warmup decode_step_graphed failed: ${e}")
+                let _ = (try model.Qwen4Engine.free_all(move engine)).ok()
+                return 1u8
+            }
+        }
+    }
     let _ = (try cuda_ffi.Cuda.event_record(ev_start, engine.stream)).ok()
     for _ in 0u32..steps {
         tok = try {
@@ -428,6 +440,9 @@ priv fn parse_serve_options() -> ServeOptions needs { std.sys.Env } {
             i += 1u64
         } else if arg == "--dflash-chain" {
             opts.enable_dflash_chain = true
+            i += 1u64
+        } else if arg == "--no-dflash-chain" {
+            opts.enable_dflash_chain = false
             i += 1u64
         } else if arg == "--model" {
             opts.model_dir = std.sys.Env.arg(i + 1u64)
