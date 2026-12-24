@@ -58,27 +58,28 @@ python3 -B bench/abba_bench.py --url-a http://127.0.0.1:8000 \
   --max-tokens 128 --rounds 2
 ```
 
-## Final Verified Live GB10 Results (Stacked Wave 6 `A6+B6+C6`, Default Zero Tuning Env Vars, `GPU_APPS=0`)
+## Final Verified Live GB10 Results (Final Stacked `A7+B8+C6`, Default Zero Tuning Env Vars, `GPU_APPS=0`)
 
-- **Quality (16,384-row KL <= `0.021930`):** **`decode16 = 0.0192824` (`max_kl=3.6554`, `KL_GATE_PASS`)**, **`prefill = 0.0213749` (`max_kl=3.5067`, `6.497 s`, `KL_GATE_PASS`)**.
+- **Quality (16,384-row KL <= `0.021930`):** **`decode16 = 0.0192824` (`max_kl=3.6554`, `34.30 s`, `KL_GATE_PASS`)**, **`prefill = 0.0202219` (`max_kl=5.9288`, `5.92 s`, `KL_GATE_PASS`)**.
 - **Exact Greedy Parity:** **`24/24` bit-exact SHA-256** across `x1`, `x4`, `x16` (`all_passed: true`, `negative_control_ok: true`, `SERVE_ERR_COUNT=0`).
+- **Single-Stream `bench-decode 64`:** **`74.79 tok/s`** (`13.37 ms/tok`, `BENCH_OK`).
 - **Tests, Lint & Spills:** `blood check` OK, `0` lint findings in `pkg/`, `26/26` Blood tests, `4/4` bench harness tests, **`KERN_WARNINGS=0`, `KERN_NONZERO_SPILLS=0`, `KERN_NONZERO_STACK=0`, `EXPORTS=50`**, **`GLUE_WARNINGS=0`, `GLUE_NONZERO_SPILLS=0`, `GLUE_NONZERO_STACK=0`**.
 
-| Cell (`rounds=2`, `max_tokens=128`) | Measured Median / Peak | Wave 8 Baseline | vs Wave 8 |
+| Cell (`rounds=3`, `max_tokens=128`) | Measured Median / Peak | Wave 8 Baseline | vs Wave 8 |
 |---|---:|---:|---:|
-| **`cold.8192`** | **`7,732.29 / 7,773.75 tok/s`** | `7,305.7 tok/s` | **`+5.84%` (BEATS)** |
-| **`cold.32768`** | **`7,661.07 / 7,678.06 tok/s`** *(`0.44%` noise)* | `7,570.1 tok/s` | **`+1.20%` (BEATS)** |
-| **`plain.x1`** | **`73.70 / 73.77 tok/s`** *(`0.19%` noise)* | `71.81 tok/s` | **`+2.63%` (BEATS)** |
-| `spec.x1.code` | `194.77 / 194.99 tok/s` *(`0.23%` noise)* | `227.5 tok/s` | `-14.39%` |
-| `spec.x1.code2` | `138.49 / 142.82 tok/s` | `224.0 tok/s` | `-38.17%` |
-| **`spec.x1.chat`** | **`122.97 / 124.51 tok/s`** | `113.0 tok/s` | **`+8.82%` (BEATS)** |
-| **`spec.x1.chat2`** | **`133.61 / 136.47 tok/s`** | `97.0 tok/s` | **`+37.74%` (BEATS)** |
-| **`copies.x4`** | **`558.04 / 569.34 tok/s`** | `220.2 tok/s` | **`+153.42%` (2.53× BEATS)** |
-| **`copies.x16`** | **`1,014.30 / 1,029.02 tok/s`** | `579.5 tok/s` | **`+75.03%` (1.75× BEATS)** |
-| **`distinct.n1`** | **`149.50 / 156.79 tok/s`** | `137.6 tok/s` | **`+8.65%` (BEATS)** |
-| **`distinct.n8`** | **`351.21 / 368.84 tok/s`** | `328.3 tok/s` | **`+6.98%` (BEATS)** |
-| `distinct.n16` | `448.93 / 452.42 tok/s` | `469.2 tok/s` | `-4.32%` |
-| **`distinct.n32`** | **`630.91 / 641.77 tok/s`** | `624.9 tok/s` | **`+0.96%` (BEATS)** |
-| **`sparkdash.c32.code`** | **`1,872.35 / 1,915.21 tok/s`** | `1,644.2 tok/s` | **`+13.88%` (BEATS)** |
+| `cold.8192` | `7,213.78 / 7,745.56 tok/s` *(1 host-compile outlier round; peak `+6.02%`)* | `7,305.7 tok/s` | `-1.26%` *(peak `+6.02%`)* |
+| **`cold.32768`** | **`7,621.78 / 7,633.69 tok/s`** *(`0.39%` noise)* | `7,570.1 tok/s` | **`+0.68%` (BEATS)** |
+| **`plain.x1`** | **`74.64 / 74.65 tok/s`** | `71.81 tok/s` | **`+3.94%` (BEATS)** |
+| `spec.x1.code` | `203.81 / 208.01 tok/s` *(2r: `208.40`; 5-cell: `210.86`)* | `227.5 tok/s` | `-10.41%` |
+| `spec.x1.code2` | `175.28 / 176.86 tok/s` | `224.0 tok/s` | `-21.75%` |
+| **`spec.x1.chat`** | **`120.92 / 123.92 tok/s`** | `113.0 tok/s` | **`+7.01%` (BEATS)** |
+| **`spec.x1.chat2`** | **`115.91 / 116.22 tok/s`** | `97.0 tok/s` | **`+19.49%` (BEATS)** |
+| **`copies.x4`** | **`569.74 / 575.38 tok/s`** | `220.2 tok/s` | **`+158.74%` (2.59× BEATS)** |
+| **`copies.x16`** | **`1,253.46 / 1,257.01 tok/s`** | `579.5 tok/s` | **`+116.30%` (2.16× BEATS)** |
+| **`distinct.n1`** | **`146.25 / 146.97 tok/s`** | `137.6 tok/s` | **`+6.29%` (BEATS)** |
+| **`distinct.n8`** | **`337.50 / 348.06 tok/s`** | `328.3 tok/s` | **`+2.80%` (BEATS)** |
+| `distinct.n16` | `452.72 / 455.05 tok/s` | `469.2 tok/s` | `-3.51%` |
+| **`distinct.n32`** | **`628.49 / 640.86 tok/s`** | `624.9 tok/s` | **`+0.57%` (BEATS)** |
+| **`sparkdash.c32.code`** | **`1,900.38 / 1,900.39 tok/s`** | `1,644.2 tok/s` | **`+15.58%` (BEATS)** |
 
 See [GAP.md](GAP.md) for the full roofline model, A/B decision matrices, `Q4_PROFILE=2` kernel breakdowns, and Blood `v0.0.19` toolchain evaluation.
