@@ -5,8 +5,8 @@ namespace spec
 
 pub const VL3_NUM_BINS: u64 = 16u64
 pub const VL3_MAX_DRAFTS: u64 = 14u64
-pub const VL3_LONE_WARMUP_ROUNDS: u64 = 6u64
-pub const VL3_NARROW_MARGIN_TOK: f64 = 0.12
+pub const VL3_LONE_WARMUP_ROUNDS: u64 = 4u64
+pub const VL3_NARROW_MARGIN_TOK: f64 = 0.03
 
 /// Online 16-bin confidence -> acceptance probability calibrator (EMA per bin).
 pub struct Vl3Calibrator {
@@ -17,13 +17,13 @@ pub struct Vl3Calibrator {
 }
 
 pub fn Vl3Calibrator.new() -> Vl3Calibrator {
-    // Wave 8 greedy prior sharpening: ((b + 0.5) / 16) ^ 0.60 undoes the /1.5 temperature in chainChances
-    // so early rounds do not prematurely narrow high-confidence code runs.
+    // Wave 8 greedy prior sharpening (midpoint^0.60) matching the non-uniform high-confidence bins below
+    // so early rounds resolve [0.60, 1.0] cleanly without prematurely narrowing high-confidence code runs.
     let prior: [f64; 16] = [
-        0.1250, 0.2417, 0.3285, 0.4021,
-        0.4677, 0.5276, 0.5832, 0.6355,
-        0.6850, 0.7322, 0.7774, 0.8210,
-        0.8631, 0.9039, 0.9436, 0.9822,
+        0.1471, 0.2853, 0.3946, 0.4987,
+        0.5943, 0.6792, 0.7535, 0.8114,
+        0.8562, 0.8927, 0.9226, 0.9475,
+        0.9676, 0.9822, 0.9910, 0.9970,
     ]
     let accept: Vec<f64> = Vec.with_capacity<f64>(VL3_NUM_BINS)
     let count: Vec<f64> = Vec.with_capacity<f64>(VL3_NUM_BINS)
@@ -39,13 +39,26 @@ pub fn Vl3Calibrator.new() -> Vl3Calibrator {
     }
 }
 
-/// Maps a drafter confidence in `[0.0, 1.0]` to bin index `0..15`. Zero-alloc.
+/// Maps a drafter confidence in `[0.0, 1.0]` to Wave 8 non-uniform negative-log-prob bin `0..15`
+/// (fine resolution in `[0.60, 1.0]` via `exp(-edge)` thresholds). Zero-alloc, zero transcendentals.
 pub fn conf_to_bin(conf: f32) -> u64 {
     let c: f64 = conf.to_f64()
-    if c <= 0.0 { return 0u64 }
-    if c >= 1.0 { return VL3_NUM_BINS - 1u64 }
-    let scaled: u64 = (c * VL3_NUM_BINS.to_f64()).to_u64()
-    if scaled >= VL3_NUM_BINS { VL3_NUM_BINS - 1u64 } else { scaled }
+    if c >= 0.99005 { return 15u64 }
+    if c >= 0.98020 { return 14u64 }
+    if c >= 0.96079 { return 13u64 }
+    if c >= 0.93239 { return 12u64 }
+    if c >= 0.89583 { return 11u64 }
+    if c >= 0.85214 { return 10u64 }
+    if c >= 0.80252 { return 9u64 }
+    if c >= 0.74082 { return 8u64 }
+    if c >= 0.67032 { return 7u64 }
+    if c >= 0.57695 { return 6u64 }
+    if c >= 0.47237 { return 5u64 }
+    if c >= 0.36788 { return 4u64 }
+    if c >= 0.25924 { return 3u64 }
+    if c >= 0.16530 { return 2u64 }
+    if c >= 0.08208 { return 1u64 }
+    0u64
 }
 
 /// Returns calibrated single-token acceptance probability for `conf`. Zero-alloc.

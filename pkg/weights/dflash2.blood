@@ -11,6 +11,8 @@ pub struct Dflash2LayerWeights {
     pub q_proj: cuda_ffi.Mxfp8MatDesc
     pub k_proj: cuda_ffi.Mxfp8MatDesc
     pub v_proj: cuda_ffi.Mxfp8MatDesc
+    pub qkv_proj: cuda_ffi.Mxfp8MatDesc
+    pub kv_proj: cuda_ffi.Mxfp8MatDesc
     pub o_proj: cuda_ffi.Mxfp8MatDesc
     pub q_norm: cuda_ffi.DevPtr
     pub k_norm: cuda_ffi.DevPtr
@@ -98,6 +100,74 @@ priv fn df_upload_mxfp8(
     }
 }
 
+/// Uploads `q_proj`, `k_proj`, and `v_proj` into ONE contiguous tiled MXFP8 allocation (0 extra VRAM!)
+/// so `qkv_proj` (`2560x2048`), `kv_proj` (`512x2048`), `q_proj`, `k_proj`, `v_proj` are all zero-copy views.
+priv fn df_upload_qkv_mxfp8(
+    sf: SafetensorsFile,
+    q_name: str,
+    k_name: str,
+    v_name: str,
+    stream: cuda_ffi.StreamHandle,
+    mut allocs: Vec<u64>,
+    mut total_bytes: u64,
+) -> (cuda_ffi.Mxfp8MatDesc, cuda_ffi.Mxfp8MatDesc, cuda_ffi.Mxfp8MatDesc, cuda_ffi.Mxfp8MatDesc, cuda_ffi.Mxfp8MatDesc) needs { cuda_ffi.Cuda } fails { Error } {
+    let mq = try { sf.tensors.get(q_name)? } catch { std.NotFound { .. } => fail Error.MissingTensor { name: q_name.clone() } }
+    let mk = try { sf.tensors.get(k_name)? } catch { std.NotFound { .. } => fail Error.MissingTensor { name: k_name.clone() } }
+    let mv = try { sf.tensors.get(v_name)? } catch { std.NotFound { .. } => fail Error.MissingTensor { name: v_name.clone() } }
+    if mq.shape.len() != 2u64 || mk.shape.len() != 2u64 || mv.shape.len() != 2u64 {
+        fail Error.InvalidFormat { msg: "expected 2D DFlash2 Q/K/V matrices" }
+    }
+    let qn = mq.shape[0]
+    let kn = mk.shape[0]
+    let vn = mv.shape[0]
+    let k = mq.shape[1]
+    if k == 0u64 || (k & 63u64) != 0u64 || mk.shape[1] != k || mv.shape[1] != k {
+        fail Error.InvalidFormat { msg: "DFlash2 Q/K/V K mismatch or not divisible by 64" }
+    }
+    if (qn & 63u64) != 0u64 || (kn & 63u64) != 0u64 || (vn & 63u64) != 0u64 {
+        fail Error.InvalidFormat { msg: "DFlash2 Q/K/V rows must be multiples of 64 for packed QKV" }
+    }
+    let k_tiles = k / 64u64
+    let q_tiles = qn / 64u64
+    let k_ntiles = kn / 64u64
+    let v_ntiles = vn / 64u64
+    let q_fp8_sz = q_tiles * k_tiles * 4096u64
+    let k_fp8_sz = k_ntiles * k_tiles * 4096u64
+    let v_fp8_sz = v_ntiles * k_tiles * 4096u64
+    let q_sc_sz = q_tiles * k_tiles * 128u64
+    let k_sc_sz = k_ntiles * k_tiles * 128u64
+    let v_sc_sz = v_ntiles * k_tiles * 128u64
+
+    let tot_fp8 = q_fp8_sz + k_fp8_sz + v_fp8_sz
+    let tot_sc = q_sc_sz + k_sc_sz + v_sc_sz
+    let dp_fp8 = try { cuda_ffi.Cuda.mem_alloc(tot_fp8)? } catch { e => fail from_cuda(move e) }
+    allocs.push(dp_fp8.raw)
+    total_bytes += tot_fp8
+    let dp_sc = try { cuda_ffi.Cuda.mem_alloc(tot_sc)? } catch { e => fail from_cuda(move e) }
+    allocs.push(dp_sc.raw)
+    total_bytes += tot_sc
+
+    let k_fp8_ptr = dp_fp8.offset(q_fp8_sz)
+    let k_sc_ptr = dp_sc.offset(q_sc_sz)
+    let v_fp8_ptr = dp_fp8.offset(q_fp8_sz + k_fp8_sz)
+    let v_sc_ptr = dp_sc.offset(q_sc_sz + k_sc_sz)
+
+    try {
+        cuda_ffi.Cuda.host_bf16_to_mxfp8_tiled(sf.host_ptr_for(mq), qn.to_u32(), k.to_u32(), dp_fp8, dp_sc, stream)?
+        cuda_ffi.Cuda.host_bf16_to_mxfp8_tiled(sf.host_ptr_for(mk), kn.to_u32(), k.to_u32(), k_fp8_ptr, k_sc_ptr, stream)?
+        cuda_ffi.Cuda.host_bf16_to_mxfp8_tiled(sf.host_ptr_for(mv), vn.to_u32(), k.to_u32(), v_fp8_ptr, v_sc_ptr, stream)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+
+    let q_desc = cuda_ffi.Mxfp8MatDesc { codes: dp_fp8.raw, scales: dp_sc.raw, k: k.to_u32(), n: qn.to_u32(), flags: 0u32 }
+    let k_desc = cuda_ffi.Mxfp8MatDesc { codes: k_fp8_ptr.raw, scales: k_sc_ptr.raw, k: k.to_u32(), n: kn.to_u32(), flags: 0u32 }
+    let v_desc = cuda_ffi.Mxfp8MatDesc { codes: v_fp8_ptr.raw, scales: v_sc_ptr.raw, k: k.to_u32(), n: vn.to_u32(), flags: 0u32 }
+    let qkv_desc = cuda_ffi.Mxfp8MatDesc { codes: dp_fp8.raw, scales: dp_sc.raw, k: k.to_u32(), n: (qn + kn + vn).to_u32(), flags: 0u32 }
+    let kv_desc = cuda_ffi.Mxfp8MatDesc { codes: k_fp8_ptr.raw, scales: k_sc_ptr.raw, k: k.to_u32(), n: (kn + vn).to_u32(), flags: 0u32 }
+    (q_desc, k_desc, v_desc, qkv_desc, kv_desc)
+}
+
 /// Loads all 81 tensors of `Qwen4-35B-A3B-Dflash2/model.safetensors` onto GPU memory,
 /// quantizing all 51 linear projections to tiled MXFP8.
 pub fn Dflash2Weights.load_from_dir(
@@ -124,9 +194,15 @@ pub fn Dflash2Weights.load_from_dir(
         let p = "layers.${l}"
         let input_ln = df_upload(sf, "${p}.input_layernorm.weight", stream, mut allocs, mut total_bytes)?
         let post_ln = df_upload(sf, "${p}.post_attention_layernorm.weight", stream, mut allocs, mut total_bytes)?
-        let q_proj = df_upload_mxfp8(sf, "${p}.self_attn.q_proj.weight", stream, mut allocs, mut total_bytes)?
-        let k_proj = df_upload_mxfp8(sf, "${p}.self_attn.k_proj.weight", stream, mut allocs, mut total_bytes)?
-        let v_proj = df_upload_mxfp8(sf, "${p}.self_attn.v_proj.weight", stream, mut allocs, mut total_bytes)?
+        let (q_proj, k_proj, v_proj, qkv_proj, kv_proj) = df_upload_qkv_mxfp8(
+            sf,
+            "${p}.self_attn.q_proj.weight",
+            "${p}.self_attn.k_proj.weight",
+            "${p}.self_attn.v_proj.weight",
+            stream,
+            mut allocs,
+            mut total_bytes,
+        )?
         let o_proj = df_upload_mxfp8(sf, "${p}.self_attn.o_proj.weight", stream, mut allocs, mut total_bytes)?
         let q_norm = df_upload(sf, "${p}.self_attn.q_norm.weight", stream, mut allocs, mut total_bytes)?
         let k_norm = df_upload(sf, "${p}.self_attn.k_norm.weight", stream, mut allocs, mut total_bytes)?
@@ -143,6 +219,8 @@ pub fn Dflash2Weights.load_from_dir(
             q_proj,
             k_proj,
             v_proj,
+            qkv_proj,
+            kv_proj,
             o_proj,
             q_norm,
             k_norm,
@@ -202,6 +280,8 @@ pub fn Dflash2Weights.alloc_synthetic(config: Dflash2Config, precision_bits: u32
             q_proj: synth_mx(p, q_w, d),
             k_proj: synth_mx(p, kv_w, d),
             v_proj: synth_mx(p, kv_w, d),
+            qkv_proj: synth_mx(p, q_w + kv_w * 2u32, d),
+            kv_proj: synth_mx(p, kv_w * 2u32, d),
             o_proj: synth_mx(p, d, q_w),
             q_norm: p,
             k_norm: p,

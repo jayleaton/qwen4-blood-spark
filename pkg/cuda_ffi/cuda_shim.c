@@ -529,6 +529,15 @@ typedef struct {
     int32_t (*qsa_score_blockmask)(const void *, const void *, void *, int32_t, int32_t, int32_t, int32_t, void *);
     int32_t (*hc_inject_down_act)(void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, float, uint32_t, void *);
     int32_t (*hc_inject_down_act_prefill_tc)(void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, float, void *);
+    int32_t (*dflash2_embed_rms)(const void *, const void *, const void *, void *, void *, int32_t, int32_t, int32_t, float, void *);
+    int32_t (*dflash2_dyn_conv_rms)(const void *, const void *, const void *, const void *, const void *, void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, float, void *);
+    int32_t (*dflash2_dyn_conv_mask_rms)(const void *, const void *, const void *, const void *, const void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float, void *);
+    int32_t (*dflash2_qkv_norm_rope)(const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, float, float, void *);
+    int32_t (*dflash2_qkv_norm_rope_dev)(const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, float, float, void *);
+    int32_t (*dflash2_qkv_norm_rope_batched)(const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, float, float, void *);
+    int32_t (*dflash2_kv_absorb)(const void *, const void *, void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, float, float, void *);
+    int32_t (*dflash2_kv_absorb_dev)(const void *, const void *, const void *, void *, void *, int32_t, int32_t, int32_t, int32_t, float, float, void *);
+    int32_t (*dflash2_kv_absorb_batched)(const void *, const void *, const void *, const void *, void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float, float, void *);
 } q4_glue_t;
 
 static q4_glue_t g_glue;
@@ -1770,6 +1779,15 @@ static void try_load_glue_near(const char *kernels_cpath) {
     g_glue.qsa_score_blockmask = dlsym(glib, "q4g_qsa_score_blockmask");
     g_glue.hc_inject_down_act = dlsym(glib, "q4g_hc_inject_down_act");
     g_glue.hc_inject_down_act_prefill_tc = dlsym(glib, "q4g_hc_inject_down_act_prefill_tc");
+    g_glue.dflash2_embed_rms = dlsym(glib, "q4g_dflash2_embed_rms");
+    g_glue.dflash2_dyn_conv_rms = dlsym(glib, "q4g_dflash2_dyn_conv_rms");
+    g_glue.dflash2_dyn_conv_mask_rms = dlsym(glib, "q4g_dflash2_dyn_conv_mask_rms");
+    g_glue.dflash2_qkv_norm_rope = dlsym(glib, "q4g_dflash2_qkv_norm_rope");
+    g_glue.dflash2_qkv_norm_rope_dev = dlsym(glib, "q4g_dflash2_qkv_norm_rope_dev");
+    g_glue.dflash2_qkv_norm_rope_batched = dlsym(glib, "q4g_dflash2_qkv_norm_rope_batched");
+    g_glue.dflash2_kv_absorb = dlsym(glib, "q4g_dflash2_kv_absorb");
+    g_glue.dflash2_kv_absorb_dev = dlsym(glib, "q4g_dflash2_kv_absorb_dev");
+    g_glue.dflash2_kv_absorb_batched = dlsym(glib, "q4g_dflash2_kv_absorb_batched");
 }
 
 static void warmup_cublaslt_plans(void);
@@ -3673,6 +3691,121 @@ int32_t q4_cuda_g_dflash2_gather_masks(uint64_t stream, uint64_t src, uint64_t d
         (const void *)(uintptr_t)src, (void *)(uintptr_t)dst,
         (int32_t)n_slots, (int32_t)block_rows, (int32_t)k_drafts, (int32_t)d, (void *)(uintptr_t)stream
     );
+}
+
+int32_t q4_cuda_g_dflash2_embed_rms(uint64_t stream, uint64_t table_bf16, uint64_t ids_i32, uint64_t norm_w_bf16, uint64_t h_out, uint64_t x_out, uint32_t m, uint32_t d, uint32_t vocab, float eps) {
+    if (!g_glue.dflash2_embed_rms) return -6;
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_embed_rms(
+        (const void *)(uintptr_t)table_bf16, (const void *)(uintptr_t)ids_i32, (const void *)(uintptr_t)norm_w_bf16,
+        (void *)(uintptr_t)h_out, (void *)(uintptr_t)x_out,
+        (int32_t)m, (int32_t)d, (int32_t)vocab, eps, (void *)(uintptr_t)stream
+    );
+    prof_end(PROF_DFLASH, tp, stream, m);
+    return rc;
+}
+
+int32_t q4_cuda_g_dflash2_dyn_conv_rms(uint64_t stream, uint64_t x, uint64_t dyn, uint64_t base_kernel, uint64_t residual, uint64_t norm_w, uint64_t h_out, uint64_t x_out, uint32_t rows, uint32_t d, uint32_t group, uint32_t branch, uint32_t block_rows, float eps) {
+    if (!g_glue.dflash2_dyn_conv_rms) return -6;
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_dyn_conv_rms(
+        (const void *)(uintptr_t)x, (const void *)(uintptr_t)dyn, (const void *)(uintptr_t)base_kernel,
+        (const void *)(uintptr_t)residual, (const void *)(uintptr_t)norm_w,
+        (void *)(uintptr_t)h_out, (void *)(uintptr_t)x_out,
+        (int32_t)rows, (int32_t)d, (int32_t)group, (int32_t)branch, (int32_t)block_rows, eps, (void *)(uintptr_t)stream
+    );
+    prof_end(PROF_DFLASH, tp, stream, rows);
+    return rc;
+}
+
+int32_t q4_cuda_g_dflash2_dyn_conv_mask_rms(uint64_t stream, uint64_t x, uint64_t dyn, uint64_t base_kernel, uint64_t residual, uint64_t norm_w, uint64_t x_out, uint32_t n_streams, uint32_t block_rows, uint32_t skip_head, uint32_t per, uint32_t d, uint32_t group, uint32_t branch, float eps) {
+    if (!g_glue.dflash2_dyn_conv_mask_rms) return -6;
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_dyn_conv_mask_rms(
+        (const void *)(uintptr_t)x, (const void *)(uintptr_t)dyn, (const void *)(uintptr_t)base_kernel,
+        (const void *)(uintptr_t)residual, (const void *)(uintptr_t)norm_w, (void *)(uintptr_t)x_out,
+        (int32_t)n_streams, (int32_t)block_rows, (int32_t)skip_head, (int32_t)per,
+        (int32_t)d, (int32_t)group, (int32_t)branch, eps, (void *)(uintptr_t)stream
+    );
+    prof_end(PROF_DFLASH, tp, stream, n_streams * per);
+    return rc;
+}
+
+int32_t q4_cuda_g_dflash2_qkv_norm_rope(uint64_t stream, uint64_t qkv_in, uint64_t q_norm_w, uint64_t k_norm_w, uint64_t q_out, uint64_t k_out, uint64_t v_out, uint32_t m, uint32_t nq, uint32_t nkv, uint32_t hd, uint32_t start_pos, float rope_theta, float eps) {
+    if (!g_glue.dflash2_qkv_norm_rope) return -6;
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_qkv_norm_rope(
+        (const void *)(uintptr_t)qkv_in, (const void *)(uintptr_t)q_norm_w, (const void *)(uintptr_t)k_norm_w,
+        (void *)(uintptr_t)q_out, (void *)(uintptr_t)k_out, (void *)(uintptr_t)v_out,
+        (int32_t)m, (int32_t)nq, (int32_t)nkv, (int32_t)hd, (int32_t)start_pos, rope_theta, eps, (void *)(uintptr_t)stream
+    );
+    prof_end(PROF_DFLASH, tp, stream, m);
+    return rc;
+}
+
+int32_t q4_cuda_g_dflash2_qkv_norm_rope_dev(uint64_t stream, uint64_t qkv_in, uint64_t q_norm_w, uint64_t k_norm_w, uint64_t meta_dev, uint64_t q_out, uint64_t k_out, uint64_t v_out, uint32_t m, uint32_t nq, uint32_t nkv, uint32_t hd, float rope_theta, float eps) {
+    if (!g_glue.dflash2_qkv_norm_rope_dev) return -6;
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_qkv_norm_rope_dev(
+        (const void *)(uintptr_t)qkv_in, (const void *)(uintptr_t)q_norm_w, (const void *)(uintptr_t)k_norm_w,
+        (const void *)(uintptr_t)meta_dev,
+        (void *)(uintptr_t)q_out, (void *)(uintptr_t)k_out, (void *)(uintptr_t)v_out,
+        (int32_t)m, (int32_t)nq, (int32_t)nkv, (int32_t)hd, rope_theta, eps, (void *)(uintptr_t)stream
+    );
+    prof_end(PROF_DFLASH, tp, stream, m);
+    return rc;
+}
+
+int32_t q4_cuda_g_dflash2_qkv_norm_rope_batched(uint64_t stream, uint64_t qkv_in, uint64_t q_norm_w, uint64_t k_norm_w, uint64_t pos_ids, uint64_t q_out, uint64_t k_out, uint64_t v_out, uint32_t m, uint32_t nq, uint32_t nkv, uint32_t hd, float rope_theta, float eps) {
+    if (!g_glue.dflash2_qkv_norm_rope_batched) return -6;
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_qkv_norm_rope_batched(
+        (const void *)(uintptr_t)qkv_in, (const void *)(uintptr_t)q_norm_w, (const void *)(uintptr_t)k_norm_w,
+        (const void *)(uintptr_t)pos_ids,
+        (void *)(uintptr_t)q_out, (void *)(uintptr_t)k_out, (void *)(uintptr_t)v_out,
+        (int32_t)m, (int32_t)nq, (int32_t)nkv, (int32_t)hd, rope_theta, eps, (void *)(uintptr_t)stream
+    );
+    prof_end(PROF_DFLASH, tp, stream, m);
+    return rc;
+}
+
+int32_t q4_cuda_g_dflash2_kv_absorb(uint64_t stream, uint64_t kv_in, uint64_t k_norm_w, uint64_t ring_k, uint64_t ring_v, uint32_t m, uint32_t nkv, uint32_t hd, uint32_t start_pos, uint32_t ring_rows, float rope_theta, float eps) {
+    if (!g_glue.dflash2_kv_absorb) return -6;
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_kv_absorb(
+        (const void *)(uintptr_t)kv_in, (const void *)(uintptr_t)k_norm_w,
+        (void *)(uintptr_t)ring_k, (void *)(uintptr_t)ring_v,
+        (int32_t)m, (int32_t)nkv, (int32_t)hd, (int32_t)start_pos, (int32_t)ring_rows, rope_theta, eps, (void *)(uintptr_t)stream
+    );
+    prof_end(PROF_DFLASH, tp, stream, m);
+    return rc;
+}
+
+int32_t q4_cuda_g_dflash2_kv_absorb_dev(uint64_t stream, uint64_t kv_in, uint64_t k_norm_w, uint64_t meta_dev, uint64_t ring_k, uint64_t ring_v, uint32_t m, uint32_t nkv, uint32_t hd, uint32_t ring_rows, float rope_theta, float eps) {
+    if (!g_glue.dflash2_kv_absorb_dev) return -6;
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_kv_absorb_dev(
+        (const void *)(uintptr_t)kv_in, (const void *)(uintptr_t)k_norm_w, (const void *)(uintptr_t)meta_dev,
+        (void *)(uintptr_t)ring_k, (void *)(uintptr_t)ring_v,
+        (int32_t)m, (int32_t)nkv, (int32_t)hd, (int32_t)ring_rows, rope_theta, eps, (void *)(uintptr_t)stream
+    );
+    prof_end(PROF_DFLASH, tp, stream, m);
+    return rc;
+}
+
+int32_t q4_cuda_g_dflash2_kv_absorb_batched(uint64_t stream, uint64_t kv_in, uint64_t k_norm_w, uint64_t row_slot, uint64_t pos_ids, uint64_t ring_k_base, uint64_t ring_v_base, uint32_t m, uint32_t nkv, uint32_t hd, uint32_t ring_slots, uint32_t num_layers, uint32_t layer, uint32_t ring_rows, float rope_theta, float eps) {
+    if (!g_glue.dflash2_kv_absorb_batched) return -6;
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_kv_absorb_batched(
+        (const void *)(uintptr_t)kv_in, (const void *)(uintptr_t)k_norm_w,
+        (const void *)(uintptr_t)row_slot, (const void *)(uintptr_t)pos_ids,
+        (void *)(uintptr_t)ring_k_base, (void *)(uintptr_t)ring_v_base,
+        (int32_t)m, (int32_t)nkv, (int32_t)hd,
+        (int32_t)ring_slots, (int32_t)num_layers, (int32_t)layer, (int32_t)ring_rows,
+        rope_theta, eps, (void *)(uintptr_t)stream
+    );
+    prof_end(PROF_DFLASH, tp, stream, m);
+    return rc;
 }
 
 int32_t q4_cuda_g_dflash2_selector_walk_batched(uint64_t stream, const q4_head_screen_t *head, uint64_t x_bf16, uint64_t gate_bf16, uint64_t pred_cb_bf16, uint64_t succ_cb_bf16, uint64_t anchor_tokens, uint64_t head_scratch, uint64_t out_tokens_i32, uint64_t out_scores_f32, uint32_t n_slots, uint32_t k_drafts, uint32_t rank, uint32_t flags) {

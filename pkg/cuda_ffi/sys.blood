@@ -163,6 +163,15 @@ pub shareable extern service Sys {
     priv fn g_kl_row_stats(stream: u64, logits_f32: u64, ref_top_ix: u64, ref_top_lp: u64, ref_residual: u64, out_kl: u64, out_argmax: u64, m: u32, v: u32, k_ref: u32) -> i32 = "q4_cuda_g_kl_row_stats";
     priv fn g_qsa_prep_pool(stream: u64, idx_qk: u64, q_nw: u64, k_nw: u64, q_idx_out: u64, k_pool_out: u64, t: u32, start_pos: u32, rope_dim: u32, rope_theta: f32, eps: f32) -> i32 = "q4_cuda_g_qsa_prep_pool";
     priv fn g_qsa_score_blockmask(stream: u64, q_idx: u64, k_pool: u64, block_mask: u64, t: u32, s: u32, q_offset: u32, budget_blocks: u32) -> i32 = "q4_cuda_g_qsa_score_blockmask";
+    priv fn g_dflash2_embed_rms(stream: u64, table_bf16: u64, ids_i32: u64, norm_w_bf16: u64, h_out: u64, x_out: u64, m: u32, d: u32, vocab: u32, eps: f32) -> i32 = "q4_cuda_g_dflash2_embed_rms";
+    priv fn g_dflash2_dyn_conv_rms(stream: u64, x: u64, dyn: u64, base_kernel: u64, residual: u64, norm_w: u64, h_out: u64, x_out: u64, rows: u32, d: u32, group: u32, branch: u32, block_rows: u32, eps: f32) -> i32 = "q4_cuda_g_dflash2_dyn_conv_rms";
+    priv fn g_dflash2_dyn_conv_mask_rms(stream: u64, x: u64, dyn: u64, base_kernel: u64, residual: u64, norm_w: u64, x_out: u64, n_streams: u32, block_rows: u32, skip_head: u32, per: u32, d: u32, group: u32, branch: u32, eps: f32) -> i32 = "q4_cuda_g_dflash2_dyn_conv_mask_rms";
+    priv fn g_dflash2_qkv_norm_rope(stream: u64, qkv_in: u64, q_norm_w: u64, k_norm_w: u64, q_out: u64, k_out: u64, v_out: u64, m: u32, nq: u32, nkv: u32, hd: u32, start_pos: u32, rope_theta: f32, eps: f32) -> i32 = "q4_cuda_g_dflash2_qkv_norm_rope";
+    priv fn g_dflash2_qkv_norm_rope_dev(stream: u64, qkv_in: u64, q_norm_w: u64, k_norm_w: u64, meta_dev: u64, q_out: u64, k_out: u64, v_out: u64, m: u32, nq: u32, nkv: u32, hd: u32, rope_theta: f32, eps: f32) -> i32 = "q4_cuda_g_dflash2_qkv_norm_rope_dev";
+    priv fn g_dflash2_qkv_norm_rope_batched(stream: u64, qkv_in: u64, q_norm_w: u64, k_norm_w: u64, pos_ids: u64, q_out: u64, k_out: u64, v_out: u64, m: u32, nq: u32, nkv: u32, hd: u32, rope_theta: f32, eps: f32) -> i32 = "q4_cuda_g_dflash2_qkv_norm_rope_batched";
+    priv fn g_dflash2_kv_absorb(stream: u64, kv_in: u64, k_norm_w: u64, ring_k: u64, ring_v: u64, m: u32, nkv: u32, hd: u32, start_pos: u32, ring_rows: u32, rope_theta: f32, eps: f32) -> i32 = "q4_cuda_g_dflash2_kv_absorb";
+    priv fn g_dflash2_kv_absorb_dev(stream: u64, kv_in: u64, k_norm_w: u64, meta_dev: u64, ring_k: u64, ring_v: u64, m: u32, nkv: u32, hd: u32, ring_rows: u32, rope_theta: f32, eps: f32) -> i32 = "q4_cuda_g_dflash2_kv_absorb_dev";
+    priv fn g_dflash2_kv_absorb_batched(stream: u64, kv_in: u64, k_norm_w: u64, row_slot: u64, pos_ids: u64, ring_k_base: u64, ring_v_base: u64, m: u32, nkv: u32, hd: u32, ring_slots: u32, num_layers: u32, layer: u32, ring_rows: u32, rope_theta: f32, eps: f32) -> i32 = "q4_cuda_g_dflash2_kv_absorb_batched";
 
     // Non-blocking POSIX TCP poller for concurrent multi-client HTTP serving
     priv fn net_listen(host: [u8], port: u16, mut out_fd: i32) -> i32 = "q4_cuda_net_listen";

@@ -152,6 +152,15 @@ pub service Cuda {
     fn g_kl_row_stats(stream: StreamHandle, logits_f32: DevPtr, ref_top_ix: DevPtr, ref_top_lp: DevPtr, ref_residual: DevPtr, out_kl: DevPtr, out_argmax: DevPtr, m: u32, v: u32, k_ref: u32) -> () fails { CudaError }
     fn g_qsa_prep_pool(stream: StreamHandle, idx_qk: DevPtr, q_nw: DevPtr, k_nw: DevPtr, q_idx_out: DevPtr, k_pool_out: DevPtr, t: u32, start_pos: u32, rope_dim: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
     fn g_qsa_score_blockmask(stream: StreamHandle, q_idx: DevPtr, k_pool: DevPtr, block_mask: DevPtr, t: u32, s: u32, q_offset: u32, budget_blocks: u32) -> () fails { CudaError }
+    fn g_dflash2_embed_rms(stream: StreamHandle, table_bf16: DevPtr, ids_i32: DevPtr, norm_w_bf16: DevPtr, h_out: DevPtr, x_out: DevPtr, m: u32, d: u32, vocab: u32, eps: f32) -> () fails { CudaError }
+    fn g_dflash2_dyn_conv_rms(stream: StreamHandle, x: DevPtr, dyn: DevPtr, base_kernel: DevPtr, residual: DevPtr, norm_w: DevPtr, h_out: DevPtr, x_out: DevPtr, rows: u32, d: u32, group: u32, branch: u32, block_rows: u32, eps: f32) -> () fails { CudaError }
+    fn g_dflash2_dyn_conv_mask_rms(stream: StreamHandle, x: DevPtr, dyn: DevPtr, base_kernel: DevPtr, residual: DevPtr, norm_w: DevPtr, x_out: DevPtr, n_streams: u32, block_rows: u32, skip_head: u32, per: u32, d: u32, group: u32, branch: u32, eps: f32) -> () fails { CudaError }
+    fn g_dflash2_qkv_norm_rope(stream: StreamHandle, qkv_in: DevPtr, q_norm_w: DevPtr, k_norm_w: DevPtr, q_out: DevPtr, k_out: DevPtr, v_out: DevPtr, m: u32, nq: u32, nkv: u32, hd: u32, start_pos: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
+    fn g_dflash2_qkv_norm_rope_dev(stream: StreamHandle, qkv_in: DevPtr, q_norm_w: DevPtr, k_norm_w: DevPtr, meta_dev: DevPtr, q_out: DevPtr, k_out: DevPtr, v_out: DevPtr, m: u32, nq: u32, nkv: u32, hd: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
+    fn g_dflash2_qkv_norm_rope_batched(stream: StreamHandle, qkv_in: DevPtr, q_norm_w: DevPtr, k_norm_w: DevPtr, pos_ids: DevPtr, q_out: DevPtr, k_out: DevPtr, v_out: DevPtr, m: u32, nq: u32, nkv: u32, hd: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
+    fn g_dflash2_kv_absorb(stream: StreamHandle, kv_in: DevPtr, k_norm_w: DevPtr, ring_k: DevPtr, ring_v: DevPtr, m: u32, nkv: u32, hd: u32, start_pos: u32, ring_rows: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
+    fn g_dflash2_kv_absorb_dev(stream: StreamHandle, kv_in: DevPtr, k_norm_w: DevPtr, meta_dev: DevPtr, ring_k: DevPtr, ring_v: DevPtr, m: u32, nkv: u32, hd: u32, ring_rows: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
+    fn g_dflash2_kv_absorb_batched(stream: StreamHandle, kv_in: DevPtr, k_norm_w: DevPtr, row_slot: DevPtr, pos_ids: DevPtr, ring_k_base: DevPtr, ring_v_base: DevPtr, m: u32, nkv: u32, hd: u32, ring_slots: u32, num_layers: u32, layer: u32, ring_rows: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
 
     fn net_listen(host: str, port: u16) -> i32 fails { CudaError }
     fn net_accept_nb(listen_fd: i32) -> i32 fails { CudaError }
@@ -697,6 +706,42 @@ pub layer Live: Cuda needs { Sys } {
         check_kern(Sys.g_qsa_score_blockmask(stream.raw, q_idx.raw, k_pool.raw, block_mask.raw, t, s, q_offset, budget_blocks), "q4g_qsa_score_blockmask")?
     }
 
+    fn g_dflash2_embed_rms(stream: StreamHandle, table_bf16: DevPtr, ids_i32: DevPtr, norm_w_bf16: DevPtr, h_out: DevPtr, x_out: DevPtr, m: u32, d: u32, vocab: u32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_embed_rms(stream.raw, table_bf16.raw, ids_i32.raw, norm_w_bf16.raw, h_out.raw, x_out.raw, m, d, vocab, eps), "q4g_dflash2_embed_rms")?
+    }
+
+    fn g_dflash2_dyn_conv_rms(stream: StreamHandle, x: DevPtr, dyn: DevPtr, base_kernel: DevPtr, residual: DevPtr, norm_w: DevPtr, h_out: DevPtr, x_out: DevPtr, rows: u32, d: u32, group: u32, branch: u32, block_rows: u32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_dyn_conv_rms(stream.raw, x.raw, dyn.raw, base_kernel.raw, residual.raw, norm_w.raw, h_out.raw, x_out.raw, rows, d, group, branch, block_rows, eps), "q4g_dflash2_dyn_conv_rms")?
+    }
+
+    fn g_dflash2_dyn_conv_mask_rms(stream: StreamHandle, x: DevPtr, dyn: DevPtr, base_kernel: DevPtr, residual: DevPtr, norm_w: DevPtr, x_out: DevPtr, n_streams: u32, block_rows: u32, skip_head: u32, per: u32, d: u32, group: u32, branch: u32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_dyn_conv_mask_rms(stream.raw, x.raw, dyn.raw, base_kernel.raw, residual.raw, norm_w.raw, x_out.raw, n_streams, block_rows, skip_head, per, d, group, branch, eps), "q4g_dflash2_dyn_conv_mask_rms")?
+    }
+
+    fn g_dflash2_qkv_norm_rope(stream: StreamHandle, qkv_in: DevPtr, q_norm_w: DevPtr, k_norm_w: DevPtr, q_out: DevPtr, k_out: DevPtr, v_out: DevPtr, m: u32, nq: u32, nkv: u32, hd: u32, start_pos: u32, rope_theta: f32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_qkv_norm_rope(stream.raw, qkv_in.raw, q_norm_w.raw, k_norm_w.raw, q_out.raw, k_out.raw, v_out.raw, m, nq, nkv, hd, start_pos, rope_theta, eps), "q4g_dflash2_qkv_norm_rope")?
+    }
+
+    fn g_dflash2_qkv_norm_rope_dev(stream: StreamHandle, qkv_in: DevPtr, q_norm_w: DevPtr, k_norm_w: DevPtr, meta_dev: DevPtr, q_out: DevPtr, k_out: DevPtr, v_out: DevPtr, m: u32, nq: u32, nkv: u32, hd: u32, rope_theta: f32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_qkv_norm_rope_dev(stream.raw, qkv_in.raw, q_norm_w.raw, k_norm_w.raw, meta_dev.raw, q_out.raw, k_out.raw, v_out.raw, m, nq, nkv, hd, rope_theta, eps), "q4g_dflash2_qkv_norm_rope_dev")?
+    }
+
+    fn g_dflash2_qkv_norm_rope_batched(stream: StreamHandle, qkv_in: DevPtr, q_norm_w: DevPtr, k_norm_w: DevPtr, pos_ids: DevPtr, q_out: DevPtr, k_out: DevPtr, v_out: DevPtr, m: u32, nq: u32, nkv: u32, hd: u32, rope_theta: f32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_qkv_norm_rope_batched(stream.raw, qkv_in.raw, q_norm_w.raw, k_norm_w.raw, pos_ids.raw, q_out.raw, k_out.raw, v_out.raw, m, nq, nkv, hd, rope_theta, eps), "q4g_dflash2_qkv_norm_rope_batched")?
+    }
+
+    fn g_dflash2_kv_absorb(stream: StreamHandle, kv_in: DevPtr, k_norm_w: DevPtr, ring_k: DevPtr, ring_v: DevPtr, m: u32, nkv: u32, hd: u32, start_pos: u32, ring_rows: u32, rope_theta: f32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_kv_absorb(stream.raw, kv_in.raw, k_norm_w.raw, ring_k.raw, ring_v.raw, m, nkv, hd, start_pos, ring_rows, rope_theta, eps), "q4g_dflash2_kv_absorb")?
+    }
+
+    fn g_dflash2_kv_absorb_dev(stream: StreamHandle, kv_in: DevPtr, k_norm_w: DevPtr, meta_dev: DevPtr, ring_k: DevPtr, ring_v: DevPtr, m: u32, nkv: u32, hd: u32, ring_rows: u32, rope_theta: f32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_kv_absorb_dev(stream.raw, kv_in.raw, k_norm_w.raw, meta_dev.raw, ring_k.raw, ring_v.raw, m, nkv, hd, ring_rows, rope_theta, eps), "q4g_dflash2_kv_absorb_dev")?
+    }
+
+    fn g_dflash2_kv_absorb_batched(stream: StreamHandle, kv_in: DevPtr, k_norm_w: DevPtr, row_slot: DevPtr, pos_ids: DevPtr, ring_k_base: DevPtr, ring_v_base: DevPtr, m: u32, nkv: u32, hd: u32, ring_slots: u32, num_layers: u32, layer: u32, ring_rows: u32, rope_theta: f32, eps: f32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_kv_absorb_batched(stream.raw, kv_in.raw, k_norm_w.raw, row_slot.raw, pos_ids.raw, ring_k_base.raw, ring_v_base.raw, m, nkv, hd, ring_slots, num_layers, layer, ring_rows, rope_theta, eps), "q4g_dflash2_kv_absorb_batched")?
+    }
+
     fn net_listen(host: str, port: u16) -> i32 fails { CudaError } {
         let fd: i32 = -1i32
         check_drv(Sys.net_listen(std.bytes.of_str(host), port, mut fd), "net_listen")?
@@ -900,6 +945,15 @@ pub layer Mock: Cuda {
     fn g_kl_row_stats(_s: StreamHandle, _l: DevPtr, _ix: DevPtr, _lp: DevPtr, _res: DevPtr, _ok: DevPtr, _oa: DevPtr, _m: u32, _v: u32, _kr: u32) -> () fails { CudaError } {}
     fn g_qsa_prep_pool(_s: StreamHandle, _iqk: DevPtr, _qnw: DevPtr, _knw: DevPtr, _qi: DevPtr, _kp: DevPtr, _t: u32, _sp: u32, _rd: u32, _rt: f32, _ep: f32) -> () fails { CudaError } {}
     fn g_qsa_score_blockmask(_s: StreamHandle, _qi: DevPtr, _kp: DevPtr, _bm: DevPtr, _t: u32, _s2: u32, _qo: u32, _bb: u32) -> () fails { CudaError } {}
+    fn g_dflash2_embed_rms(_s: StreamHandle, _tb: DevPtr, _id: DevPtr, _nw: DevPtr, _ho: DevPtr, _xo: DevPtr, _m: u32, _d: u32, _v: u32, _ep: f32) -> () fails { CudaError } {}
+    fn g_dflash2_dyn_conv_rms(_s: StreamHandle, _x: DevPtr, _dy: DevPtr, _bk: DevPtr, _rs: DevPtr, _nw: DevPtr, _ho: DevPtr, _xo: DevPtr, _r: u32, _d: u32, _g: u32, _br: u32, _bl: u32, _ep: f32) -> () fails { CudaError } {}
+    fn g_dflash2_dyn_conv_mask_rms(_s: StreamHandle, _x: DevPtr, _dy: DevPtr, _bk: DevPtr, _rs: DevPtr, _nw: DevPtr, _xo: DevPtr, _ns: u32, _bl: u32, _sh: u32, _pr: u32, _d: u32, _g: u32, _br: u32, _ep: f32) -> () fails { CudaError } {}
+    fn g_dflash2_qkv_norm_rope(_s: StreamHandle, _qkv: DevPtr, _qn: DevPtr, _kn: DevPtr, _qo: DevPtr, _ko: DevPtr, _vo: DevPtr, _m: u32, _nq: u32, _nkv: u32, _hd: u32, _sp: u32, _th: f32, _ep: f32) -> () fails { CudaError } {}
+    fn g_dflash2_qkv_norm_rope_dev(_s: StreamHandle, _qkv: DevPtr, _qn: DevPtr, _kn: DevPtr, _md: DevPtr, _qo: DevPtr, _ko: DevPtr, _vo: DevPtr, _m: u32, _nq: u32, _nkv: u32, _hd: u32, _th: f32, _ep: f32) -> () fails { CudaError } {}
+    fn g_dflash2_qkv_norm_rope_batched(_s: StreamHandle, _qkv: DevPtr, _qn: DevPtr, _kn: DevPtr, _p: DevPtr, _qo: DevPtr, _ko: DevPtr, _vo: DevPtr, _m: u32, _nq: u32, _nkv: u32, _hd: u32, _th: f32, _ep: f32) -> () fails { CudaError } {}
+    fn g_dflash2_kv_absorb(_s: StreamHandle, _kv: DevPtr, _kn: DevPtr, _rk: DevPtr, _rv: DevPtr, _m: u32, _nkv: u32, _hd: u32, _sp: u32, _rr: u32, _th: f32, _ep: f32) -> () fails { CudaError } {}
+    fn g_dflash2_kv_absorb_dev(_s: StreamHandle, _kv: DevPtr, _kn: DevPtr, _md: DevPtr, _rk: DevPtr, _rv: DevPtr, _m: u32, _nkv: u32, _hd: u32, _rr: u32, _th: f32, _ep: f32) -> () fails { CudaError } {}
+    fn g_dflash2_kv_absorb_batched(_s: StreamHandle, _kv: DevPtr, _kn: DevPtr, _rs: DevPtr, _p: DevPtr, _rk: DevPtr, _rv: DevPtr, _m: u32, _nkv: u32, _hd: u32, _rsl: u32, _nl: u32, _l: u32, _rr: u32, _th: f32, _ep: f32) -> () fails { CudaError } {}
 
     fn net_listen(_host: str, _port: u16) -> i32 fails { CudaError } { -1i32 }
     fn net_accept_nb(_listen_fd: i32) -> i32 fails { CudaError } { -1i32 }
