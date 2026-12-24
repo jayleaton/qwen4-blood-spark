@@ -172,6 +172,127 @@ k_moe_route_fused_m1(const __nv_bfloat16* __restrict__ x,
 // SMEM x_s[MAX_M][256] shared across all 4 experts + last CTA per m_blk runs softmax+top-K!
 __device__ int g_router_done_blk[512];
 
+// Wave 6 4-Expert Simultaneous Register-Resident MoE Router Logits (M=9..256, K=2048, 0-ULP [ROW0-INV] vs M=1!):
+//   - 128t (4 K-warps = exact 512-K quarter split matching k_moe_route_fused_m1 bit-for-bit!), ZERO K-loop barriers!
+//   - Holds 4 experts unpacked in registers, loops r = 0..m_loc-1 ONCE:
+//     4x fewer x loads, 4x fewer BF16->FP32 converts, 4 independent FMA chains, coalesced float4 logit stores!
+//   - ZERO __threadfence(), ZERO g_router_done_blk atomics: PDL-chains directly into parallel k_moe_softmax_topk (1 warp/row)!
+template <int MAX_M>
+__global__ void __launch_bounds__(128, 4)
+k_moe_route_logits_k2048_sim4(const __nv_bfloat16* __restrict__ x,
+                              const half* __restrict__ w,
+                              float* __restrict__ logits,
+                              int m, int E, uint32_t flags) {
+    __shared__ float w_part[MAX_M][4][4];
+
+    const int m_blk = static_cast<int>(blockIdx.y);
+    const int r0    = m_blk * MAX_M;
+    const int m_loc = imin(MAX_M, m - r0);
+    if (m_loc <= 0) {
+        pdl_launch();
+        return;
+    }
+
+    const int bid     = static_cast<int>(blockIdx.x);
+    const int e_start = bid * 4;
+    const int n_exp   = imin(4, E - e_start);
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int k0   = warp * 512;
+
+    const bool use_evict = (flags & Q4_FLAG_EVICT_FIRST) && (gridDim.y == 1);
+    const uint64_t pol   = use_evict ? l2_evict_first_pol() : 0ull;
+    auto ld_w = [&](int e, int kk) -> uint4 {
+        if (e >= E) return make_uint4(0u, 0u, 0u, 0u);
+        const half* wp = w + static_cast<size_t>(e) * 2048 + kk + lane * 8;
+        return use_evict ? ld_v4_evict(wp, pol) : __ldg(reinterpret_cast<const uint4*>(wp));
+    };
+
+    // Weight-first PDL: fetch all 4 experts BEFORE pdl_wait()!
+    uint4 w_p0[4], w_p1[4];
+#pragma unroll
+    for (int ei = 0; ei < 4; ++ei) {
+        w_p0[ei] = ld_w(e_start + ei, k0);
+        w_p1[ei] = ld_w(e_start + ei, k0 + 256);
+    }
+    pdl_wait();
+
+    float2 wf0[4][4], wf1[4][4];
+#pragma unroll
+    for (int ei = 0; ei < 4; ++ei) {
+        const uint32_t r0w[4] = {w_p0[ei].x, w_p0[ei].y, w_p0[ei].z, w_p0[ei].w};
+        const uint32_t r1w[4] = {w_p1[ei].x, w_p1[ei].y, w_p1[ei].z, w_p1[ei].w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            wf0[ei][j] = __half22float2(*reinterpret_cast<const half2*>(&r0w[j]));
+            wf1[ei][j] = __half22float2(*reinterpret_cast<const half2*>(&r1w[j]));
+        }
+    }
+
+    for (int r = 0; r < m_loc; ++r) {
+        const __nv_bfloat16* xr = x + static_cast<size_t>(r0 + r) * 2048 + k0 + lane * 8;
+        const uint4 xu0 = __ldg(reinterpret_cast<const uint4*>(xr));
+        const uint4 xu1 = __ldg(reinterpret_cast<const uint4*>(xr + 256));
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        {
+            const uint32_t xr0[4] = {xu0.x, xu0.y, xu0.z, xu0.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xr0[j]));
+                a0 = __fmaf_rn(xf.x, wf0[0][j].x, __fmaf_rn(xf.y, wf0[0][j].y, a0));
+                a1 = __fmaf_rn(xf.x, wf0[1][j].x, __fmaf_rn(xf.y, wf0[1][j].y, a1));
+                a2 = __fmaf_rn(xf.x, wf0[2][j].x, __fmaf_rn(xf.y, wf0[2][j].y, a2));
+                a3 = __fmaf_rn(xf.x, wf0[3][j].x, __fmaf_rn(xf.y, wf0[3][j].y, a3));
+            }
+        }
+        {
+            const uint32_t xr1[4] = {xu1.x, xu1.y, xu1.z, xu1.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xr1[j]));
+                a0 = __fmaf_rn(xf.x, wf1[0][j].x, __fmaf_rn(xf.y, wf1[0][j].y, a0));
+                a1 = __fmaf_rn(xf.x, wf1[1][j].x, __fmaf_rn(xf.y, wf1[1][j].y, a1));
+                a2 = __fmaf_rn(xf.x, wf1[2][j].x, __fmaf_rn(xf.y, wf1[2][j].y, a2));
+                a3 = __fmaf_rn(xf.x, wf1[3][j].x, __fmaf_rn(xf.y, wf1[3][j].y, a3));
+            }
+        }
+#pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) {
+            a0 += __shfl_xor_sync(0xffffffffu, a0, sh);
+            a1 += __shfl_xor_sync(0xffffffffu, a1, sh);
+            a2 += __shfl_xor_sync(0xffffffffu, a2, sh);
+            a3 += __shfl_xor_sync(0xffffffffu, a3, sh);
+        }
+        if (lane == 0) {
+            w_part[r][0][warp] = a0;
+            w_part[r][1][warp] = a1;
+            w_part[r][2][warp] = a2;
+            w_part[r][3][warp] = a3;
+        }
+    }
+    __syncthreads();
+
+    if (tid < m_loc) {
+        const float s0 = w_part[tid][0][0] + w_part[tid][0][1] + w_part[tid][0][2] + w_part[tid][0][3];
+        const float s1 = w_part[tid][1][0] + w_part[tid][1][1] + w_part[tid][1][2] + w_part[tid][1][3];
+        const float s2 = w_part[tid][2][0] + w_part[tid][2][1] + w_part[tid][2][2] + w_part[tid][2][3];
+        const float s3 = w_part[tid][3][0] + w_part[tid][3][1] + w_part[tid][3][2] + w_part[tid][3][3];
+        float* dst = logits + static_cast<size_t>(r0 + tid) * E + e_start;
+        if (((E & 3) == 0) && (n_exp == 4)) {
+            *reinterpret_cast<float4*>(dst) = make_float4(s0, s1, s2, s3);
+        } else {
+            if (n_exp > 0) dst[0] = s0;
+            if (n_exp > 1) dst[1] = s1;
+            if (n_exp > 2) dst[2] = s2;
+            if (n_exp > 3) dst[3] = s3;
+        }
+    }
+    __syncthreads();
+    pdl_launch();
+}
+
 // Fast 4-K-quarter M=2..8192 MoE Router for K=2048:
 //   - EXP_PER_CTA=2 (128 CTAs/m_blk) for M<=32, EXP_PER_CTA=4 (64 CTAs/m_blk) for M>32 (higher L1 x reuse!)
 //   - 4 K-warps (exact 512-K quarter split matching k_moe_route_fused_m1 -> 0-ULP!), 0 K-loop barriers!
@@ -3710,7 +3831,7 @@ int32_t q4_moe_route_topk(const Q4MoeRouteDesc* d, Q4Stream stream) {
                              d->m, d->num_experts, d->topk, d->norm_topk);
     }
 
-    if (d->k == 2048 && d->m <= 32) {
+    if (d->k == 2048 && d->m <= 256) {
         if (d->m <= 8) {
             const unsigned n_ctas = static_cast<unsigned>((d->num_experts + 1) / 2);
             return launch_kernel(k_moe_route_fused_batch_k2048<8, 2>, dim3(n_ctas, 1, 1), dim3(128), 0, stream, d->flags,
@@ -3719,13 +3840,31 @@ int32_t q4_moe_route_topk(const Q4MoeRouteDesc* d, Q4Stream stream) {
                                  static_cast<float*>(d->expert_wts),
                                  d->m, d->num_experts, d->topk, d->norm_topk, d->flags);
         }
-        const unsigned n_ctas = static_cast<unsigned>((d->num_experts + 1) / 2);
-        const dim3 grid_b(n_ctas, static_cast<unsigned>((d->m + 15) / 16), 1);
-        return launch_kernel(k_moe_route_fused_batch_k2048<16, 2>, grid_b, dim3(128), 0, stream, d->flags,
-                             static_cast<const __nv_bfloat16*>(d->x), static_cast<const half*>(d->gate_w),
-                             static_cast<float*>(d->logits), static_cast<int32_t*>(d->expert_ids),
+        int32_t rc = Q4_OK;
+        const unsigned e_ctas = static_cast<unsigned>((d->num_experts + 3) / 4);
+        if (d->m <= 32) {
+            const dim3 grid_l(e_ctas, static_cast<unsigned>((d->m + 15) / 16), 1);
+            rc = launch_kernel(k_moe_route_logits_k2048_sim4<16>, grid_l, dim3(128), 0, stream, d->flags,
+                               static_cast<const __nv_bfloat16*>(d->x), static_cast<const half*>(d->gate_w),
+                               static_cast<float*>(d->logits), d->m, d->num_experts, d->flags);
+        } else if (d->m <= 64) {
+            const dim3 grid_l(e_ctas, static_cast<unsigned>((d->m + 31) / 32), 1);
+            rc = launch_kernel(k_moe_route_logits_k2048_sim4<32>, grid_l, dim3(128), 0, stream, d->flags,
+                               static_cast<const __nv_bfloat16*>(d->x), static_cast<const half*>(d->gate_w),
+                               static_cast<float*>(d->logits), d->m, d->num_experts, d->flags);
+        } else {
+            const dim3 grid_l(e_ctas, static_cast<unsigned>((d->m + 63) / 64), 1);
+            rc = launch_kernel(k_moe_route_logits_k2048_sim4<64>, grid_l, dim3(128), 0, stream, d->flags,
+                               static_cast<const __nv_bfloat16*>(d->x), static_cast<const half*>(d->gate_w),
+                               static_cast<float*>(d->logits), d->m, d->num_experts, d->flags);
+        }
+        if (rc != Q4_OK) return rc;
+        const dim3 grid2(static_cast<unsigned>((d->m + 3) / 4), 1, 1);
+        return launch_kernel(k_moe_softmax_topk, grid2, dim3(128), 0, stream, d->flags,
+                             static_cast<const float*>(d->logits),
+                             static_cast<int32_t*>(d->expert_ids),
                              static_cast<float*>(d->expert_wts),
-                             d->m, d->num_experts, d->topk, d->norm_topk, d->flags);
+                             d->m, d->num_experts, d->topk, d->norm_topk);
     }
 
     const dim3 grid(static_cast<unsigned>((d->num_experts + 3) / 4), 1, 1);
@@ -3833,7 +3972,11 @@ int32_t q4_moe_exl3_gate_up_swiglu(const Q4MoeExl3DecodeDesc* d, Q4Stream stream
         g_moe_grp_last_slots  = total_slots;
         g_moe_grp_last_tcap   = use_t8 ? 8 : 16;
 
-        const int max_tiles = (total_slots < Q4_MOE_MAX_TILES) ? total_slots : Q4_MOE_MAX_TILES;
+        const int e_cap = (d->num_experts > 0 && d->num_experts <= 256) ? d->num_experts : 256;
+        const int tcap_gu = use_t8 ? 8 : 16;
+        const int t_bound = e_cap + (total_slots / tcap_gu);
+        int max_tiles = (total_slots < t_bound) ? total_slots : t_bound;
+        if (max_tiles > Q4_MOE_MAX_TILES) max_tiles = Q4_MOE_MAX_TILES;
         if (d->k2 == 8 && (nb_cnt & 1) == 0 && d->m >= 8) {
             const dim3 grid2(static_cast<unsigned>(max_tiles * (nb_cnt >> 1)), 1, 1);
             constexpr size_t smem2 = (8 * 256 * sizeof(uint32_t) + 2 * 16 * 128 * sizeof(half)) +
@@ -4007,7 +4150,10 @@ int32_t q4_moe_exl3_down(const Q4MoeExl3DecodeDesc* d, Q4Stream stream) {
             if (rc != Q4_OK) return rc;
         }
 
-        const int max_tiles = (total_slots < Q4_MOE_MAX_TILES) ? total_slots : Q4_MOE_MAX_TILES;
+        const int e_cap = (d->num_experts > 0 && d->num_experts <= 256) ? d->num_experts : 256;
+        const int t_bound = e_cap + (total_slots / tcap);
+        int max_tiles = (total_slots < t_bound) ? total_slots : t_bound;
+        if (max_tiles > Q4_MOE_MAX_TILES) max_tiles = Q4_MOE_MAX_TILES;
         if ((nb_cnt & 1) == 0 && d->m >= 4 && d->m <= 256) {
             const dim3 grid2(static_cast<unsigned>(max_tiles * (nb_cnt >> 1)), 1, 1);
             constexpr size_t smem2 = 32768;
