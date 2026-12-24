@@ -54,6 +54,9 @@ __device__ __forceinline__ int32_t dp4a_u8s8(uint32_t a, uint32_t b, int32_t c) 
     asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
 }
+__device__ __forceinline__ void attn_st_cs_u32(void* p, uint32_t v) {
+    asm volatile("st.global.cs.u32 [%0], %1;\n" :: "l"(p), "r"(v) : "memory");
+}
 __device__ __forceinline__ void cp16z_evict(void* dst, const void* src, bool ok, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const int n = ok ? 16 : 0;
@@ -2271,7 +2274,7 @@ k_attn_prefill_fa2_int8(const __nv_bfloat16* __restrict__ q,
                 v0 *= fast_sigmoid_f32(gf.x); v1 *= fast_sigmoid_f32(gf.y);
             }
             const __nv_bfloat162 p = __floats2bfloat162_rn(v0, v1);
-            st_cs_u32(y_out + off0, *reinterpret_cast<const uint32_t*>(&p));
+            attn_st_cs_u32(y_out + off0, *reinterpret_cast<const uint32_t*>(&p));
         }
         if (qr1 < T) {
             float v0 = o_acc[j][2] * inv1, v1 = o_acc[j][3] * inv1;
@@ -2282,7 +2285,7 @@ k_attn_prefill_fa2_int8(const __nv_bfloat16* __restrict__ q,
                 v0 *= fast_sigmoid_f32(gf.x); v1 *= fast_sigmoid_f32(gf.y);
             }
             const __nv_bfloat162 p = __floats2bfloat162_rn(v0, v1);
-            st_cs_u32(y_out + off1, *reinterpret_cast<const uint32_t*>(&p));
+            attn_st_cs_u32(y_out + off1, *reinterpret_cast<const uint32_t*>(&p));
         }
     }
     __syncthreads();
