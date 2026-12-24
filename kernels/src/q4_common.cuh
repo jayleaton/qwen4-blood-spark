@@ -281,6 +281,14 @@ __device__ __forceinline__ void mma_f16_m16n8k16(float (&d)[4], const uint32_t (
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
+__device__ __forceinline__ void mma_f16_m16n8k16_f16acc(uint32_t (&d)[2], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+        : "+r"(d[0]), "+r"(d[1])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
 // Row 0..7 only (M <= 8 / M=1) FP16 Tensor Core MMA: half the accumulator regs (2 vs 4), zero H2F!
 __device__ __forceinline__ void mma_f16_m16n8k16_m8(float (&d)[2], uint32_t a0, uint32_t a2, const uint32_t (&b)[2]) {
     float z2, z3;
@@ -582,6 +590,38 @@ __device__ __forceinline__ void exl3_decode_lane(const uint32_t (&w)[exl3_lane_w
     b0[1] = exl3_decode2<CB>(s[2], s[3]);
     b1[0] = exl3_decode2<CB>(s[4], s[5]);
     b1[1] = exl3_decode2<CB>(s[6], s[7]);
+}
+
+// Fused * 0.25f (2^-2) EXL3 decode (exact power-of-2 exponent shift on Q4_CB_MUL1 constants:
+// 0x1eee -> 0x16ee, 0xc931 -> 0xc131 -> ZERO extra instructions, 0 precision loss, 4x FP16-acc headroom!)
+template <int CB>
+__device__ __forceinline__ uint32_t exl3_decode2_div4(uint32_t s0, uint32_t s1) {
+    if constexpr (CB == Q4_CB_MUL1) {
+        const uint32_t x0 = s0 * 0x83DCD12Du;
+        const uint32_t x1 = s1 * 0x83DCD12Du;
+        const uint32_t h0 = __dp4a(x0, 0x01010101u, 0x6400u);
+        const uint32_t h1 = __dp4a(x1, 0x01010101u, 0x6400u);
+        const uint32_t hh = (h0 & 0xffffu) | (h1 << 16);
+        const half2 r = __hfma2(*reinterpret_cast<const half2*>(&hh),
+                                __half2half2(__ushort_as_half(0x16ee)),
+                                __half2half2(__ushort_as_half(0xc131)));
+        return *reinterpret_cast<const uint32_t*>(&r);
+    } else {
+        const uint32_t u = exl3_decode2<CB>(s0, s1);
+        const half2 r = __hmul2(*reinterpret_cast<const half2*>(&u), __float2half2_rn(0.25f));
+        return *reinterpret_cast<const uint32_t*>(&r);
+    }
+}
+
+template <int K2, int CB>
+__device__ __forceinline__ void exl3_decode_lane_div4(const uint32_t (&w)[exl3_lane_words<K2>()], int lane,
+                                                      uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+    uint32_t s[8];
+    exl3_lane_states<K2>(w, lane, s);
+    b0[0] = exl3_decode2_div4<CB>(s[0], s[1]);
+    b0[1] = exl3_decode2_div4<CB>(s[2], s[3]);
+    b1[0] = exl3_decode2_div4<CB>(s[4], s[5]);
+    b1[1] = exl3_decode2_div4<CB>(s[6], s[7]);
 }
 
 template <int K2>
