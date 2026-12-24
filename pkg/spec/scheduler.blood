@@ -300,7 +300,16 @@ priv fn slots_share_exact_prefix(a: RequestSlot, b: RequestSlot) -> bool {
     true
 }
 
+priv fn prompts_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
 /// Advances one scheduler tick:
+/// - Prefills a batch of distinct Queued prompts together (eliminating serial prefill stalls), OR
 /// - Prefills one chunk of a Queued/Prefilling request (using `chunk_interleaved` if decode slots exist), OR
 /// - Runs one batched speculative verify step across all active Decoding slots.
 pub fn Scheduler.step_once(
@@ -308,12 +317,106 @@ pub fn Scheduler.step_once(
 ) -> StepSummary needs { TargetModel, DrafterModel } fails { Error } {
     let decode_indices: Vec<u64> = Vec.with_capacity<u64>(MAX_SLOTS)
     let prefill_idx: u64 = sched.slots.len()
+    let queued_fresh: Vec<u64> = Vec.with_capacity<u64>(MAX_SLOTS)
     for i in 0u64..sched.slots.len() {
         let st: SlotState = sched.slots[i].state
         if st == .Decoding {
             decode_indices.push(i)
-        } else if (st == .Queued || st == .Prefilling) && prefill_idx >= sched.slots.len() {
-            prefill_idx = i
+        } else if st == .Queued || st == .Prefilling {
+            if prefill_idx >= sched.slots.len() {
+                prefill_idx = i
+            }
+            if st == .Queued && sched.slots[i].prefill_pos == 0u64 {
+                queued_fresh.push(i)
+            }
+        }
+    }
+
+    // 1a. Batched distinct prompt prefill when >= 2 fresh Queued slots have distinct prompts
+    //     (keeps identical-prompt bursts like copies.x4/x16 & sparkdash.c32 on the 0.3 ms GPU snapshot cache!)
+    if queued_fresh.len() >= 2u64 {
+        let p0 = sched.slots[queued_fresh[0]].prompt_tokens.view_of()
+        let has_distinct: bool = for qi in 1u64..queued_fresh.len() {
+            if !prompts_equal(p0, sched.slots[queued_fresh[qi]].prompt_tokens.view_of()) {
+                break true
+            }
+        } else {
+            false
+        }
+        let batch_cap: u64 = if sched.config.chunk_solo < 4096u64 { sched.config.chunk_solo } else { 4096u64 }
+        if has_distinct && p0.len() <= batch_cap {
+            let b_indices: Vec<u64> = Vec.with_capacity<u64>(MAX_SLOTS)
+            let b_sids: Vec<u32> = Vec.with_capacity<u32>(MAX_SLOTS)
+            let b_offs: Vec<u64> = Vec.with_capacity<u64>(MAX_SLOTS)
+            let b_cnts: Vec<u32> = Vec.with_capacity<u32>(MAX_SLOTS)
+            let b_toks: Vec<u32> = Vec.with_capacity<u32>(batch_cap)
+            let tot_toks: u64 = 0u64
+            for qi in 0u64..queued_fresh.len() {
+                let sidx = queued_fresh[qi]
+                let p = sched.slots[sidx].prompt_tokens.view_of()
+                if p.len() > 0u64 && tot_toks + p.len() <= batch_cap {
+                    b_indices.push(sidx)
+                    b_sids.push(sched.slots[sidx].slot_id)
+                    b_offs.push(tot_toks)
+                    b_cnts.push(p.len().to_u32())
+                    for k in 0u64..p.len() { b_toks.push(p[k]) }
+                    tot_toks += p.len()
+                }
+            }
+            if b_indices.len() >= 2u64 {
+                let n_b = b_indices.len()
+                let first_toks: [u32; 32] = [0u32; 32]
+                for bi in 0u64..n_b {
+                    sched.slots[b_indices[bi]].state = .Prefilling
+                }
+                TargetModel.prefill_batch_slots(
+                    b_sids.view_of(),
+                    b_offs.view_of(),
+                    b_cnts.view_of(),
+                    b_toks.view_of(),
+                    mut first_toks[0u64..n_b],
+                )?
+                let emitted: u32 = 0u32
+                for bi in 0u64..n_b {
+                    let sidx = b_indices[bi]
+                    let total = sched.slots[sidx].prompt_tokens.len()
+                    let next_tok = first_toks[bi]
+                    sched.slots[sidx].prefill_pos = total
+                    sched.slots[sidx].gdn_committed_len = total
+                    sched.slots[sidx].stats.prefill_chunks += 1u64
+                    sched.global_stats.prefill_chunks += 1u64
+                    if sched.slots[sidx].params.max_tokens == 0u64 {
+                        sched.slots[sidx].state = .Finished
+                        sched.slots[sidx].finish_reason = .Length
+                    } else {
+                        sched.slots[sidx].generated.push(next_tok)
+                        sched.slots[sidx].full_history.push(next_tok)
+                        let new_end: u64 = sched.slots[sidx].full_history.len() - 1u64
+                        let hist_view: [u32] = sched.slots[sidx].full_history.view_of()
+                        sched.slots[sidx].copy_index.ingest_at(hist_view, new_end)
+                        sched.slots[sidx].anchor_token = next_tok
+                        sched.slots[sidx].has_anchor = true
+                        sched.slots[sidx].stats.emitted_tokens += 1u64
+                        sched.global_stats.emitted_tokens += 1u64
+                        emitted += 1u32
+                        if is_stop_token(sched.config, sched.slots[sidx].params, next_tok) {
+                            sched.slots[sidx].state = .Finished
+                            sched.slots[sidx].finish_reason = .Stop
+                        } else if sched.slots[sidx].generated.len() >= sched.slots[sidx].params.max_tokens {
+                            sched.slots[sidx].state = .Finished
+                            sched.slots[sidx].finish_reason = .Length
+                        } else {
+                            sched.slots[sidx].state = .Decoding
+                        }
+                    }
+                }
+                return StepSummary {
+                    did_prefill: true,
+                    decode_slots: 0u32,
+                    total_verify_rows: tot_toks.to_u32(),
+                    tokens_emitted: emitted,
+                }
+            }
         }
     }
 
@@ -500,7 +603,7 @@ pub fn Scheduler.step_once(
     }
     let hc_distinct_batch: bool = n_dec >= 24u64 && n_reps >= 16u64
     let hc_throttled_plain: bool = false
-    if hc_distinct_batch && sched.batch_hc_spec_rounds >= 1u64 {
+    if hc_distinct_batch && sched.batch_hc_spec_rounds >= 4u64 {
         let est_plain_rate: f64 = if sched.batch_plain_ema_rate > 0.0 {
             sched.batch_plain_ema_rate
         } else {
@@ -525,7 +628,8 @@ pub fn Scheduler.step_once(
     if !hc_throttled_plain && n_dec > 2u64 && n_reps >= 2u64 {
         let per_slot_budget: u32 = sched.config.max_batch_rows / n_dec.to_u32()
         let max_k_rows: u32 = if per_slot_budget > 1u32 { per_slot_budget - 1u32 } else { 0u32 }
-        let k_cand: u32 = if max_k_rows > 7u32 { 7u32 } else { max_k_rows }
+        let hc_k_cap: u32 = if n_reps >= 16u64 { 4u32 } else { 7u32 }
+        let k_cand: u32 = if max_k_rows > hc_k_cap { hc_k_cap } else { max_k_rows }
         let k_clamped: u32 = if k_cand > df2_rep_max_cap { df2_rep_max_cap } else { k_cand }
         // Ensure n_reps * (k_clamped + 1) <= max_batch_rows and n_reps * k_clamped <= 256
         let k_fit: u32 = k_clamped
@@ -602,7 +706,18 @@ pub fn Scheduler.step_once(
                 surv_p = sched.slots[sidx].pair.mtp_acc_ema
             }
             .DFlash2 => {
-                let df2_cap: u32 = if cap_by_max > 7u32 { 7u32 } else { cap_by_max }
+                // Allow Wave-8 Step-2 chaining (up to 14 drafts) on lone streams and shared-prefix groups
+                // with batch-row headroom; cap multi-rep distinct batches at 7 (or batch_k).
+                let max_df2_for_batch: u32 = if n_dec == 1u64 {
+                    14u32
+                } else if n_reps == 1u64 {
+                    let psb: u32 = sched.config.max_batch_rows / n_dec.to_u32()
+                    let mk: u32 = if psb > 1u32 { psb - 1u32 } else { 1u32 }
+                    if mk > 14u32 { 14u32 } else { mk }
+                } else {
+                    7u32
+                }
+                let df2_cap: u32 = if cap_by_max > max_df2_for_batch { max_df2_for_batch } else { cap_by_max }
                 let df2_k: u32 = if reused_from < n_dec {
                     let src_k: u32 = raw_counts[reused_from]
                     let take_k: u32 = if src_k < df2_cap { src_k } else { df2_cap }
@@ -636,12 +751,13 @@ pub fn Scheduler.step_once(
                 } else {
                     df2_k
                 }
-                // Copy-graft tail extension when VL3/drafter left room below df2_cap
-                let after_graft: u32 = if sched.config.enable_copy_draft && after_vl3 < df2_cap && after_vl3 > 0u32 {
+                // Copy-graft tail extension when VL3 narrowed below Step-1 width (never pad past 7 / trigger M=15 verify!)
+                let graft_cap: u32 = if df2_k < 7u32 { df2_k } else { 7u32 }
+                let after_graft: u32 = if sched.config.enable_copy_draft && after_vl3 < graft_cap && after_vl3 > 0u32 {
                     sched.slots[sidx].copy_index.graft_tail(
                         sched.slots[sidx].full_history.view_of(),
                         after_vl3,
-                        df2_cap,
+                        graft_cap,
                         mut buf,
                     )
                 } else {
@@ -680,7 +796,7 @@ pub fn Scheduler.step_once(
     }
     let eff_batch_draft_ms: f64 = if measured_draft_ms > 0.2 { measured_draft_ms } else if n_reps > 0u64 { draft_ms } else { 0.0 }
     let total_rows: u32 = if n_dec > 1u64 {
-        allocate_batch_widths_with_draft(
+        let tr: u32 = allocate_batch_widths_with_draft(
             sched.live_window,
             raw_counts.view_of(),
             slot_probs.view_of(),
@@ -688,6 +804,21 @@ pub fn Scheduler.step_once(
             eff_batch_draft_ms,
             mut assigned[0u64..n_dec],
         )
+        // When we already paid for a batched DFlash2 forward pass (`used_batch_df2`), never waste
+        // those sunk drafts by starving distinct slots below `min_k` when survival prob >= 0.25.
+        if used_batch_df2 {
+            let min_k_floor: u32 = if n_dec >= 16u64 { 2u32 } else { 3u32 }
+            for di in 0u64..n_dec {
+                if slot_modes[di] == .DFlash2 && slot_probs[di] >= 0.25 && raw_counts[di] > assigned[di] {
+                    let tgt: u32 = if raw_counts[di] < min_k_floor { raw_counts[di] } else { min_k_floor }
+                    while assigned[di] < tgt && tr < sched.config.max_batch_rows {
+                        assigned[di] += 1u32
+                        tr += 1u32
+                    }
+                }
+            }
+        }
+        tr
     } else {
         1u32 + raw_counts[0]
     }

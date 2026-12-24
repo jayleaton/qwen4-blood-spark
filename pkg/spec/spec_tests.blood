@@ -23,6 +23,26 @@ priv layer MockTarget(seed: u64): TargetModel {
         oracle_next_token(seed ^ slot_id.to_u64(), new_pos, last_in)
     }
 
+    fn prefill_batch_slots(
+        slot_ids: [u32],
+        tok_offsets: [u64],
+        tok_counts: [u32],
+        tokens: [u32],
+        mut first_tokens_out: [u32],
+    ) -> () fails { Error } {
+        if slot_ids.len() != tok_offsets.len() || slot_ids.len() != tok_counts.len() || first_tokens_out.len() < slot_ids.len() {
+            fail .InvalidArgument
+        }
+        for i in 0u64..slot_ids.len() {
+            let sid: u32 = slot_ids[i]
+            let off: u64 = tok_offsets[i]
+            let cnt: u64 = tok_counts[i].to_u64()
+            if sid.to_u64() >= MAX_SLOTS || cnt == 0u64 || off + cnt > tokens.len() { fail .InvalidArgument }
+            let last_in: u32 = tokens[off + cnt - 1u64]
+            first_tokens_out[i] = oracle_next_token(seed ^ sid.to_u64(), cnt, last_in)
+        }
+    }
+
     fn verify_batch(
         slot_ids: [u32],
         kv_offsets: [u64],

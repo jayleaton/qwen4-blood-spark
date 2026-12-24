@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <time.h>
+#include "dflash_shortlist_64k.h"
 #include <unistd.h>
 
 // Minimal CUDA Driver API ABI definitions (no cuda.h dependency required on non-GPU hosts).
@@ -491,8 +492,8 @@ typedef struct {
     int32_t (*moe_prefill_unpermute_accum)(const void *, const void *, const void *, const void *, const void *, void *, int32_t, int32_t, int32_t, void *);
     int32_t (*dflash2_qk_norm_rope_dev)(const void *, void *, const void *, int32_t, int32_t, int32_t, float, float, void *);
     int32_t (*dflash2_block_attn_dev)(const void *, const void *, const void *, const void *, const void *, const void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float, void *);
-    int32_t (*dflash2_selector_walk_dev)(const void *, const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, void *);
-    int32_t (*dflash2_selector_walk_shortlist)(const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, void *);
+    int32_t (*dflash2_selector_walk_dev)(const void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, void *);
+    int32_t (*dflash2_selector_walk_shortlist)(const void *, const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, void *);
     int32_t (*ple_apply_batched)(void *, const void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, const void *, const void *, const void *, int32_t, int32_t, int32_t, float, void *);
     int32_t (*ple_apply_ro)(void *, const void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, float, void *);
     int32_t (*ple_apply_batched_ro)(void *, const void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, const void *, const void *, const void *, int32_t, int32_t, int32_t, float, void *);
@@ -505,9 +506,16 @@ typedef struct {
     int32_t (*dflash2_ring_scatter_batched)(const void *, const void *, void *, void *, const void *, const void *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, void *);
     int32_t (*dflash2_block_attn_batched)(const void *, const void *, const void *, const void *, const void *, const void *, const void *, const void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, float, void *);
     int32_t (*dflash2_gather_masks)(const void *, void *, int32_t, int32_t, int32_t, int32_t, void *);
-    int32_t (*dflash2_selector_walk_batched)(const void *, const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, void *);
+    int32_t (*dflash2_selector_walk_batched)(const void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, void *);
     int32_t (*hc_gated_up_prefill_tc)(const void *, const void *, const void *, const void *, const void *, void *, void *, int32_t, int32_t, int32_t, float, void *);
     int32_t (*gdn_wy_prefill_sigmoid)(const void *, const void *, const void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, void *, int32_t, float, uint32_t, void *);
+    int32_t (*compact_shadow_shortlist)(const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, void *);
+    int32_t (*exl3_prefill_tc_k12)(const void *, const void *, const void *, const void *, void *, void *, int32_t, int32_t, int32_t, void *);
+    int32_t (*exl3_prefill_tc)(const void *, const void *, const void *, const void *, void *, void *, int32_t, int32_t, int32_t, int32_t, void *);
+    int32_t (*ssm_bf16_to_f32)(const void *, void *, int32_t, void *);
+    int32_t (*ssm_f32_to_bf16)(const void *, void *, int32_t, void *);
+    int32_t (*exl3_dense_tc_det)(const void *, const void *, const void *, const void *, void *, void *, int32_t, int32_t, int32_t, int32_t, void *);
+    int32_t (*hc_down_act_prefill_tc)(const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, float, void *);
 } q4_glue_t;
 
 static q4_glue_t g_glue;
@@ -530,6 +538,9 @@ enum {
     PROF_PLE,
     PROF_DTOD,
     PROF_DFLASH,
+    PROF_DF_HEAD,
+    PROF_DF_SEL,
+    PROF_GRAPH,
     PROF_EXL3_PREFILL,
     PROF_ATTN_PREFILL,
     PROF_COUNT
@@ -537,7 +548,7 @@ enum {
 static const char *g_prof_names[PROF_COUNT] = {
     "hc_down", "hc_up", "hc_inj", "exl3_dense", "f16_mv", "gdn",
     "attn_prep", "attn_gqa", "moe_route", "moe_gu", "moe_down", "moe_sh",
-    "head", "ple", "dtod", "dflash", "exl3_prefill", "attn_prefill"
+    "head", "ple", "dtod", "dflash", "df_head", "df_sel", "graph", "exl3_prefill", "attn_prefill"
 };
 static int g_prof_mode = -1;
 static int g_in_graph_capture = 0;
@@ -596,7 +607,7 @@ static inline uint32_t ssm_bf16_flag(void) {
     static int cached = -1;
     if (__builtin_expect(cached < 0, 0)) {
         const char *e = getenv("Q4_SSM_BF16");
-        cached = (e && e[0] == '1') ? 1 : 0;
+        cached = (e && e[0] == '0') ? 0 : 1;
     }
     return cached ? 256u : 0u;
 }
@@ -655,10 +666,26 @@ static inline int dflash_tc_enabled(void) {
     static int cached = -1;
     if (__builtin_expect(cached < 0, 0)) {
         const char *e = getenv("Q4_DFLASH_TC");
-        cached = (e && e[0] == '1') ? 1 : 0;
+        cached = (e && e[0] == '0') ? 0 : 1;
     }
     return cached;
 }
+
+static inline int dflash_shortlist_enabled(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_DFLASH_SHORTLIST");
+        cached = (e && e[0] == '0') ? 0 : 1;
+    }
+    return cached;
+}
+
+static uint64_t g_sl_ids_dev = 0;
+static uint64_t g_sl_q4 = 0;
+static uint64_t g_sl_sc = 0;
+static uint64_t g_sl_zr = 0;
+static uint32_t g_sl_vocab = 0;
+static uint32_t g_sl_k = 0;
 
 static uint64_t dflash_draft_vocab(uint64_t full_v) {
     static int64_t cached = -1;
@@ -1003,7 +1030,10 @@ int32_t q4_cuda_graph_instantiate(uint64_t graph, uint64_t *out_exec) {
 
 int32_t q4_cuda_graph_launch(uint64_t exec, uint64_t stream) {
     if (!g_drv.initialized) return -1;
-    return g_drv.cuGraphLaunch((CUgraphExec)(uintptr_t)exec, (CUstream)(uintptr_t)stream);
+    uint64_t t0 = prof_begin(stream);
+    int32_t rc = g_drv.cuGraphLaunch((CUgraphExec)(uintptr_t)exec, (CUstream)(uintptr_t)stream);
+    prof_end(PROF_GRAPH, t0, stream, 0);
+    return rc;
 }
 
 int32_t q4_cuda_graph_exec_destroy(uint64_t exec) {
@@ -1495,6 +1525,13 @@ static void try_load_glue_near(const char *kernels_cpath) {
     g_glue.dflash2_selector_walk_batched = dlsym(glib, "q4g_dflash2_selector_walk_batched");
     g_glue.hc_gated_up_prefill_tc = dlsym(glib, "q4g_hc_gated_up_prefill_tc");
     g_glue.gdn_wy_prefill_sigmoid = dlsym(glib, "q4g_gdn_wy_prefill_sigmoid");
+    g_glue.compact_shadow_shortlist = dlsym(glib, "q4g_compact_shadow_shortlist");
+    g_glue.exl3_prefill_tc_k12 = dlsym(glib, "q4g_exl3_prefill_tc_k12");
+    g_glue.exl3_prefill_tc = dlsym(glib, "q4g_exl3_prefill_tc");
+    g_glue.ssm_bf16_to_f32 = dlsym(glib, "q4g_ssm_bf16_to_f32");
+    g_glue.ssm_f32_to_bf16 = dlsym(glib, "q4g_ssm_f32_to_bf16");
+    g_glue.exl3_dense_tc_det = dlsym(glib, "q4g_exl3_dense_tc_det");
+    g_glue.hc_down_act_prefill_tc = dlsym(glib, "q4g_hc_down_act_prefill_tc");
 }
 
 int32_t q4_cuda_load_kernels(const uint8_t *so_path, size_t so_path_len, int32_t *out_abi_ver) {
@@ -1540,7 +1577,7 @@ int32_t q4_cuda_k_workspace_query(int32_t max_decode_rows, int32_t max_prefill_r
 
 int32_t q4_cuda_k_build_head_screen(uint64_t stream, const q4_exl3_mat_t *exact_head, const q4_head_screen_t *dst_screen) {
     if (!g_kern.head_build_shadow_from_exl3) return -6;
-    return g_kern.head_build_shadow_from_exl3(
+    int32_t rc = g_kern.head_build_shadow_from_exl3(
         (const void *)(uintptr_t)exact_head->trellis,
         (const void *)(uintptr_t)exact_head->suh,
         (const void *)(uintptr_t)exact_head->svh,
@@ -1552,6 +1589,70 @@ int32_t q4_cuda_k_build_head_screen(uint64_t stream, const q4_exl3_mat_t *exact_
         (int32_t)exact_head->k,
         (void *)(uintptr_t)stream
     );
+    if (rc != 0) return rc;
+    // Build fixed 64K frequency-ordered DFlash2 shadow head (67 MB vs 155 MB, covers all 65,536 top tokens incl. >=151680)
+    if (dflash_shortlist_enabled() && g_glue.compact_shadow_shortlist && g_drv.initialized &&
+        exact_head->n == Q4_DFLASH_SHORTLIST_VOCAB && (exact_head->k & 63u) == 0u &&
+        dst_screen->shadow_q4 != 0 && g_sl_q4 == 0) {
+        int32_t *h_ids = (int32_t *)malloc((size_t)Q4_DFLASH_SHORTLIST_COUNT * sizeof(int32_t));
+        if (h_ids) {
+            uint32_t out_n = 0;
+            for (uint32_t bi = 0; bi < Q4_DFLASH_SHORTLIST_MASK_BYTES; ++bi) {
+                uint8_t b = k_dflash_shortlist_64k_mask[bi];
+                while (b) {
+                    int bit = __builtin_ctz((unsigned)b);
+                    if (out_n < Q4_DFLASH_SHORTLIST_COUNT) {
+                        h_ids[out_n++] = (int32_t)(bi * 8u + (uint32_t)bit);
+                    }
+                    b &= (uint8_t)(b - 1u);
+                }
+            }
+            if (out_n == Q4_DFLASH_SHORTLIST_COUNT) {
+                uint64_t nb_sl = (uint64_t)Q4_DFLASH_SHORTLIST_COUNT >> 6;
+                uint64_t kg = (uint64_t)exact_head->k >> 6;
+                size_t ids_bytes = (size_t)Q4_DFLASH_SHORTLIST_COUNT * sizeof(int32_t);
+                size_t q4_bytes = (size_t)(nb_sl * kg * 64u * 8u * 4u);
+                size_t sc_bytes = (size_t)(nb_sl * kg * 64u * 2u);
+                CUdeviceptr d_ids = 0, d_q4 = 0, d_sc = 0, d_zr = 0;
+                if (g_drv.cuMemAlloc(&d_ids, ids_bytes) == CUDA_SUCCESS &&
+                    g_drv.cuMemAlloc(&d_q4, q4_bytes) == CUDA_SUCCESS &&
+                    g_drv.cuMemAlloc(&d_sc, sc_bytes) == CUDA_SUCCESS &&
+                    g_drv.cuMemAlloc(&d_zr, sc_bytes) == CUDA_SUCCESS &&
+                    g_drv.cuMemcpyHtoD(d_ids, h_ids, ids_bytes) == CUDA_SUCCESS) {
+                    int32_t crc = g_glue.compact_shadow_shortlist(
+                        (const void *)(uintptr_t)dst_screen->shadow_q4,
+                        (const void *)(uintptr_t)dst_screen->shadow_sc,
+                        (const void *)(uintptr_t)dst_screen->shadow_zr,
+                        (const void *)(uintptr_t)d_ids,
+                        (void *)(uintptr_t)d_q4,
+                        (void *)(uintptr_t)d_sc,
+                        (void *)(uintptr_t)d_zr,
+                        (int32_t)exact_head->n,
+                        (int32_t)Q4_DFLASH_SHORTLIST_COUNT,
+                        (int32_t)exact_head->k,
+                        (void *)(uintptr_t)stream
+                    );
+                    if (crc == 0) {
+                        g_sl_ids_dev = (uint64_t)d_ids;
+                        g_sl_q4 = (uint64_t)d_q4;
+                        g_sl_sc = (uint64_t)d_sc;
+                        g_sl_zr = (uint64_t)d_zr;
+                        g_sl_vocab = Q4_DFLASH_SHORTLIST_COUNT;
+                        g_sl_k = exact_head->k;
+                    } else {
+                        g_drv.cuMemFree(d_ids); g_drv.cuMemFree(d_q4); g_drv.cuMemFree(d_sc); g_drv.cuMemFree(d_zr);
+                    }
+                } else {
+                    if (d_ids) g_drv.cuMemFree(d_ids);
+                    if (d_q4) g_drv.cuMemFree(d_q4);
+                    if (d_sc) g_drv.cuMemFree(d_sc);
+                    if (d_zr) g_drv.cuMemFree(d_zr);
+                }
+            }
+            free(h_ids);
+        }
+    }
+    return 0;
 }
 
 int32_t q4_cuda_k_embed_gather(uint64_t stream, uint64_t embed_bf16, uint64_t token_ids_i32, uint64_t out_bf16, uint32_t m, uint32_t hidden_size, uint32_t vocab_size, uint32_t flags) {
@@ -1611,6 +1712,34 @@ int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weight
         );
         prof_end(PROF_HC_DOWN, t0, stream, m);
         return rc;
+    }
+
+    // 1b. Medium/High-M batched verify (M = 64..256): BM=64/BN=64/SK=8 0-ULP FP16-TC HC Down+Act
+    //     (4x fewer W_down reads & L2-shared H reads, 0-ULP bit-exact with M=1, sharing rinv directly with hc_gated_up_tc_det!).
+    if (m >= 64u && m <= 256u && !g_in_graph_capture && w->down.k == 8192u && w->hc_lowrank == 256u &&
+        g_glue.hc_down_act_prefill_tc && g_glue.hc_gated_up_prefill_tc) {
+        const uint64_t rinv_bytes = ((uint64_t)m * 4u * 4u + 255u) & ~255ull;
+        const uint64_t sp_bytes = (uint64_t)m * 8u * (uint64_t)w->down.n * 4u + 256u;
+        uint64_t ws = ensure_prefill_ws(rinv_bytes + sp_bytes);
+        if (ws != 0) {
+            uint64_t t0 = prof_begin(stream);
+            g_last_hc_h_ptr = h_in;
+            g_last_hc_rinv_ptr = ws;
+            g_last_hc_m = m;
+            int32_t rc = g_glue.hc_down_act_prefill_tc(
+                (const void *)(uintptr_t)h_in,
+                (const void *)(uintptr_t)w->hc_norm,
+                (const void *)(uintptr_t)w->down.codes,
+                (const void *)(uintptr_t)w->down.scales,
+                (void *)(uintptr_t)act_out,
+                w->has_inject ? (void *)(uintptr_t)inj_out : NULL,
+                (void *)(uintptr_t)ws,
+                (int32_t)m, (int32_t)w->down.n, (int32_t)w->down.k, (int32_t)w->hc_lowrank,
+                w->eps, (void *)(uintptr_t)stream
+            );
+            prof_end(PROF_HC_DOWN, t0, stream, m);
+            return rc;
+        }
     }
 
     // 2. Lane 2 Phase 9 unified sm_121a HC Down+Act with native Qwen4 GatedResidual (1u << 16):
@@ -1699,6 +1828,30 @@ int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weight
 }
 
 int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_t *w, uint64_t act_in, uint64_t inj_in, uint64_t x_out, uint64_t h_out, uint32_t m, uint32_t flags) {
+    // 0a. Medium/High-M batched verify (M = 64..256): BM=64/BN=64 0-ULP FP16-TC HC Up,
+    //     reusing rinv cached by q4g_hc_down_act_prefill_tc (eliminates 4,096-CTA small-M up kernel!).
+    if (m >= 64u && m <= 256u && !g_in_graph_capture && hc_up_tc_enabled() && g_glue.hc_gated_up_prefill_tc &&
+        w->hc_lowrank == 256u && w->down.k == 8192u && g_last_hc_rinv_ptr != 0 && g_last_hc_h_ptr == h_in && g_last_hc_m == m) {
+        uint64_t t0 = prof_begin(stream);
+        uint32_t d_stream = w->down.k / w->hc_count;
+        uint64_t rinv_ptr = g_last_hc_rinv_ptr;
+        g_last_hc_normed_h_ptr = 0;
+        g_last_hc_rinv_ptr = 0;
+        int32_t rc = g_glue.hc_gated_up_prefill_tc(
+            (const void *)(uintptr_t)h_in,
+            (const void *)(uintptr_t)w->hc_norm,
+            (const void *)(uintptr_t)w->up.codes,
+            (const void *)(uintptr_t)w->up.scales,
+            (const void *)(uintptr_t)act_in,
+            (void *)(uintptr_t)rinv_ptr,
+            (void *)(uintptr_t)x_out,
+            (int32_t)m, (int32_t)d_stream, (int32_t)w->hc_lowrank,
+            -1.0f, (void *)(uintptr_t)stream
+        );
+        prof_end(PROF_HC_UP, t0, stream, m);
+        return rc;
+    }
+
     // 0. Lane 2 Phase 9 Native Qwen4 GatedResidual HC Up+Mix (Q4_FLAG_HC_GATED_RESIDUAL = 1u << 16):
     //    Consumes static .bss g_hc_rinv written by q4_hc_mxfp8_down_act (zero extra H RMSNorm pass!).
     //    - M = 1..256: 0-ULP [ROW0-INV] FP16 Tensor Core (PDL chained from hc_down_act!)
@@ -1885,6 +2038,29 @@ int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_
 }
 
 int32_t q4_cuda_k_exl3_dense_decode_typed(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_out, uint64_t split_z, uint64_t counters, uint32_t m, int32_t y_dtype, uint32_t flags) {
+    // High-M batched decode/verify (M >= 64, N >= 2048): dispatch to 0-ULP batch-invariant BM=32 EXL3 FP16 TC
+    // (exact choose_gb10_sk + 4-warp reduction order -> 24/24 bit-exact parity, skips N=512 shared expert!).
+    if (y_dtype == 1 && m >= 64u && !g_in_graph_capture &&
+        (w->bpw == 4u || w->bpw == 6u) && w->n >= 2048u && (w->n & 127u) == 0u && (w->k & 127u) == 0u &&
+        g_glue.exl3_dense_tc_det) {
+        uint64_t xh_bytes = ((uint64_t)m * (uint64_t)w->k * 2u + 255u) & ~255ull;
+        uint64_t ws_xh = ensure_prefill_ws(xh_bytes);
+        if (ws_xh != 0) {
+            uint64_t t0 = prof_begin(stream);
+            int32_t rc = g_glue.exl3_dense_tc_det(
+                (const void *)(uintptr_t)x_bf16,
+                (const void *)(uintptr_t)w->trellis,
+                (const void *)(uintptr_t)w->suh,
+                (const void *)(uintptr_t)w->svh,
+                (void *)(uintptr_t)y_out,
+                (void *)(uintptr_t)ws_xh,
+                (int32_t)m, (int32_t)w->n, (int32_t)w->k, (int32_t)(w->bpw * 2u),
+                (void *)(uintptr_t)stream
+            );
+            prof_end(PROF_EXL3_DENSE, t0, stream, m);
+            return rc;
+        }
+    }
     if (!g_kern.exl3_dense_decode) return -6;
     // Lane 2 Phase 9 natively supports 0-ULP batch-invariant choose_gb10_sk & g_dense_xh through M = 256.
     const uint32_t slab = 256u;
@@ -2358,16 +2534,29 @@ int32_t q4_cuda_g_gdn_decode_sigmoid(uint64_t stream, uint64_t qkv, uint64_t z, 
 
     // 1. Lane 2 Phase 9 native Qwen4 sigmoid WY prefill (Q4_FLAG_GDN_SIGMOID_GATE = 1u << 17, FP32 ssm_state):
     //    C=64 FP16 MMA + race-free k_gdn_wy_conv_shift for any T >= 1 (2.63 ms @ T=2048 / 10.57 ms @ T=8192).
-    if (m >= 64u && !(gflags & 16u) && gdn_wy_enabled() && bf16_flag == 0u && gdn_native_enabled() && g_kern.gdn_wy_prefill) {
+    //    When Q4_SSM_BF16=1, unpack/pack the 1-slot SSM buffer (~0.02 ms/layer) around native WY so prefill
+    //    ALWAYS runs at 10.6 ms instead of falling back to slow scalar WY (~186 ms)!
+    if (m >= 64u && !(gflags & 16u) && gdn_wy_enabled() && gdn_native_enabled() && g_kern.gdn_wy_prefill &&
+        (bf16_flag == 0u || (g_glue.ssm_bf16_to_f32 && g_glue.ssm_f32_to_bf16))) {
         const uint32_t slab = 4096u;
         const uint32_t ws_t = (m < slab) ? m : slab;
         const uint64_t nchunks = ((uint64_t)ws_t + 63u) / 64u;
-        const uint64_t need = ((uint64_t)ws_t * 16u * 128u * 2u + 255u) * 2u
-                            + (nchunks * 32u * 64u * 64u * 2u + 255u) * 2u
-                            + ((uint64_t)ws_t * 32u * 4u + 255u) * 2u;
-        uint64_t ws = ensure_prefill_ws(need);
+        const uint64_t wy_need = ((((uint64_t)ws_t * 16u * 128u * 2u + 255ull) & ~255ull) * 2ull)
+                               + (((nchunks * 32u * 64u * 64u * 2u + 255ull) & ~255ull) * 2ull)
+                               + ((((uint64_t)ws_t * 32u * 4u + 255ull) & ~255ull) * 2ull);
+        const int32_t ssm_elems = 32 * 128 * 128; // 524,288 elems = 2 MiB FP32 / 1 MiB BF16
+        const uint64_t ssm_f32_bytes = (bf16_flag != 0u) ? ((uint64_t)ssm_elems * 4u) : 0ull;
+        uint64_t ws = ensure_prefill_ws(wy_need + ssm_f32_bytes);
         if (ws != 0) {
             uint64_t t0 = prof_begin(stream);
+            uint64_t wy_ssm = ssm_state;
+            if (bf16_flag != 0u) {
+                wy_ssm = ws + wy_need;
+                int32_t crc = g_glue.ssm_bf16_to_f32(
+                    (const void *)(uintptr_t)ssm_state, (void *)(uintptr_t)wy_ssm, ssm_elems, (void *)(uintptr_t)stream
+                );
+                if (crc != 0) { prof_end(PROF_GDN, t0, stream, m); return crc; }
+            }
             const uint32_t wy_flags = (flags & ~1u) | (1u << 17);
             for (uint32_t r0 = 0; r0 < m; r0 += slab) {
                 uint32_t rm = (m - r0 < slab) ? (m - r0) : slab;
@@ -2378,11 +2567,17 @@ int32_t q4_cuda_g_gdn_decode_sigmoid(uint64_t stream, uint64_t qkv, uint64_t z, 
                     a_proj + (uint64_t)r0 * 32u * 2u,
                     b_proj + (uint64_t)r0 * 32u * 2u,
                     conv_w, a_log, dt_bias, norm_w, 0,
-                    conv_state, ssm_state,
+                    conv_state, wy_ssm,
                     y_out + (uint64_t)r0 * 4096u * 2u,
                     0, 0, ws, rm, eps, wy_flags
                 );
                 if (rc != 0) { prof_end(PROF_GDN, t0, stream, m); return rc; }
+            }
+            if (bf16_flag != 0u) {
+                int32_t crc = g_glue.ssm_f32_to_bf16(
+                    (const void *)(uintptr_t)wy_ssm, (void *)(uintptr_t)ssm_state, ssm_elems, (void *)(uintptr_t)stream
+                );
+                if (crc != 0) { prof_end(PROF_GDN, t0, stream, m); return crc; }
             }
             prof_end(PROF_GDN, t0, stream, m);
             return 0;
@@ -2538,77 +2733,113 @@ int32_t q4_cuda_g_bf16_gemm(uint64_t stream, uint64_t x_bf16, uint64_t w_bf16, u
 
 int32_t q4_cuda_g_dflash2_concat_taps(uint64_t stream, uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3, uint64_t t4, uint64_t out, uint32_t m, uint32_t d) {
     if (!g_glue.dflash2_concat_taps) return -6;
-    return g_glue.dflash2_concat_taps(
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_concat_taps(
         (const void *)(uintptr_t)t0, (const void *)(uintptr_t)t1, (const void *)(uintptr_t)t2,
         (const void *)(uintptr_t)t3, (const void *)(uintptr_t)t4, (void *)(uintptr_t)out,
         (int32_t)m, (int32_t)d, (void *)(uintptr_t)stream
     );
+    prof_end(PROF_DFLASH, tp, stream, m);
+    return rc;
 }
 
 int32_t q4_cuda_g_dflash2_dyn_conv(uint64_t stream, uint64_t x, uint64_t dyn, uint64_t base_kernel, uint64_t residual, uint64_t out, uint32_t rows, uint32_t d, uint32_t group, uint32_t branch, uint32_t block_rows) {
     if (!g_glue.dflash2_dyn_conv) return -6;
-    return g_glue.dflash2_dyn_conv(
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_dyn_conv(
         (const void *)(uintptr_t)x, (const void *)(uintptr_t)dyn, (const void *)(uintptr_t)base_kernel,
         (const void *)(uintptr_t)residual, (void *)(uintptr_t)out,
         (int32_t)rows, (int32_t)d, (int32_t)group, (int32_t)branch, (int32_t)block_rows, (void *)(uintptr_t)stream
     );
+    prof_end(PROF_DFLASH, tp, stream, rows);
+    return rc;
 }
 
 int32_t q4_cuda_g_dflash2_qk_norm_rope(uint64_t stream, uint64_t norm_w, uint64_t x_inout, uint32_t m, uint32_t n_heads, uint32_t hd, uint32_t start_pos, float rope_theta, float eps) {
     if (!g_glue.dflash2_qk_norm_rope) return -6;
-    return g_glue.dflash2_qk_norm_rope(
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_qk_norm_rope(
         (const void *)(uintptr_t)norm_w, (void *)(uintptr_t)x_inout,
         (int32_t)m, (int32_t)n_heads, (int32_t)hd, (int32_t)start_pos, rope_theta, eps, (void *)(uintptr_t)stream
     );
+    prof_end(PROF_DFLASH, tp, stream, m);
+    return rc;
 }
 
 int32_t q4_cuda_g_dflash2_ring_scatter(uint64_t stream, uint64_t k_in, uint64_t v_in, uint64_t ring_k, uint64_t ring_v, uint32_t m, uint32_t kv_width, uint32_t start_pos, uint32_t ring_rows) {
     if (!g_glue.dflash2_ring_scatter) return -6;
-    return g_glue.dflash2_ring_scatter(
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_ring_scatter(
         (const void *)(uintptr_t)k_in, (const void *)(uintptr_t)v_in,
         (void *)(uintptr_t)ring_k, (void *)(uintptr_t)ring_v,
         (int32_t)m, (int32_t)kv_width, (int32_t)start_pos, (int32_t)ring_rows, (void *)(uintptr_t)stream
     );
+    prof_end(PROF_DFLASH, tp, stream, m);
+    return rc;
 }
 
 int32_t q4_cuda_g_dflash2_block_attn(uint64_t stream, uint64_t q, uint64_t kb, uint64_t vb, uint64_t ring_k, uint64_t ring_v, uint64_t out, uint32_t block_rows, uint32_t nq, uint32_t nkv, uint32_t hd, uint32_t ring_begin, uint32_t ring_end, uint32_t ring_rows, uint32_t window, float scale) {
     if (!g_glue.dflash2_block_attn) return -6;
-    return g_glue.dflash2_block_attn(
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_block_attn(
         (const void *)(uintptr_t)q, (const void *)(uintptr_t)kb, (const void *)(uintptr_t)vb,
         (const void *)(uintptr_t)ring_k, (const void *)(uintptr_t)ring_v, (void *)(uintptr_t)out,
         (int32_t)block_rows, (int32_t)nq, (int32_t)nkv, (int32_t)hd,
         (int32_t)ring_begin, (int32_t)ring_end, (int32_t)ring_rows, (int32_t)window, scale, (void *)(uintptr_t)stream
     );
+    prof_end(PROF_DFLASH, tp, stream, block_rows);
+    return rc;
 }
 
 int32_t q4_cuda_g_dflash2_selector_walk(uint64_t stream, const q4_head_screen_t *head, uint64_t x_bf16, uint64_t gate_bf16, uint64_t pred_cb_bf16, uint64_t succ_cb_bf16, uint64_t head_scratch, uint64_t out_tokens_i32, uint64_t out_scores_f32, uint32_t anchor_token, uint32_t rows, uint32_t rank, uint32_t flags) {
     if (!g_glue.dflash2_selector_walk || !g_kern.exl3_dense_decode) return -6;
     uint64_t full_v = (uint64_t)head->exact_head.n;
-    // Contiguous 64K BPE shortlist (67 MB vs 255 MB -> ~2.4 ms/round saved) when 4-bit shadow is present.
-    // Target verification remains 100% exact over full 248,320 vocabulary!
     int use_shadow = (g_glue.head_shadow_f32_logits != NULL && head->shadow_q4 != 0);
-    uint64_t v_draft = (use_shadow && g_glue.dflash2_selector_walk_shortlist != NULL) ? dflash_draft_vocab(full_v) : full_v;
+    int use_sl = (use_shadow && g_sl_q4 != 0 && g_sl_k == head->exact_head.k && g_glue.dflash2_selector_walk_shortlist != NULL);
+    uint64_t v_draft = use_sl ? (uint64_t)g_sl_vocab : ((use_shadow && g_glue.dflash2_selector_walk_shortlist != NULL) ? dflash_draft_vocab(full_v) : full_v);
+    uint64_t q4_ptr = use_sl ? g_sl_q4 : head->shadow_q4;
+    uint64_t sc_ptr = use_sl ? g_sl_sc : head->shadow_sc;
+    uint64_t zr_ptr = use_sl ? g_sl_zr : head->shadow_zr;
+    const void *ids_map = use_sl ? (const void *)(uintptr_t)g_sl_ids_dev : NULL;
     uint64_t logits_bytes = ((uint64_t)rows * v_draft * 4u + 255u) & ~255ull;
     uint64_t logits_f32 = head_scratch;
     uint64_t sel_scratch = head_scratch + logits_bytes;
     int32_t rc = 0;
-    if (use_shadow) {
-        rc = g_glue.head_shadow_f32_logits(
-            (const void *)(uintptr_t)x_bf16,
-            (const void *)(uintptr_t)head->shadow_q4,
-            (const void *)(uintptr_t)head->shadow_sc,
-            (const void *)(uintptr_t)head->shadow_zr,
-            (void *)(uintptr_t)logits_f32,
-            (int32_t)rows, (int32_t)v_draft, (int32_t)head->exact_head.k, flags, (void *)(uintptr_t)stream
-        );
-    } else {
-        rc = q4_cuda_k_exl3_dense_decode_typed(
-            stream, &head->exact_head, x_bf16, logits_f32, 0, 0, rows, 2 /* Q4_DTYPE_F32 */, flags
-        );
+    {
+        uint64_t th = prof_begin(stream);
+        if (use_shadow) {
+            rc = g_glue.head_shadow_f32_logits(
+                (const void *)(uintptr_t)x_bf16,
+                (const void *)(uintptr_t)q4_ptr,
+                (const void *)(uintptr_t)sc_ptr,
+                (const void *)(uintptr_t)zr_ptr,
+                (void *)(uintptr_t)logits_f32,
+                (int32_t)rows, (int32_t)v_draft, (int32_t)head->exact_head.k, flags, (void *)(uintptr_t)stream
+            );
+        } else {
+            rc = q4_cuda_k_exl3_dense_decode_typed(
+                stream, &head->exact_head, x_bf16, logits_f32, 0, 0, rows, 2 /* Q4_DTYPE_F32 */, flags
+            );
+        }
+        prof_end(PROF_DF_HEAD, th, stream, rows);
     }
     if (rc != 0) return rc;
+    uint64_t ts = prof_begin(stream);
     if (g_glue.dflash2_selector_walk_shortlist) {
-        return g_glue.dflash2_selector_walk_shortlist(
+        rc = g_glue.dflash2_selector_walk_shortlist(
+            (const void *)(uintptr_t)logits_f32,
+            (const void *)(uintptr_t)gate_bf16,
+            (const void *)(uintptr_t)pred_cb_bf16,
+            (const void *)(uintptr_t)succ_cb_bf16,
+            ids_map,
+            (void *)(uintptr_t)sel_scratch,
+            (void *)(uintptr_t)out_tokens_i32,
+            (void *)(uintptr_t)out_scores_f32,
+            (int32_t)anchor_token, (int32_t)rows, (int32_t)v_draft, (int32_t)full_v, (int32_t)rank,
+            (void *)(uintptr_t)stream
+        );
+    } else {
+        rc = g_glue.dflash2_selector_walk(
             (const void *)(uintptr_t)logits_f32,
             (const void *)(uintptr_t)gate_bf16,
             (const void *)(uintptr_t)pred_cb_bf16,
@@ -2616,77 +2847,87 @@ int32_t q4_cuda_g_dflash2_selector_walk(uint64_t stream, const q4_head_screen_t 
             (void *)(uintptr_t)sel_scratch,
             (void *)(uintptr_t)out_tokens_i32,
             (void *)(uintptr_t)out_scores_f32,
-            (int32_t)anchor_token, (int32_t)rows, (int32_t)v_draft, (int32_t)full_v, (int32_t)rank,
+            (int32_t)anchor_token, (int32_t)rows, (int32_t)v_draft, (int32_t)rank,
             (void *)(uintptr_t)stream
         );
     }
-    return g_glue.dflash2_selector_walk(
-        (const void *)(uintptr_t)logits_f32,
-        (const void *)(uintptr_t)gate_bf16,
-        (const void *)(uintptr_t)pred_cb_bf16,
-        (const void *)(uintptr_t)succ_cb_bf16,
-        (void *)(uintptr_t)sel_scratch,
-        (void *)(uintptr_t)out_tokens_i32,
-        (void *)(uintptr_t)out_scores_f32,
-        (int32_t)anchor_token, (int32_t)rows, (int32_t)v_draft, (int32_t)rank,
-        (void *)(uintptr_t)stream
-    );
+    prof_end(PROF_DF_SEL, ts, stream, rows);
+    return rc;
 }
 
 int32_t q4_cuda_g_dflash2_qk_norm_rope_dev(uint64_t stream, uint64_t norm_w, uint64_t x_inout, uint64_t meta_dev, uint32_t m, uint32_t n_heads, uint32_t hd, float rope_theta, float eps) {
     if (!g_glue.dflash2_qk_norm_rope_dev) return -6;
-    return g_glue.dflash2_qk_norm_rope_dev(
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_qk_norm_rope_dev(
         (const void *)(uintptr_t)norm_w, (void *)(uintptr_t)x_inout, (const void *)(uintptr_t)meta_dev,
         (int32_t)m, (int32_t)n_heads, (int32_t)hd, rope_theta, eps, (void *)(uintptr_t)stream
     );
+    prof_end(PROF_DFLASH, tp, stream, m);
+    return rc;
 }
 
 int32_t q4_cuda_g_dflash2_block_attn_dev(uint64_t stream, uint64_t q, uint64_t kb, uint64_t vb, uint64_t ring_k, uint64_t ring_v, uint64_t meta_dev, uint64_t out, uint32_t block_rows, uint32_t nq, uint32_t nkv, uint32_t hd, uint32_t ring_rows, uint32_t window, float scale) {
     if (!g_glue.dflash2_block_attn_dev) return -6;
-    return g_glue.dflash2_block_attn_dev(
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_block_attn_dev(
         (const void *)(uintptr_t)q, (const void *)(uintptr_t)kb, (const void *)(uintptr_t)vb,
         (const void *)(uintptr_t)ring_k, (const void *)(uintptr_t)ring_v, (const void *)(uintptr_t)meta_dev,
         (void *)(uintptr_t)out, (int32_t)block_rows, (int32_t)nq, (int32_t)nkv, (int32_t)hd,
         (int32_t)ring_rows, (int32_t)window, scale, (void *)(uintptr_t)stream
     );
+    prof_end(PROF_DFLASH, tp, stream, block_rows);
+    return rc;
 }
 
 int32_t q4_cuda_g_dflash2_selector_walk_dev(uint64_t stream, const q4_head_screen_t *head, uint64_t x_bf16, uint64_t gate_bf16, uint64_t pred_cb_bf16, uint64_t succ_cb_bf16, uint64_t meta_dev, uint64_t head_scratch, uint64_t out_tokens_i32, uint64_t out_scores_f32, uint32_t rows, uint32_t rank, uint32_t flags) {
     if (!g_glue.dflash2_selector_walk_dev || !g_kern.exl3_dense_decode) return -6;
     uint64_t full_v = (uint64_t)head->exact_head.n;
     int use_shadow = (g_glue.head_shadow_f32_logits != NULL && head->shadow_q4 != 0);
-    uint64_t v_draft = use_shadow ? dflash_draft_vocab(full_v) : full_v;
+    int use_sl = (use_shadow && g_sl_q4 != 0 && g_sl_k == head->exact_head.k);
+    uint64_t v_draft = use_sl ? (uint64_t)g_sl_vocab : (use_shadow ? dflash_draft_vocab(full_v) : full_v);
+    uint64_t q4_ptr = use_sl ? g_sl_q4 : head->shadow_q4;
+    uint64_t sc_ptr = use_sl ? g_sl_sc : head->shadow_sc;
+    uint64_t zr_ptr = use_sl ? g_sl_zr : head->shadow_zr;
+    const void *ids_map = use_sl ? (const void *)(uintptr_t)g_sl_ids_dev : NULL;
     uint64_t logits_bytes = ((uint64_t)rows * v_draft * 4u + 255u) & ~255ull;
     uint64_t logits_f32 = head_scratch;
     uint64_t sel_scratch = head_scratch + logits_bytes;
     int32_t rc = 0;
-    if (use_shadow) {
-        rc = g_glue.head_shadow_f32_logits(
-            (const void *)(uintptr_t)x_bf16,
-            (const void *)(uintptr_t)head->shadow_q4,
-            (const void *)(uintptr_t)head->shadow_sc,
-            (const void *)(uintptr_t)head->shadow_zr,
-            (void *)(uintptr_t)logits_f32,
-            (int32_t)rows, (int32_t)v_draft, (int32_t)head->exact_head.k, flags, (void *)(uintptr_t)stream
-        );
-    } else {
-        rc = q4_cuda_k_exl3_dense_decode_typed(
-            stream, &head->exact_head, x_bf16, logits_f32, 0, 0, rows, 2, flags
-        );
+    {
+        uint64_t th = prof_begin(stream);
+        if (use_shadow) {
+            rc = g_glue.head_shadow_f32_logits(
+                (const void *)(uintptr_t)x_bf16,
+                (const void *)(uintptr_t)q4_ptr,
+                (const void *)(uintptr_t)sc_ptr,
+                (const void *)(uintptr_t)zr_ptr,
+                (void *)(uintptr_t)logits_f32,
+                (int32_t)rows, (int32_t)v_draft, (int32_t)head->exact_head.k, flags, (void *)(uintptr_t)stream
+            );
+        } else {
+            rc = q4_cuda_k_exl3_dense_decode_typed(
+                stream, &head->exact_head, x_bf16, logits_f32, 0, 0, rows, 2, flags
+            );
+        }
+        prof_end(PROF_DF_HEAD, th, stream, rows);
     }
     if (rc != 0) return rc;
-    return g_glue.dflash2_selector_walk_dev(
+    uint64_t ts = prof_begin(stream);
+    rc = g_glue.dflash2_selector_walk_dev(
         (const void *)(uintptr_t)logits_f32,
         (const void *)(uintptr_t)gate_bf16,
         (const void *)(uintptr_t)pred_cb_bf16,
         (const void *)(uintptr_t)succ_cb_bf16,
         (const void *)(uintptr_t)meta_dev,
+        ids_map,
         (void *)(uintptr_t)sel_scratch,
         (void *)(uintptr_t)out_tokens_i32,
         (void *)(uintptr_t)out_scores_f32,
         (int32_t)rows, (int32_t)v_draft, (int32_t)full_v, (int32_t)rank,
         (void *)(uintptr_t)stream
     );
+    prof_end(PROF_DF_SEL, ts, stream, rows);
+    return rc;
 }
 
 int32_t q4_cuda_g_ple_apply_batched(uint64_t stream, uint64_t h_inout, uint64_t key_raw, uint64_t val_in, uint64_t norm_key, uint64_t norm_query, uint64_t norm_conv, uint64_t conv_w_f16, uint64_t conv_state_base, uint64_t tmp_gated, uint64_t tmp_normed, uint64_t slot_ids, uint64_t slot_row_off, uint64_t slot_row_cnt, uint32_t n_slots, uint32_t m, uint32_t d, float eps) {
@@ -2795,7 +3036,12 @@ int32_t q4_cuda_g_dflash2_selector_walk_batched(uint64_t stream, const q4_head_s
     uint32_t total_rows = n_slots * k_drafts;
     uint64_t full_v = (uint64_t)head->exact_head.n;
     int use_shadow = (g_glue.head_shadow_f32_logits != NULL && head->shadow_q4 != 0);
-    uint64_t v_draft = use_shadow ? dflash_draft_vocab(full_v) : full_v;
+    int use_sl = (use_shadow && g_sl_q4 != 0 && g_sl_k == head->exact_head.k);
+    uint64_t v_draft = use_sl ? (uint64_t)g_sl_vocab : (use_shadow ? dflash_draft_vocab(full_v) : full_v);
+    uint64_t q4_ptr = use_sl ? g_sl_q4 : head->shadow_q4;
+    uint64_t sc_ptr = use_sl ? g_sl_sc : head->shadow_sc;
+    uint64_t zr_ptr = use_sl ? g_sl_zr : head->shadow_zr;
+    const void *ids_map = use_sl ? (const void *)(uintptr_t)g_sl_ids_dev : NULL;
     uint64_t logits_bytes = ((uint64_t)total_rows * v_draft * 4u + 255u) & ~255ull;
     uint64_t sel_bytes = (((uint64_t)total_rows * (128u * 16u + 16u) * 8u) + 4095u) & ~255ull;
     uint64_t base_ws = ensure_prefill_ws(logits_bytes + sel_bytes);
@@ -2803,33 +3049,41 @@ int32_t q4_cuda_g_dflash2_selector_walk_batched(uint64_t stream, const q4_head_s
     uint64_t logits_f32 = base_ws;
     uint64_t sel_scratch = base_ws + logits_bytes;
     int32_t rc = 0;
-    if (use_shadow) {
-        rc = g_glue.head_shadow_f32_logits(
-            (const void *)(uintptr_t)x_bf16,
-            (const void *)(uintptr_t)head->shadow_q4,
-            (const void *)(uintptr_t)head->shadow_sc,
-            (const void *)(uintptr_t)head->shadow_zr,
-            (void *)(uintptr_t)logits_f32,
-            (int32_t)total_rows, (int32_t)v_draft, (int32_t)head->exact_head.k, flags, (void *)(uintptr_t)stream
-        );
-    } else {
-        rc = q4_cuda_k_exl3_dense_decode_typed(
-            stream, &head->exact_head, x_bf16, logits_f32, 0, 0, total_rows, 2, flags
-        );
+    {
+        uint64_t th = prof_begin(stream);
+        if (use_shadow) {
+            rc = g_glue.head_shadow_f32_logits(
+                (const void *)(uintptr_t)x_bf16,
+                (const void *)(uintptr_t)q4_ptr,
+                (const void *)(uintptr_t)sc_ptr,
+                (const void *)(uintptr_t)zr_ptr,
+                (void *)(uintptr_t)logits_f32,
+                (int32_t)total_rows, (int32_t)v_draft, (int32_t)head->exact_head.k, flags, (void *)(uintptr_t)stream
+            );
+        } else {
+            rc = q4_cuda_k_exl3_dense_decode_typed(
+                stream, &head->exact_head, x_bf16, logits_f32, 0, 0, total_rows, 2, flags
+            );
+        }
+        prof_end(PROF_DF_HEAD, th, stream, total_rows);
     }
     if (rc != 0) return rc;
-    return g_glue.dflash2_selector_walk_batched(
+    uint64_t ts = prof_begin(stream);
+    rc = g_glue.dflash2_selector_walk_batched(
         (const void *)(uintptr_t)logits_f32,
         (const void *)(uintptr_t)gate_bf16,
         (const void *)(uintptr_t)pred_cb_bf16,
         (const void *)(uintptr_t)succ_cb_bf16,
         (const void *)(uintptr_t)anchor_tokens,
+        ids_map,
         (void *)(uintptr_t)sel_scratch,
         (void *)(uintptr_t)out_tokens_i32,
         (void *)(uintptr_t)out_scores_f32,
         (int32_t)n_slots, (int32_t)k_drafts, (int32_t)v_draft, (int32_t)full_v, (int32_t)rank,
         (void *)(uintptr_t)stream
     );
+    prof_end(PROF_DF_SEL, ts, stream, total_rows);
+    return rc;
 }
 
 int32_t q4_cuda_g_gdn_decode_sigmoid_batched(uint64_t stream, uint64_t qkv, uint64_t z, uint64_t a_proj, uint64_t b_proj, uint64_t conv_w, uint64_t a_log, uint64_t dt_bias, uint64_t norm_w, uint64_t conv_base, uint64_t ssm_base, uint64_t y_out, uint64_t slot_ids, uint64_t slot_row_off, uint64_t slot_row_cnt, uint32_t n_slots, uint32_t m, uint32_t num_gdn_layers, uint32_t gdn_layer, float eps, uint32_t flags) {
@@ -2903,8 +3157,10 @@ int32_t q4_cuda_g_mxfp8_gemm(uint64_t stream, uint64_t x_bf16, const q4_mxfp8_ma
             qd.x_dtype = 1; // BF16
             qd.apply_fwht = 0;
             qd.flags = qflags;
-            int32_t rc = g_kern.mxfp8_quantize(&qd, (void *)(uintptr_t)stream);
-            if (rc != 0) return rc;
+            int32_t rc = 0;
+            uint64_t tp = prof_begin(stream);
+            rc = g_kern.mxfp8_quantize(&qd, (void *)(uintptr_t)stream);
+            if (rc != 0) { prof_end(PROF_DFLASH, tp, stream, m); return rc; }
             k_mxfp8_gemm_desc_t gd;
             memset(&gd, 0, sizeof(gd));
             gd.a_fp8 = (const void *)(uintptr_t)ws;
@@ -2918,17 +3174,22 @@ int32_t q4_cuda_g_mxfp8_gemm(uint64_t stream, uint64_t x_bf16, const q4_mxfp8_ma
             gd.y_dtype = 1; // BF16
             gd.alpha = 1.0f;
             gd.flags = qflags;
-            return g_kern.mxfp8_gemm_prefill(&gd, (void *)(uintptr_t)stream);
+            rc = g_kern.mxfp8_gemm_prefill(&gd, (void *)(uintptr_t)stream);
+            prof_end(PROF_DFLASH, tp, stream, m);
+            return rc;
         }
     }
     if (!g_glue.mxfp8_gemm_small_m) return -6;
-    return g_glue.mxfp8_gemm_small_m(
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.mxfp8_gemm_small_m(
         (const void *)(uintptr_t)x_bf16,
         (const void *)(uintptr_t)w->codes,
         (const void *)(uintptr_t)w->scales,
         (void *)(uintptr_t)y_bf16,
         (int32_t)m, (int32_t)w->n, (int32_t)w->k, flags, (void *)(uintptr_t)stream
     );
+    prof_end(PROF_DFLASH, tp, stream, m);
+    return rc;
 }
 
 int32_t q4_cuda_g_kl_row_stats(uint64_t stream, uint64_t logits_f32, uint64_t ref_top_ix, uint64_t ref_top_lp, uint64_t ref_residual, uint64_t out_kl, uint64_t out_argmax, uint32_t m, uint32_t v, uint32_t k_ref) {
@@ -2964,9 +3225,28 @@ static inline int use_exact_prefill_linear(const q4_exl3_mat_t *w) {
     return 0;
 }
 
-// Fast MXFP8 prefill linear projection for M >= 64 (falls back to exact EXL3 decode slabs for M < 64)
+// Fast MXFP8 prefill linear projection for M >= 64 (exact EXL3-6b FP16 TC for out_proj/o_proj, fallback decode slabs for M < 64)
 int32_t q4_cuda_k_exl3_prefill_linear(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_bf16, uint64_t mxfp8_ws, uint64_t mxfp8_ws_bytes, uint64_t split_z, uint64_t counters, uint32_t m, uint32_t flags) {
-    if (m < 64u || use_exact_prefill_linear(w) || !g_kern.exl3_dequant_to_mxfp8 || !g_kern.mxfp8_quantize || !g_kern.mxfp8_gemm_prefill) {
+    if (m >= 64u && use_exact_prefill_linear(w) && w->bpw == 6u && (w->n & 127u) == 0u && (w->k & 127u) == 0u && g_glue.exl3_prefill_tc_k12) {
+        uint64_t xh_bytes = ((uint64_t)m * (uint64_t)w->k * 2u + 255u) & ~255ull;
+        uint64_t ws_xh = (xh_bytes <= mxfp8_ws_bytes) ? mxfp8_ws : ensure_prefill_ws(xh_bytes);
+        if (ws_xh != 0) {
+            uint64_t t0 = prof_begin(stream);
+            int32_t rc = g_glue.exl3_prefill_tc_k12(
+                (const void *)(uintptr_t)x_bf16,
+                (const void *)(uintptr_t)w->trellis,
+                (const void *)(uintptr_t)w->suh,
+                (const void *)(uintptr_t)w->svh,
+                (void *)(uintptr_t)y_bf16,
+                (void *)(uintptr_t)ws_xh,
+                (int32_t)m, (int32_t)w->n, (int32_t)w->k,
+                (void *)(uintptr_t)stream
+            );
+            prof_end(PROF_EXL3_DENSE, t0, stream, m);
+            return rc;
+        }
+    }
+    if (m < 256u || use_exact_prefill_linear(w) || !g_kern.exl3_dequant_to_mxfp8 || !g_kern.mxfp8_quantize || !g_kern.mxfp8_gemm_prefill) {
         return q4_cuda_k_exl3_dense_decode_typed(stream, w, x_bf16, y_bf16, split_z, counters, m, 1, flags);
     }
     uint64_t n_tiles = ((uint64_t)w->n + 63u) / 64u;
@@ -3073,7 +3353,7 @@ int32_t q4_cuda_k_head_screen_and_rescore(uint64_t stream, const q4_head_screen_
             d.v = (int32_t)head->exact_head.n;
             d.k = (int32_t)head->exact_head.k;
             d.min_hot = (int32_t)(head->min_hot > 0u ? head->min_hot : 16u);
-            d.max_hot = (int32_t)(head->max_hot > 0u ? head->max_hot : 64u);
+            d.max_hot = 16;
             d.flags = hflags;
             int32_t rc = g_kern.head_screen_and_rescore(&d, (void *)(uintptr_t)stream);
             if (rc != 0) return rc;

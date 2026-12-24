@@ -420,7 +420,7 @@ pub fn Qwen4Weights.load_from_dir(
         block_err: block_err.raw,
         exact_head,
         min_hot: 16u32,
-        max_hot: 64u32,
+        max_hot: 16u32,
     }
     if options.build_head_screen {
         let _ = (try cuda_ffi.Cuda.k_build_head_screen(stream, exact_head, head_screen.clone())).ok()
@@ -512,7 +512,7 @@ pub fn Qwen4Weights.alloc_synthetic(config: Qwen4Config) -> Qwen4Weights needs {
         block_err: embed.raw,
         exact_head: cuda_ffi.Exl3MatDesc { trellis: embed.raw, suh: embed.raw, svh: embed.raw, k: config.hidden_size, n: config.vocab_size, bpw: 8u32, mul1: 1u32 },
         min_hot: 16u32,
-        max_hot: 64u32,
+        max_hot: 16u32,
     }
     Qwen4Weights {
         config: config.clone(),

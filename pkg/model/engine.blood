@@ -162,7 +162,7 @@ pub fn ScratchArena.alloc(model_config: weights.Qwen4Config, engine_config: Engi
     let out_tok_sz = align256(dec_m * 4u64)
     let out_sc_sz = align256(dec_m * 4u64)
     let tap_sz = align256(dec_m * d * 2u64)
-    let df_pf_rows: u64 = if max_m > 256u64 { 2048u64 } else { max_m }
+    let df_pf_rows: u64 = if max_m > 256u64 { 4096u64 } else { max_m }
     let pf_tap_sz = align256(df_pf_rows * d * 2u64)
     let num_gdn = model_config.gdn_layer_count().to_u64()
     let rqkv_stride = align256(dec_m * 8192u64 * 2u64)
@@ -170,7 +170,7 @@ pub fn ScratchArena.alloc(model_config: weights.Qwen4Config, engine_config: Engi
     let rqkv_sz = rqkv_stride * num_gdn
     let rab_sz = rab_stride * num_gdn
     let rple_sz = align256(dec_m * hc_w * 2u64)
-    let b_rslot_sz = align256(dec_m * 4u64)
+    let b_rslot_sz = align256(max_m * 4u64)
     let b_slot_meta_sz = align256(64u64 * 4u64)
 
     let total = h_sz + x_sz + act_sz + inj_sz + rinv_sz + qkv_sz + z_sz + v_sz + q_sz + qg_sz
@@ -1199,6 +1199,301 @@ pub fn Qwen4Engine.prefill_range(mut engine: Qwen4Engine, slot: u32, tokens: [u3
         }
     }
     last_tok
+}
+
+/// Batched multi-slot distinct prompt prefill (`N = 2..32` distinct prompts, `sum(T_i) <= min(max_prefill_chunk, dflash_prefill_cap)`).
+/// Runs ALL `N` distinct prompts in ONE 40-layer forward pass (Tensor Core MXFP8 + exact EXL3-6b TC dense GEMMs,
+/// batched 30-layer GDN, batched 10-layer paged GQA, batched MoE, and disjoint per-slot DFlash2 prefill taps)
+/// eliminating both the `N x 62 ms` serial prefill stall and the prefill-tap overwrite bug on `distinct.n32`.
+pub fn Qwen4Engine.prefill_batch_slots(
+    mut engine: Qwen4Engine,
+    slot_ids: [u32],
+    tok_offsets: [u64],
+    tok_counts: [u32],
+    tokens: [u32],
+    mut first_tokens_out: [u32],
+) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    let n_slots_u64 = slot_ids.len()
+    if n_slots_u64 == 0u64 { return }
+    if n_slots_u64 != tok_offsets.len() || n_slots_u64 != tok_counts.len() || first_tokens_out.len() < n_slots_u64 {
+        fail Error.InvalidArgument { msg: "prefill_batch_slots length mismatch" }
+    }
+    engine.flush_pending_gdn_commits()?
+
+    let total_m: u32 = 0u32
+    for i in 0u64..n_slots_u64 {
+        let cnt = tok_counts[i]
+        if cnt == 0u32 || tok_offsets[i] + cnt.to_u64() > tokens.len() {
+            fail Error.InvalidArgument { msg: "prefill_batch_slots token slice out of range" }
+        }
+        total_m += cnt
+    }
+
+    let max_batch_pf = if engine.config.max_prefill_chunk < engine.arena.dflash_prefill_cap {
+        engine.config.max_prefill_chunk
+    } else {
+        engine.arena.dflash_prefill_cap
+    }
+    if n_slots_u64 == 1u64 || n_slots_u64 > 64u64 || n_slots_u64 > engine.config.max_decode_rows.to_u64() || total_m > max_batch_pf {
+        for i in 0u64..n_slots_u64 {
+            let off = tok_offsets[i]
+            let cnt = tok_counts[i].to_u64()
+            first_tokens_out[i] = engine.prefill_range(slot_ids[i], tokens[off..(off + cnt)], 0u64)?
+        }
+        return
+    }
+    engine.cached_prompt_valid = false
+
+    let s = engine.stream
+    let flags = cuda_ffi.FLAG_EVICT_FIRST | cuda_ffi.FLAG_CAUSAL
+    let d = engine.model_config.hidden_size
+    let eps = engine.model_config.rms_norm_eps
+    let nv = engine.model_config.linear_num_value_heads
+    let nq = engine.model_config.num_attention_heads
+    let nkv = engine.model_config.num_key_value_heads
+    let hd = engine.model_config.head_dim
+    let ple_dim = engine.model_config.ple_embed_dim
+    let ple_row_bytes: u64 = ple_dim.to_u64() * 2u64
+    let has_ple_table = engine.ple_table.is_some()
+    let num_gdn = engine.gdn_pool.num_gdn_layers
+    let page_size = engine.kv_pool.config.page_size
+    let attn_scale: f32 = 0.0625f32 // 1 / sqrt(256)
+    let total_m_u64 = total_m.to_u64()
+    let n_slots_u32 = n_slots_u64.to_u32()
+
+    let tok_bytes = std.bytes.Bytes.with_capacity(total_m_u64 * 4u64)
+    let pos_bytes = std.bytes.Bytes.with_capacity(total_m_u64 * 4u64)
+    let rslot_bytes = std.bytes.Bytes.with_capacity(total_m_u64 * 4u64)
+    let ple_host: Vec<u8> = if has_ple_table { Vec.filled(total_m_u64 * ple_row_bytes, 0u8) } else { [] }
+    let row_offs: Vec<u32> = Vec.with_capacity<u32>(n_slots_u64)
+
+    let cursor: u32 = 0u32
+    for i in 0u64..n_slots_u64 {
+        let slot = slot_ids[i]
+        if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+        let si = slot.to_u64()
+        let cnt = tok_counts[i]
+        let cnt_u64 = cnt.to_u64()
+        let src_off = tok_offsets[i]
+
+        engine.reset_slot(slot)?
+        engine.kv_pool.ensure_capacity(slot, cnt, s)?
+
+        row_offs.push(cursor)
+        pack_u32_le(mut engine.host_slot_ids.items.slice_mut(0u64, 256u64), i, slot)
+        pack_u32_le(mut engine.host_slot_row_off.items.slice_mut(0u64, 256u64), i, cursor)
+        pack_u32_le(mut engine.host_slot_row_cnt.items.slice_mut(0u64, 256u64), i, cnt)
+
+        let prev2 = engine.ple_id_hist[si][0]
+        let prev1 = engine.ple_id_hist[si][1]
+        for r in 0u64..cnt_u64 {
+            let cur_tok = tokens[src_off + r]
+            tok_bytes.push_u32_le(cur_tok)
+            pos_bytes.push_u32_le(r.to_u32())
+            rslot_bytes.push_u32_le(slot)
+            if engine.ple_table is .Some(tbl) {
+                let gr = cursor.to_u64() + r
+                let dst_off = gr * ple_row_bytes
+                let _ = try {
+                    tbl.gather_token_into(prev2, prev1, cur_tok, mut ple_host.items.slice_mut(dst_off, dst_off + ple_row_bytes))?
+                } catch { e => fail from_weights(move e) }
+            }
+            prev2 = prev1
+            prev1 = cur_tok
+        }
+        engine.ple_id_hist[si][0] = prev2
+        engine.ple_id_hist[si][1] = prev1
+        engine.ple_id_hist_snap[si] = engine.ple_id_hist[si]
+        cursor += cnt
+    }
+
+    let slot_meta_bytes = n_slots_u64 * 4u64
+    try {
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.token_ids_dev, tok_bytes.view_of(), s)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.pos_ids_dev, pos_bytes.view_of(), s)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_row_slot_dev, rslot_bytes.view_of(), s)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_slot_ids_dev, engine.host_slot_ids.view_of()[0u64..slot_meta_bytes], s)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_slot_row_off_dev, engine.host_slot_row_off.view_of()[0u64..slot_meta_bytes], s)?
+        cuda_ffi.Cuda.memcpy_htod_async(engine.arena.batch_slot_row_cnt_dev, engine.host_slot_row_cnt.view_of()[0u64..slot_meta_bytes], s)?
+        if has_ple_table {
+            cuda_ffi.Cuda.memcpy_htod_async(engine.arena.ple_emb_buf, ple_host.view_of(), s)?
+        }
+        cuda_ffi.Cuda.g_embed_expand4(s, engine.model_weights.embed_tokens, engine.arena.token_ids_dev, engine.arena.h_buf, total_m, d, engine.model_config.vocab_size)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+
+    let gdn_idx: u32 = 0u32
+    let attn_idx: u32 = 0u32
+    for l in 0u64..engine.model_weights.layers.len() {
+        let lw = engine.model_weights.layers[l]
+        try {
+            // 0. Per-slot slabbed PLE at layer 1 (zero extra VRAM, handles arbitrary per-slot prompt lengths)
+            if has_ple_table {
+                if lw.ple is .Some(ple) {
+                    for i in 0u64..n_slots_u64 {
+                        let slot = slot_ids[i]
+                        let roff = row_offs[i]
+                        let cnt = tok_counts[i]
+                        let r0: u32 = 0u32
+                        while r0 < cnt {
+                            let rm: u32 = if cnt - r0 < PLE_SLAB_ROWS { cnt - r0 } else { PLE_SLAB_ROWS }
+                            let gr = (roff + r0).to_u64()
+                            let emb_sl = engine.arena.ple_emb_buf.offset(gr * ple_row_bytes)
+                            let h_sl = engine.arena.h_buf.offset(gr * d.to_u64() * 8u64)
+                            cuda_ffi.Cuda.g_f16_matvec_bf16(s, emb_sl, ple.key_proj, engine.arena.qkv_buf, rm, d * 4u32, ple_dim)?
+                            cuda_ffi.Cuda.g_f16_matvec_bf16(s, emb_sl, ple.value_proj, engine.arena.ple_val_buf, rm, d, ple_dim)?
+                            cuda_ffi.Cuda.g_ple_apply(s, h_sl, engine.arena.qkv_buf, engine.arena.ple_val_buf, ple.norm_key, ple.norm_query, ple.norm_conv, ple.conv1d, engine.gdn_pool.ple_conv_ptr(slot), engine.arena.ple_tmp_a, engine.arena.ple_tmp_b, rm, d, eps)?
+                            r0 += rm
+                        }
+                    }
+                }
+            }
+
+            // 1. Attention HC pre-mix across ALL total_m rows in one pass
+            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, total_m, flags)?
+            cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, lw.attn_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, total_m, flags)?
+
+            // 1b. Exact DFlash2 prefill taps for ALL N slots at their disjoint offsets in `dflash_prefill_taps`!
+            if lw.layer_idx > 0u32 {
+                if dflash_tap_slot(engine.dflash_tap_layers, lw.layer_idx - 1u32) is .Some(ti) {
+                    cuda_ffi.Cuda.memcpy_dtod_async(engine.arena.dflash_prefill_taps[ti], engine.arena.x_buf, total_m_u64 * d.to_u64() * 2u64, s)?
+                }
+            }
+
+            // 2. Attention or GDN
+            match lw.attn {
+                .Gdn(g) => {
+                    cuda_ffi.Cuda.k_exl3_prefill_linear(s, g.in_proj_qkv, engine.arena.x_buf, engine.arena.qkv_buf, engine.arena.mxfp8_ws, engine.arena.mxfp8_ws_bytes, engine.arena.split_z, engine.arena.counters, total_m, flags)?
+                    cuda_ffi.Cuda.k_exl3_prefill_linear(s, g.in_proj_z, engine.arena.x_buf, engine.arena.z_buf, engine.arena.mxfp8_ws, engine.arena.mxfp8_ws_bytes, engine.arena.split_z, engine.arena.counters, total_m, flags)?
+                    cuda_ffi.Cuda.g_f16_matvec_bf16(s, engine.arena.x_buf, g.in_proj_a, engine.arena.a_buf, total_m, nv, d)?
+                    cuda_ffi.Cuda.g_f16_matvec_bf16(s, engine.arena.x_buf, g.in_proj_b, engine.arena.b_buf, total_m, nv, d)?
+                    cuda_ffi.Cuda.g_gdn_decode_sigmoid_batched(
+                        s,
+                        engine.arena.qkv_buf,
+                        engine.arena.z_buf,
+                        engine.arena.a_buf,
+                        engine.arena.b_buf,
+                        g.conv1d,
+                        g.a_log,
+                        g.dt_bias,
+                        g.norm,
+                        engine.gdn_pool.conv_live,
+                        engine.gdn_pool.ssm_live,
+                        engine.arena.attn_out,
+                        engine.arena.batch_slot_ids_dev,
+                        engine.arena.batch_slot_row_off_dev,
+                        engine.arena.batch_slot_row_cnt_dev,
+                        n_slots_u32,
+                        total_m,
+                        num_gdn,
+                        gdn_idx,
+                        eps,
+                        flags,
+                    )?
+                    cuda_ffi.Cuda.k_exl3_prefill_linear(s, g.out_proj, engine.arena.attn_out, engine.arena.x_buf, engine.arena.mxfp8_ws, engine.arena.mxfp8_ws_bytes, engine.arena.split_z, engine.arena.counters, total_m, flags)?
+                    gdn_idx += 1u32
+                }
+                .Full(fa) => {
+                    cuda_ffi.Cuda.k_exl3_prefill_linear(s, fa.q_proj, engine.arena.x_buf, engine.arena.qkv_buf, engine.arena.mxfp8_ws, engine.arena.mxfp8_ws_bytes, engine.arena.split_z, engine.arena.counters, total_m, flags)?
+                    cuda_ffi.Cuda.k_exl3_prefill_linear(s, fa.k_proj, engine.arena.x_buf, engine.arena.z_buf, engine.arena.mxfp8_ws, engine.arena.mxfp8_ws_bytes, engine.arena.split_z, engine.arena.counters, total_m, flags)?
+                    cuda_ffi.Cuda.k_exl3_prefill_linear(s, fa.v_proj, engine.arena.x_buf, engine.arena.v_buf, engine.arena.mxfp8_ws, engine.arena.mxfp8_ws_bytes, engine.arena.split_z, engine.arena.counters, total_m, flags)?
+                    let k_cache = engine.kv_pool.k_layers[attn_idx.to_u64()]
+                    let v_cache = engine.kv_pool.v_layers[attn_idx.to_u64()]
+                    cuda_ffi.Cuda.g_full_attn_qkv_prep_batched(
+                        s,
+                        engine.arena.qkv_buf,
+                        engine.arena.z_buf,
+                        engine.arena.v_buf,
+                        fa.q_norm,
+                        fa.k_norm,
+                        engine.arena.pos_ids_dev,
+                        engine.arena.batch_row_slot_dev,
+                        engine.kv_pool.dev_page_table_ptrs,
+                        k_cache,
+                        v_cache,
+                        engine.arena.q_buf,
+                        engine.arena.q_gate_buf,
+                        total_m,
+                        page_size,
+                        nq,
+                        nkv,
+                        hd,
+                        engine.model_config.rotary_dim,
+                        engine.model_config.rope_theta,
+                        eps,
+                    )?
+                    cuda_ffi.Cuda.g_attn_decode_gqa_batched(
+                        s,
+                        engine.arena.q_buf,
+                        engine.arena.q_gate_buf,
+                        k_cache,
+                        v_cache,
+                        engine.arena.batch_row_slot_dev,
+                        engine.kv_pool.dev_page_table_ptrs,
+                        engine.arena.pos_ids_dev,
+                        engine.arena.attn_out,
+                        total_m,
+                        page_size,
+                        nq,
+                        nkv,
+                        hd,
+                        attn_scale,
+                    )?
+                    cuda_ffi.Cuda.k_exl3_prefill_linear(s, fa.o_proj, engine.arena.attn_out, engine.arena.x_buf, engine.arena.mxfp8_ws, engine.arena.mxfp8_ws_bytes, engine.arena.split_z, engine.arena.counters, total_m, flags)?
+                    attn_idx += 1u32
+                }
+            }
+
+            // 2b. Attention HC inject
+            cuda_ffi.Cuda.g_hc_apply_inject(s, engine.arena.h_buf, engine.arena.x_buf, engine.arena.inj_buf, total_m, d)?
+
+            // 3. MLP HC + MoE + MLP HC inject across ALL total_m rows
+            cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.h_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, total_m, flags)?
+            cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.h_buf, lw.mlp_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, total_m, flags)?
+            cuda_ffi.Cuda.k_moe_decode(s, lw.moe, engine.arena.x_buf, engine.arena.moe_out, engine.arena.moe_scratch, engine.arena.moe_scratch_bytes, total_m, flags)?
+            cuda_ffi.Cuda.g_hc_apply_inject(s, engine.arena.h_buf, engine.arena.moe_out, engine.arena.inj_buf, total_m, d)?
+        } catch {
+            e => fail from_cuda(move e)
+        }
+    }
+
+    // 4. Gather each slot's last H row into contiguous `qkv_buf[0..n_slots]` -> 1 final HC + 1 certified LM head!
+    let h_row_bytes: u64 = d.to_u64() * 8u64
+    let out_bytes: u64 = n_slots_u64 * 4u64
+    try {
+        for i in 0u64..n_slots_u64 {
+            let last_r = (row_offs[i] + tok_counts[i] - 1u32).to_u64()
+            let src_h = engine.arena.h_buf.offset(last_r * h_row_bytes)
+            let dst_h = engine.arena.qkv_buf.offset(i * h_row_bytes)
+            cuda_ffi.Cuda.memcpy_dtod_async(dst_h, src_h, h_row_bytes, s)?
+        }
+        cuda_ffi.Cuda.k_hc_down_act(s, engine.arena.qkv_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.split_z, engine.arena.counters, n_slots_u32, flags)?
+        cuda_ffi.Cuda.k_hc_up_mix(s, engine.arena.qkv_buf, engine.model_weights.final_hc, engine.arena.act_buf, engine.arena.inj_buf, engine.arena.x_buf, engine.arena.rinv_buf, n_slots_u32, flags)?
+        cuda_ffi.Cuda.k_head_screen_and_rescore(s, engine.model_weights.head_screen, engine.arena.x_buf, engine.arena.out_tokens_dev, engine.arena.out_scores_dev, cuda_ffi.DevPtr.null(), engine.arena.head_scratch, n_slots_u32, flags)?
+        cuda_ffi.Cuda.memcpy_dtoh_async(mut engine.host_batch_out.items.slice_mut(0u64, out_bytes), engine.arena.out_tokens_dev, s)?
+        cuda_ffi.Cuda.stream_sync(s)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+
+    let out_v = engine.host_batch_out.view_of()
+    for i in 0u64..n_slots_u64 {
+        let slot = slot_ids[i]
+        let si = slot.to_u64()
+        let cnt = tok_counts[i]
+        engine.kv_pool.slot_seq_lens[si] = cnt
+        engine.tap_pending_pos[si] = 0u32
+        engine.tap_pending_count[si] = cnt
+        engine.tap_pending_from_prefill[si] = true
+        engine.tap_pending_row_off[si] = row_offs[i]
+        if engine.mock_mode {
+            let last_tok = tokens[tok_offsets[i] + cnt.to_u64() - 1u64]
+            first_tokens_out[i] = synthetic_next_token(last_tok, cnt - 1u32)
+        } else {
+            first_tokens_out[i] = unpack_u32_le(out_v, i)
+        }
+    }
 }
 
 priv fn Qwen4Engine.drop_pending_commit(mut engine: Qwen4Engine, slot: u32) -> () {

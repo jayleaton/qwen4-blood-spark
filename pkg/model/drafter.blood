@@ -72,6 +72,8 @@ pub struct Dflash2Drafter {
     pub max_blk_rows: u32
     pub graph_exec: u64
     pub graph_k2: u32
+    pub graph_exec_step2: u64
+    pub graph_k2_step2: u32
     pub scores_host: [u8; 64]
     pub batch_ids_host: Vec<u8>
     pub batch_pos_host: Vec<u8>
@@ -93,7 +95,8 @@ priv fn alloc_drafter_buffers(
     let layers = cfg.num_hidden_layers.to_u64()
     let d = cfg.hidden_size.to_u64()
     let bsz = cfg.block_size.to_u64()
-    let max_blk: u64 = if ring_slots > 4u32 { 256u64 } else { bsz }
+    let min_blk: u64 = if bsz * 2u64 > 16u64 { bsz * 2u64 } else { 16u64 }
+    let max_blk: u64 = if ring_slots > 4u32 { 256u64 } else { min_blk }
     let nq = cfg.num_attention_heads.to_u64()
     let nkv = cfg.num_key_value_heads.to_u64()
     let hd = cfg.head_dim.to_u64()
@@ -213,6 +216,8 @@ pub fn Dflash2Drafter.load_from_dir(
         max_blk_rows: max_blk,
         graph_exec: 0u64,
         graph_k2: 0u32,
+        graph_exec_step2: 0u64,
+        graph_k2_step2: 0u32,
         scores_host: [0u8; 64],
         batch_ids_host: Vec.filled(row_i32_cap, 0u8),
         batch_pos_host: Vec.filled(row_i32_cap, 0u8),
@@ -277,6 +282,8 @@ pub fn Dflash2Drafter.load_synthetic(
         max_blk_rows: max_blk,
         graph_exec: 0u64,
         graph_k2: 0u32,
+        graph_exec_step2: 0u64,
+        graph_k2_step2: 0u32,
         scores_host: [0u8; 64],
         batch_ids_host: Vec.filled(row_i32_cap, 0u8),
         batch_pos_host: Vec.filled(row_i32_cap, 0u8),
@@ -305,7 +312,7 @@ priv fn Dflash2Drafter.ring_v_ptr(drafter: Dflash2Drafter, slot: u32, layer: u32
 
 /// Absorbs pending committed target hidden-state taps `[19, 23, 27, 31, 35]` into the slot's
 /// 5-layer DFlash2 sliding-window K/V ring (`fc` -> `hidden_norm` -> per-layer `k_proj/k_norm/rope` + `v_proj`).
-priv fn Dflash2Drafter.absorb_pending_taps(
+pub fn Dflash2Drafter.absorb_pending_taps(
     mut drafter: Dflash2Drafter,
     mut engine: Qwen4Engine,
     slot: u32,
@@ -316,7 +323,7 @@ priv fn Dflash2Drafter.absorb_pending_taps(
     if count == 0u32 { return }
     let base_pos = engine.tap_pending_pos[si]
     let from_prefill = engine.tap_pending_from_prefill[si]
-    let base_row_off = if from_prefill { 0u32 } else { engine.tap_pending_row_off[si] }
+    let base_row_off = engine.tap_pending_row_off[si]
 
     // Reset ring on fresh prompt / slot reuse
     if base_pos == 0u32 || base_pos < drafter.ring_end[rsi] {
@@ -371,9 +378,23 @@ priv fn Dflash2Drafter.absorb_pending_taps(
     engine.tap_pending_count[si] = 0u32
 }
 
-/// Generates up to `max_drafts` (`<= block_size - 1 = 7`) speculative tokens using the exact
-/// 5-layer DFlash2 sliding-window drafter (dynamic conv + bidirectional block GQA + SwiGLU MLP +
-/// target certified LM head).
+/// Exact Wave-8 Step-2 chaining gate (`holdStep2` / `shouldChain`):
+/// Sharpened confidence `p_i = conf_i^0.60 >= 0.65` (`conf_i >= 0.48774`) for all 7 Step-1 drafts,
+/// and cumulative product `prod(p_i) >= 0.22` (`prod(conf_i) >= 0.08017`). Zero transcendental calls.
+priv fn should_chain_step2(confs: [f32], n: u64) -> bool {
+    if n < 7u64 || confs.len() < 7u64 { return false }
+    let prod: f64 = 1.0
+    for i in 0u64..7u64 {
+        let c: f64 = confs[i].to_f64()
+        if c < 0.48774 { return false }
+        prod = prod * c
+    }
+    prod >= 0.08017
+}
+
+/// Generates up to `max_drafts` (`<= 14` with Wave-8 Step-2 chaining, or `<= 7` single-step)
+/// speculative tokens using the exact 5-layer DFlash2 sliding-window drafter (dynamic conv +
+/// bidirectional block GQA + SwiGLU MLP + 64K shortlist shadow LM head + selector walk).
 pub fn Dflash2Drafter.draft_dflash2(
     mut drafter: Dflash2Drafter,
     mut engine: Qwen4Engine,
@@ -632,12 +653,221 @@ pub fn Dflash2Drafter.draft_dflash2(
         draft_out[i] = tok
         conf_out[i] = clamped_sc
     }
+
+    // 4. Wave-8 Step-2 read-only chaining (up to 14 total drafts when all 7 Step-1 drafts are high-confidence):
+    //    Runs a single 15-row block `[anchor, d1..d7, MASK*7]` read-only against the same K/V ring,
+    //    extracts mask rows `8..8+k2_ext`, and walks the selector from anchor `d7 = draft_out[6]`.
+    if k2 == 7u64 && max_drafts > 7u32 && draft_out.len() > 7u64 && conf_out.len() > 7u64
+        && block_rows == 8u32 && drafter.max_blk_rows >= 15u32
+        && should_chain_step2(conf_out, 7u64) {
+        let rem_max = (max_drafts - 7u32).to_u64()
+        let cap_ext = if rem_max < 7u64 { rem_max } else { 7u64 }
+        let cap_d = if cap_ext < (draft_out.len() - 7u64) { cap_ext } else { draft_out.len() - 7u64 }
+        let k2_ext = if cap_d < (conf_out.len() - 7u64) { cap_d } else { conf_out.len() - 7u64 }
+        if k2_ext > 0u64 {
+            let step2_rows: u32 = 15u32
+            let d7_anchor: u32 = draft_out[6]
+            let ids_buf2: [u8; 64] = [0u8; 64]
+            pack_u32_le(mut ids_buf2, 0u64, anchor_token)
+            for j in 0u64..7u64 {
+                pack_u32_le(mut ids_buf2, 1u64 + j, draft_out[j])
+            }
+            for j in 0u64..7u64 {
+                pack_u32_le(mut ids_buf2, 8u64 + j, cfg.mask_token_id)
+            }
+            try {
+                cuda_ffi.Cuda.memcpy_htod_async(drafter.blk_ids, ids_buf2[0u64..(step2_rows.to_u64() * 4u64)], s)?
+                if can_graph {
+                    let meta_buf2: [u8; 16] = [0u8; 16]
+                    pack_u32_le(mut meta_buf2, 0u64, start_pos)
+                    pack_u32_le(mut meta_buf2, 1u64, r_begin)
+                    pack_u32_le(mut meta_buf2, 2u64, r_end)
+                    pack_u32_le(mut meta_buf2, 3u64, d7_anchor)
+                    cuda_ffi.Cuda.memcpy_htod_async(drafter.meta_dev, meta_buf2[0u64..16u64], s)?
+
+                    if drafter.graph_exec_step2 == 0u64 || drafter.graph_k2_step2 != k2_ext.to_u32() {
+                        if drafter.graph_exec_step2 != 0u64 {
+                            cuda_ffi.Cuda.graph_exec_destroy(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec_step2 })?
+                            drafter.graph_exec_step2 = 0u64
+                        }
+                        cuda_ffi.Cuda.graph_begin_capture(s)?
+                        cuda_ffi.Cuda.g_embed_bf16(s, engine.model_weights.embed_tokens, drafter.blk_ids, drafter.blk_h, step2_rows, d, engine.model_config.vocab_size)?
+                        for l in 0u64..drafter.drafter_weights.layers.len() {
+                            let dlw = drafter.drafter_weights.layers[l]
+                            cuda_ffi.Cuda.k_rmsnorm(s, drafter.blk_h, dlw.input_ln, drafter.blk_xn, step2_rows, d, cuda_ffi.DTYPE_BF16, eps, flags)?
+                            cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_xn, dlw.attn_conv_proj, drafter.blk_dyn, step2_rows, flags)?
+                            cuda_ffi.Cuda.g_dflash2_dyn_conv(s, drafter.blk_xn, drafter.blk_dyn, dlw.attn_conv_base, cuda_ffi.DevPtr.null(), drafter.blk_inp, step2_rows, d, DFLASH_CONV_GROUP, 0u32, step2_rows)?
+
+                            cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_inp, dlw.q_proj, drafter.blk_q, step2_rows, flags)?
+                            cuda_ffi.Cuda.g_dflash2_qk_norm_rope_dev(s, dlw.q_norm, drafter.blk_q, drafter.meta_dev, step2_rows, nq, hd, DFLASH_ROPE_THETA, eps)?
+                            cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_inp, dlw.k_proj, drafter.blk_k, step2_rows, flags)?
+                            cuda_ffi.Cuda.g_dflash2_qk_norm_rope_dev(s, dlw.k_norm, drafter.blk_k, drafter.meta_dev, step2_rows, nkv, hd, DFLASH_ROPE_THETA, eps)?
+                            cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_inp, dlw.v_proj, drafter.blk_v, step2_rows, flags)?
+
+                            cuda_ffi.Cuda.g_dflash2_block_attn_dev(
+                                s,
+                                drafter.blk_q,
+                                drafter.blk_k,
+                                drafter.blk_v,
+                                drafter.ring_k_ptr(slot, l.to_u32()),
+                                drafter.ring_v_ptr(slot, l.to_u32()),
+                                drafter.meta_dev,
+                                drafter.blk_att,
+                                step2_rows,
+                                nq,
+                                nkv,
+                                hd,
+                                drafter.ring_rows,
+                                cfg.sliding_window,
+                                attn_scale,
+                            )?
+                            cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_att, dlw.o_proj, drafter.blk_o, step2_rows, flags)?
+                            cuda_ffi.Cuda.g_dflash2_dyn_conv(s, drafter.blk_o, drafter.blk_dyn, dlw.attn_conv_base, drafter.blk_h, drafter.blk_h, step2_rows, d, DFLASH_CONV_GROUP, 1u32, step2_rows)?
+
+                            cuda_ffi.Cuda.k_rmsnorm(s, drafter.blk_h, dlw.post_ln, drafter.blk_xn, step2_rows, d, cuda_ffi.DTYPE_BF16, eps, flags)?
+                            cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_xn, dlw.mlp_conv_proj, drafter.blk_dyn, step2_rows, flags)?
+                            cuda_ffi.Cuda.g_dflash2_dyn_conv(s, drafter.blk_xn, drafter.blk_dyn, dlw.mlp_conv_base, cuda_ffi.DevPtr.null(), drafter.blk_inp, step2_rows, d, DFLASH_CONV_GROUP, 0u32, step2_rows)?
+
+                            cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_inp, dlw.gate_proj, drafter.blk_gate, step2_rows, flags)?
+                            cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_inp, dlw.up_proj, drafter.blk_up, step2_rows, flags)?
+                            cuda_ffi.Cuda.g_swiglu_mul(s, drafter.blk_gate, drafter.blk_up, drafter.blk_gate, step2_rows * DFLASH_INTERMEDIATE)?
+                            cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_gate, dlw.down_proj, drafter.blk_o, step2_rows, flags)?
+                            cuda_ffi.Cuda.g_dflash2_dyn_conv(s, drafter.blk_o, drafter.blk_dyn, dlw.mlp_conv_base, drafter.blk_h, drafter.blk_h, step2_rows, d, DFLASH_CONV_GROUP, 1u32, step2_rows)?
+                        }
+                        let masks_ptr2 = drafter.blk_h.offset(8u64 * d.to_u64() * 2u64)
+                        cuda_ffi.Cuda.k_rmsnorm(s, masks_ptr2, drafter.drafter_weights.final_norm, drafter.blk_xn, k2_ext.to_u32(), d, cuda_ffi.DTYPE_BF16, eps, flags)?
+                        cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_xn, drafter.drafter_weights.cand_hidden_proj, drafter.blk_dyn, k2_ext.to_u32(), flags)?
+                        cuda_ffi.Cuda.g_dflash2_selector_walk_dev(
+                            s,
+                            engine.model_weights.head_screen,
+                            drafter.blk_xn,
+                            drafter.blk_dyn,
+                            drafter.drafter_weights.cand_pred_codebook,
+                            drafter.drafter_weights.cand_succ_codebook,
+                            drafter.meta_dev,
+                            engine.arena.head_scratch,
+                            engine.arena.out_tokens_dev,
+                            engine.arena.out_scores_dev,
+                            k2_ext.to_u32(),
+                            sel_rank,
+                            flags,
+                        )?
+                        let gh2 = cuda_ffi.Cuda.graph_end_capture(s)?
+                        let ex2 = cuda_ffi.Cuda.graph_instantiate(gh2)?
+                        cuda_ffi.Cuda.graph_destroy(gh2)?
+                        drafter.graph_exec_step2 = ex2.raw
+                        drafter.graph_k2_step2 = k2_ext.to_u32()
+                    }
+                    cuda_ffi.Cuda.graph_launch(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec_step2 }, s)?
+                } else {
+                    cuda_ffi.Cuda.g_embed_bf16(s, engine.model_weights.embed_tokens, drafter.blk_ids, drafter.blk_h, step2_rows, d, engine.model_config.vocab_size)?
+                    for l in 0u64..drafter.drafter_weights.layers.len() {
+                        let dlw = drafter.drafter_weights.layers[l]
+                        cuda_ffi.Cuda.k_rmsnorm(s, drafter.blk_h, dlw.input_ln, drafter.blk_xn, step2_rows, d, cuda_ffi.DTYPE_BF16, eps, flags)?
+                        cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_xn, dlw.attn_conv_proj, drafter.blk_dyn, step2_rows, flags)?
+                        cuda_ffi.Cuda.g_dflash2_dyn_conv(s, drafter.blk_xn, drafter.blk_dyn, dlw.attn_conv_base, cuda_ffi.DevPtr.null(), drafter.blk_inp, step2_rows, d, DFLASH_CONV_GROUP, 0u32, step2_rows)?
+
+                        cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_inp, dlw.q_proj, drafter.blk_q, step2_rows, flags)?
+                        cuda_ffi.Cuda.g_dflash2_qk_norm_rope(s, dlw.q_norm, drafter.blk_q, step2_rows, nq, hd, start_pos, DFLASH_ROPE_THETA, eps)?
+                        cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_inp, dlw.k_proj, drafter.blk_k, step2_rows, flags)?
+                        cuda_ffi.Cuda.g_dflash2_qk_norm_rope(s, dlw.k_norm, drafter.blk_k, step2_rows, nkv, hd, start_pos, DFLASH_ROPE_THETA, eps)?
+                        cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_inp, dlw.v_proj, drafter.blk_v, step2_rows, flags)?
+
+                        cuda_ffi.Cuda.g_dflash2_block_attn(
+                            s,
+                            drafter.blk_q,
+                            drafter.blk_k,
+                            drafter.blk_v,
+                            drafter.ring_k_ptr(slot, l.to_u32()),
+                            drafter.ring_v_ptr(slot, l.to_u32()),
+                            drafter.blk_att,
+                            step2_rows,
+                            nq,
+                            nkv,
+                            hd,
+                            r_begin,
+                            r_end,
+                            drafter.ring_rows,
+                            cfg.sliding_window,
+                            attn_scale,
+                        )?
+                        cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_att, dlw.o_proj, drafter.blk_o, step2_rows, flags)?
+                        cuda_ffi.Cuda.g_dflash2_dyn_conv(s, drafter.blk_o, drafter.blk_dyn, dlw.attn_conv_base, drafter.blk_h, drafter.blk_h, step2_rows, d, DFLASH_CONV_GROUP, 1u32, step2_rows)?
+
+                        cuda_ffi.Cuda.k_rmsnorm(s, drafter.blk_h, dlw.post_ln, drafter.blk_xn, step2_rows, d, cuda_ffi.DTYPE_BF16, eps, flags)?
+                        cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_xn, dlw.mlp_conv_proj, drafter.blk_dyn, step2_rows, flags)?
+                        cuda_ffi.Cuda.g_dflash2_dyn_conv(s, drafter.blk_xn, drafter.blk_dyn, dlw.mlp_conv_base, cuda_ffi.DevPtr.null(), drafter.blk_inp, step2_rows, d, DFLASH_CONV_GROUP, 0u32, step2_rows)?
+
+                        cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_inp, dlw.gate_proj, drafter.blk_gate, step2_rows, flags)?
+                        cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_inp, dlw.up_proj, drafter.blk_up, step2_rows, flags)?
+                        cuda_ffi.Cuda.g_swiglu_mul(s, drafter.blk_gate, drafter.blk_up, drafter.blk_gate, step2_rows * DFLASH_INTERMEDIATE)?
+                        cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_gate, dlw.down_proj, drafter.blk_o, step2_rows, flags)?
+                        cuda_ffi.Cuda.g_dflash2_dyn_conv(s, drafter.blk_o, drafter.blk_dyn, dlw.mlp_conv_base, drafter.blk_h, drafter.blk_h, step2_rows, d, DFLASH_CONV_GROUP, 1u32, step2_rows)?
+                    }
+                    let masks_ptr2 = drafter.blk_h.offset(8u64 * d.to_u64() * 2u64)
+                    cuda_ffi.Cuda.k_rmsnorm(s, masks_ptr2, drafter.drafter_weights.final_norm, drafter.blk_xn, k2_ext.to_u32(), d, cuda_ffi.DTYPE_BF16, eps, flags)?
+                    if sel_rank > 0u32 && sel_rank <= 256u32 && drafter.drafter_weights.cand_hidden_proj.codes != 0u64 {
+                        cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.blk_xn, drafter.drafter_weights.cand_hidden_proj, drafter.blk_dyn, k2_ext.to_u32(), flags)?
+                        cuda_ffi.Cuda.g_dflash2_selector_walk(
+                            s,
+                            engine.model_weights.head_screen,
+                            drafter.blk_xn,
+                            drafter.blk_dyn,
+                            drafter.drafter_weights.cand_pred_codebook,
+                            drafter.drafter_weights.cand_succ_codebook,
+                            engine.arena.head_scratch,
+                            engine.arena.out_tokens_dev,
+                            engine.arena.out_scores_dev,
+                            d7_anchor,
+                            k2_ext.to_u32(),
+                            sel_rank,
+                            flags,
+                        )?
+                    } else {
+                        cuda_ffi.Cuda.k_head_screen_and_rescore(
+                            s,
+                            engine.model_weights.head_screen,
+                            drafter.blk_xn,
+                            engine.arena.out_tokens_dev,
+                            engine.arena.out_scores_dev,
+                            cuda_ffi.DevPtr.null(),
+                            engine.arena.head_scratch,
+                            k2_ext.to_u32(),
+                            flags,
+                        )?
+                    }
+                }
+                let byte_len2 = k2_ext * 4u64
+                cuda_ffi.Cuda.memcpy_dtoh_async(mut engine.host_out_scratch[0u64..byte_len2], engine.arena.out_tokens_dev, s)?
+                cuda_ffi.Cuda.memcpy_dtoh_async(mut drafter.scores_host[0u64..byte_len2], engine.arena.out_scores_dev, s)?
+                cuda_ffi.Cuda.stream_sync(s)?
+            } catch {
+                e => fail from_cuda(move e)
+            }
+            for i in 0u64..k2_ext {
+                let base = i * 4u64
+                let tok = engine.host_out_scratch[base].to_u32()
+                    | (engine.host_out_scratch[base + 1u64].to_u32() << 8u32)
+                    | (engine.host_out_scratch[base + 2u64].to_u32() << 16u32)
+                    | (engine.host_out_scratch[base + 3u64].to_u32() << 24u32)
+                let sc_bits = drafter.scores_host[base].to_u32()
+                    | (drafter.scores_host[base + 1u64].to_u32() << 8u32)
+                    | (drafter.scores_host[base + 2u64].to_u32() << 16u32)
+                    | (drafter.scores_host[base + 3u64].to_u32() << 24u32)
+                let sc = std.f32.from_bits(sc_bits)
+                let clamped_sc = if sc >= 0.01f32 && sc <= 0.999f32 { sc } else { 0.72f32 - (i.to_f32() * 0.05f32) }
+                draft_out[7u64 + i] = tok
+                conf_out[7u64 + i] = clamped_sc
+            }
+            return (7u64 + k2_ext).to_u32()
+        }
+    }
     k2.to_u32()
 }
 
 /// Batched multi-slot absorb of newly committed decode taps from `engine.arena.dflash_taps`
 /// into all active slots' DFlash2 K/V rings in ONE single GPU pass!
-priv fn Dflash2Drafter.absorb_pending_taps_batch(
+pub fn Dflash2Drafter.absorb_pending_taps_batch(
     mut drafter: Dflash2Drafter,
     mut engine: Qwen4Engine,
     slot_ids: [u32],
@@ -645,7 +875,12 @@ priv fn Dflash2Drafter.absorb_pending_taps_batch(
     let n_slots = slot_ids.len()
     if n_slots == 0u64 { return }
 
-    // 1. Any slot whose pending taps came from prefill (happens once on round 0) uses prefill absorb.
+    // 1. Batched prefill-tap absorb (for batched distinct prefills where all N slots' prompt taps
+    //    live at disjoint offsets inside `engine.arena.dflash_prefill_taps`!).
+    let pf_count_slots: u64 = 0u64
+    let pf_max_row_end: u32 = 0u32
+    let pf_disjoint: bool = true
+    let pf_prev_end: u32 = 0u32
     let max_row_end: u32 = 0u32
     let any_decode_taps: bool = false
     for i in 0u64..n_slots {
@@ -654,11 +889,116 @@ priv fn Dflash2Drafter.absorb_pending_taps_batch(
         let cnt = engine.tap_pending_count[si]
         if cnt == 0u32 { continue }
         if engine.tap_pending_from_prefill[si] {
-            drafter.absorb_pending_taps(mut engine, slot)?
+            let roff = engine.tap_pending_row_off[si]
+            if pf_count_slots > 0u64 && roff < pf_prev_end { pf_disjoint = false }
+            let end_r = roff + cnt
+            if end_r > pf_max_row_end { pf_max_row_end = end_r }
+            pf_prev_end = end_r
+            pf_count_slots += 1u64
         } else {
             let end_r = engine.tap_pending_row_off[si] + cnt
             if end_r > max_row_end { max_row_end = end_r }
             any_decode_taps = true
+        }
+    }
+
+    if pf_count_slots >= 2u64 && pf_disjoint && pf_max_row_end > 0u32 && pf_max_row_end <= engine.arena.dflash_prefill_cap {
+        let s = engine.stream
+        let cfg = drafter.drafter_weights.config
+        let d = cfg.hidden_size
+        let nkv = cfg.num_key_value_heads
+        let hd = cfg.head_dim
+        let kv_w = nkv * hd
+        let eps = cfg.rms_norm_eps
+        let flags: u32 = (if engine.config.enable_pdl { cuda_ffi.FLAG_PDL } else { 0u32 }) | cuda_ffi.FLAG_EVICT_FIRST
+        let nlayers = cfg.num_hidden_layers
+        let row_bytes = d.to_u64() * 2u64
+        let win = if cfg.sliding_window > 1u32 { cfg.sliding_window - 1u32 } else { 1u32 }
+        let pt0 = engine.dflash_prefill_tap_ptr(0u32)?
+        let pt1 = engine.dflash_prefill_tap_ptr(1u32)?
+        let pt2 = engine.dflash_prefill_tap_ptr(2u32)?
+        let pt3 = engine.dflash_prefill_tap_ptr(3u32)?
+        let pt4 = engine.dflash_prefill_tap_ptr(4u32)?
+
+        // Build per-row `(pos, slot)` arrays across `[0..pf_max_row_end)` and absorb in 256-row Tensor Core slabs!
+        let tot_u64 = pf_max_row_end.to_u64()
+        let pf_pos: Vec<u32> = Vec.filled(tot_u64, 0xFFFF_FFFFu32)
+        let pf_slot: Vec<u32> = Vec.filled(tot_u64, 0u32)
+        for i in 0u64..n_slots {
+            let slot = slot_ids[i]
+            let si = slot.to_u64()
+            let cnt = engine.tap_pending_count[si]
+            if cnt == 0u32 || !engine.tap_pending_from_prefill[si] { continue }
+            let rsi = (slot % drafter.ring_slots).to_u64()
+            let base_pos = engine.tap_pending_pos[si]
+            let roff = engine.tap_pending_row_off[si]
+            if base_pos == 0u32 || base_pos < drafter.ring_end[rsi] {
+                drafter.ring_begin[rsi] = base_pos
+                drafter.ring_end[rsi] = base_pos
+            }
+            for r in 0u32..cnt {
+                let gr = (roff + r).to_u64()
+                pf_pos[gr] = base_pos + r
+                pf_slot[gr] = slot
+            }
+            let new_end = base_pos + cnt
+            drafter.ring_end[rsi] = new_end
+            let min_begin = if new_end > win { new_end - win } else { 0u32 }
+            if drafter.ring_begin[rsi] < min_begin { drafter.ring_begin[rsi] = min_begin }
+            engine.tap_pending_count[si] = 0u32
+        }
+
+        let cap = drafter.batch_pos_host.len()
+        let slab_lim = if drafter.max_blk_rows < DFLASH_ABSORB_SLAB { drafter.max_blk_rows } else { DFLASH_ABSORB_SLAB }
+        let r0: u32 = 0u32
+        while r0 < pf_max_row_end {
+            let rm = if pf_max_row_end - r0 < slab_lim { pf_max_row_end - r0 } else { slab_lim }
+            for j in 0u32..rm {
+                let gr = (r0 + j).to_u64()
+                pack_u32_le(mut drafter.batch_pos_host.items.slice_mut(0u64, cap), j.to_u64(), pf_pos[gr])
+                pack_u32_le(mut drafter.batch_rslot_host.items.slice_mut(0u64, cap), j.to_u64(), pf_slot[gr])
+            }
+            let rm_bytes = rm.to_u64() * 4u64
+            let off_b = r0.to_u64() * row_bytes
+            try {
+                cuda_ffi.Cuda.memcpy_htod_async(drafter.batch_pos_dev, drafter.batch_pos_host.view_of()[0u64..rm_bytes], s)?
+                cuda_ffi.Cuda.memcpy_htod_async(drafter.batch_rslot_dev, drafter.batch_rslot_host.view_of()[0u64..rm_bytes], s)?
+                cuda_ffi.Cuda.g_dflash2_concat_taps(s, pt0.offset(off_b), pt1.offset(off_b), pt2.offset(off_b), pt3.offset(off_b), pt4.offset(off_b), drafter.taps_cat, rm, d)?
+                cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.taps_cat, drafter.drafter_weights.fc_w, drafter.absorb_h, rm, flags)?
+                cuda_ffi.Cuda.k_rmsnorm(s, drafter.absorb_h, drafter.drafter_weights.hidden_norm, drafter.absorb_h, rm, d, cuda_ffi.DTYPE_BF16, eps, flags)?
+                for l in 0u64..drafter.drafter_weights.layers.len() {
+                    let dlw = drafter.drafter_weights.layers[l]
+                    cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.absorb_h, dlw.k_proj, drafter.absorb_k, rm, flags)?
+                    cuda_ffi.Cuda.g_dflash2_qk_norm_rope_batched(s, dlw.k_norm, drafter.absorb_k, drafter.batch_pos_dev, rm, nkv, hd, DFLASH_ROPE_THETA, eps)?
+                    cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.absorb_h, dlw.v_proj, drafter.absorb_v, rm, flags)?
+                    cuda_ffi.Cuda.g_dflash2_ring_scatter_batched(
+                        s,
+                        drafter.absorb_k,
+                        drafter.absorb_v,
+                        drafter.ring_k_base,
+                        drafter.ring_v_base,
+                        drafter.batch_rslot_dev,
+                        drafter.batch_pos_dev,
+                        rm,
+                        kv_w,
+                        drafter.ring_slots,
+                        nlayers,
+                        l.to_u32(),
+                        drafter.ring_rows,
+                    )?
+                }
+            } catch {
+                e => fail from_cuda(move e)
+            }
+            r0 += rm
+        }
+    } else if pf_count_slots > 0u64 {
+        for i in 0u64..n_slots {
+            let slot = slot_ids[i]
+            let si = slot.to_u64()
+            if engine.tap_pending_count[si] > 0u32 && engine.tap_pending_from_prefill[si] {
+                drafter.absorb_pending_taps(mut engine, slot)?
+            }
         }
     }
     if !any_decode_taps || max_row_end == 0u32 { return }
@@ -971,6 +1311,9 @@ pub fn Dflash2Drafter.draft_mtp(
 pub fn Dflash2Drafter.free_all(move drafter: Dflash2Drafter) -> () needs { cuda_ffi.Cuda } fails { Error } {
     if drafter.graph_exec != 0u64 {
         try { cuda_ffi.Cuda.graph_exec_destroy(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec })? } catch { e => fail from_cuda(move e) }
+    }
+    if drafter.graph_exec_step2 != 0u64 {
+        try { cuda_ffi.Cuda.graph_exec_destroy(cuda_ffi.GraphExecHandle { raw: drafter.graph_exec_step2 })? } catch { e => fail from_cuda(move e) }
     }
     if drafter.ring_k_base.raw != 0u64 {
         try { cuda_ffi.Cuda.mem_free(drafter.ring_k_base)? } catch { e => fail from_cuda(move e) }

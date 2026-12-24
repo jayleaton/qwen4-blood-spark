@@ -94,11 +94,56 @@ priv layer LiveTargetAndDrafter(
 ): spec.TargetModel, spec.DrafterModel needs { cuda_ffi.Cuda, std.sys.Stdio } {
     fn prefill_chunk(slot_id: u32, tokens: [u32], kv_offset: u64) -> u32 fails { spec.Error } {
         let res = std.sync.Shared.with_mutex<EngineBundle, Result<u32, model.Error>>(bundle, |mut b: EngineBundle| -> Result<u32, model.Error> {
+            // Protect any other slot's unabsorbed prefill taps before `prefill_range` overwrites `dflash_prefill_taps`
+            let owner = b.engine.prefill_taps_owner
+            if owner != slot_id && owner.to_u64() < b.engine.tap_pending_count.len() {
+                let oi = owner.to_u64()
+                if b.engine.tap_pending_from_prefill[oi] && b.engine.tap_pending_count[oi] > 0u32 {
+                    let ab = try b.drafter.absorb_pending_taps(mut b.engine, owner)
+                    match ab {
+                        .Ok(_) => {},
+                        .Err(e) => return Result.Err(move e),
+                    }
+                }
+            }
             try b.engine.prefill_range(slot_id, tokens, kv_offset)
         })
         match res {
             .Ok(v) => v,
             .Err(e) => fail log_and_map_model_err("prefill_chunk", e),
+        }
+    }
+
+    fn prefill_batch_slots(
+        slot_ids: [u32],
+        tok_offsets: [u64],
+        tok_counts: [u32],
+        tokens: [u32],
+        mut first_tokens_out: [u32],
+    ) -> () fails { spec.Error } {
+        let n_out = slot_ids.len()
+        if n_out == 0u64 { return }
+        let res = std.sync.Shared.with_mutex<EngineBundle, Result<Vec<u32>, model.Error>>(bundle, |mut b: EngineBundle| -> Result<Vec<u32>, model.Error> {
+            let tmp: Vec<u32> = Vec.filled(n_out, 0u32)
+            let r = try b.engine.prefill_batch_slots(slot_ids, tok_offsets, tok_counts, tokens, mut tmp.items.slice_mut(0u64, n_out))
+            match r {
+                .Ok(_) => {
+                    // Immediately absorb all N slots' disjoint prefill taps into their DFlash2 K/V rings
+                    // so subsequent prefill batches can never overwrite unabsorbed taps!
+                    let ab = try b.drafter.absorb_pending_taps_batch(mut b.engine, slot_ids)
+                    match ab {
+                        .Ok(_) => Result.Ok(move tmp),
+                        .Err(e) => Result.Err(move e),
+                    }
+                }
+                .Err(e) => Result.Err(move e),
+            }
+        })
+        match res {
+            .Ok(tmp) => {
+                for i in 0u64..n_out { first_tokens_out[i] = tmp[i] }
+            }
+            .Err(e) => fail log_and_map_model_err("prefill_batch_slots", e),
         }
     }
 
@@ -836,7 +881,8 @@ priv fn run_serve_batched(
                     burst_start_ns = std.perf.now_ns()
                 }
                 let elapsed_ns: u64 = std.perf.now_ns() - burst_start_ns
-                if elapsed_ns < 3_000_000u64 && (reading_n > 0u64 || elapsed_ns < 1_500_000u64) {
+                let max_wait_ns: u64 = if reading_n > 0u64 || ready_gen_n >= 2u64 { 12_000_000u64 } else { 1_500_000u64 }
+                if elapsed_ns < max_wait_ns {
                     poll_fds = []
                     poll_fds.push(listen_fd)
                     for i in 0u64..conns.len() {

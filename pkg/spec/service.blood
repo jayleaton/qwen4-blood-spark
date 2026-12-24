@@ -52,6 +52,13 @@ pub struct SamplingParams {
 /// Matches CONTRACTS.md ReplaySSM + multi-row verify protocol.
 pub service TargetModel {
     fn prefill_chunk(slot_id: u32, tokens: [u32], kv_offset: u64) -> u32 fails { Error }
+    fn prefill_batch_slots(
+        slot_ids: [u32],
+        tok_offsets: [u64],
+        tok_counts: [u32],
+        tokens: [u32],
+        mut first_tokens_out: [u32],
+    ) -> () fails { Error }
     fn verify_batch(
         slot_ids: [u32],
         kv_offsets: [u64],

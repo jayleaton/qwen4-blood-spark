@@ -32,6 +32,18 @@ priv layer MockServerTarget(think_close_slot: u32, im_end_slot: u32): spec.Targe
         258u32
     }
 
+    fn prefill_batch_slots(
+        slot_ids: [u32],
+        _tok_offsets: [u64],
+        _tok_counts: [u32],
+        _tokens: [u32],
+        mut first_tokens_out: [u32],
+    ) -> () fails { spec.Error } {
+        for i in 0u64..slot_ids.len() {
+            first_tokens_out[i] = 258u32
+        }
+    }
+
     fn verify_batch(
         _slot_ids: [u32],
         _kv_offsets: [u64],

@@ -4,9 +4,9 @@
 namespace spec
 
 pub const VL3_NUM_BINS: u64 = 16u64
-pub const VL3_MAX_DRAFTS: u64 = 7u64
+pub const VL3_MAX_DRAFTS: u64 = 14u64
 pub const VL3_LONE_WARMUP_ROUNDS: u64 = 6u64
-pub const VL3_NARROW_MARGIN_TOK: f64 = 0.03
+pub const VL3_NARROW_MARGIN_TOK: f64 = 0.12
 
 /// Online 16-bin confidence -> acceptance probability calibrator (EMA per bin).
 pub struct Vl3Calibrator {
@@ -107,11 +107,11 @@ pub fn choose_drafts(
     let full_ms: f64 = draft_ms + verify_ms_by_rows[full_rows - 1u64]
     let full_rate: f64 = (1.0 + full_exp) / full_ms
 
-    // Wave 8 discrete width ladder {1, 3, 5, 7}: only narrow when net gain exceeds VL3_NARROW_MARGIN_TOK
-    let choices: [u64; 4] = [1u64, 3u64, 5u64, 7u64]
+    // Wave 8 discrete width ladder {1, 3, 5, 7, 10, 14}: only narrow when net gain exceeds VL3_NARROW_MARGIN_TOK
+    let choices: [u64; 6] = [1u64, 3u64, 5u64, 7u64, 10u64, 14u64]
     let best_k: u64 = cap
     let best_gain: f64 = VL3_NARROW_MARGIN_TOK
-    for ci in 0u64..4u64 {
+    for ci in 0u64..6u64 {
         let k: u64 = choices[ci]
         if k < max_pos {
             let ms_k: f64 = draft_ms + verify_ms_by_rows[k]
