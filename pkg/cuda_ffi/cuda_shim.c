@@ -603,13 +603,40 @@ static uint32_t hc_glue_max_m(void) {
     return (uint32_t)cached;
 }
 
-static inline uint32_t ssm_bf16_flag(void) {
+// Phase 10 GDN SSM format mode: 0 = FP32, 1 = FP16 (1u << 18), 2 = BF16 (1u << 19).
+static inline int ssm_fmt_mode(void) {
     static int cached = -1;
     if (__builtin_expect(cached < 0, 0)) {
-        const char *e = getenv("Q4_SSM_BF16");
-        cached = (e && e[0] == '0') ? 0 : 1;
+        const char *e = getenv("Q4_SSM_FMT");
+        if (e && e[0]) {
+            if (strcmp(e, "fp16") == 0 || strcmp(e, "f16") == 0 || strcmp(e, "16") == 0) cached = 1;
+            else if (strcmp(e, "bf16") == 0) cached = 2;
+            else cached = 0;
+        } else {
+            const char *b = getenv("Q4_SSM_BF16");
+            if (b && b[0] == '0') cached = 0;
+            else if (b && b[0] == '1') cached = 2;
+            else cached = 1; // Default FP16 (1u << 18); A/B verified vs BF16 & FP32
+        }
     }
-    return cached ? 256u : 0u;
+    return cached;
+}
+
+static inline uint32_t ssm_bf16_flag(void) {
+    int mode = ssm_fmt_mode();
+    if (mode == 1) return (1u << 18); // Q4_FLAG_GDN_SSM_FP16
+    if (mode == 2) return (1u << 19); // Q4_FLAG_GDN_SSM_BF16
+    return 0u;
+}
+
+static inline int gdn_replay_native_enabled(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_GDN_REPLAY_NATIVE");
+        if (e && e[0]) cached = (e[0] == '0') ? 0 : 1;
+        else cached = (ssm_fmt_mode() == 0) ? 1 : 0;
+    }
+    return cached;
 }
 
 static inline int hc_native_enabled(void) {
@@ -1716,7 +1743,7 @@ int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weight
 
     // 1b. Medium/High-M batched verify (M = 64..256): BM=64/BN=64/SK=8 0-ULP FP16-TC HC Down+Act
     //     (4x fewer W_down reads & L2-shared H reads, 0-ULP bit-exact with M=1, sharing rinv directly with hc_gated_up_tc_det!).
-    if (m >= 64u && m <= 256u && !g_in_graph_capture && w->down.k == 8192u && w->hc_lowrank == 256u &&
+    if (m >= 64u && m <= 256u && !g_in_graph_capture && hc_up_tc_enabled() && w->down.k == 8192u && w->hc_lowrank == 256u &&
         g_glue.hc_down_act_prefill_tc && g_glue.hc_gated_up_prefill_tc) {
         const uint64_t rinv_bytes = ((uint64_t)m * 4u * 4u + 255u) & ~255ull;
         const uint64_t sp_bytes = (uint64_t)m * 8u * (uint64_t)w->down.n * 4u + 256u;
@@ -2529,35 +2556,22 @@ int32_t q4_cuda_g_f16_matvec_bf16(uint64_t stream, uint64_t x_bf16, uint64_t w_f
 }
 
 int32_t q4_cuda_g_gdn_decode_sigmoid(uint64_t stream, uint64_t qkv, uint64_t z, uint64_t a_proj, uint64_t b_proj, uint64_t conv_w, uint64_t a_log, uint64_t dt_bias, uint64_t norm_w, uint64_t conv_state, uint64_t ssm_state, uint64_t ssm_commit, uint64_t y_out, uint32_t m, uint32_t commit_len, float eps, uint32_t flags) {
-    const uint32_t bf16_flag = ssm_bf16_flag();
-    const uint32_t gflags = flags | bf16_flag;
+    const uint32_t ssm_flag = ssm_bf16_flag();
+    const uint32_t gflags = flags | ssm_flag;
 
-    // 1. Lane 2 Phase 9 native Qwen4 sigmoid WY prefill (Q4_FLAG_GDN_SIGMOID_GATE = 1u << 17, FP32 ssm_state):
-    //    C=64 FP16 MMA + race-free k_gdn_wy_conv_shift for any T >= 1 (2.63 ms @ T=2048 / 10.57 ms @ T=8192).
-    //    When Q4_SSM_BF16=1, unpack/pack the 1-slot SSM buffer (~0.02 ms/layer) around native WY so prefill
-    //    ALWAYS runs at 10.6 ms instead of falling back to slow scalar WY (~186 ms)!
-    if (m >= 64u && !(gflags & 16u) && gdn_wy_enabled() && gdn_native_enabled() && g_kern.gdn_wy_prefill &&
-        (bf16_flag == 0u || (g_glue.ssm_bf16_to_f32 && g_glue.ssm_f32_to_bf16))) {
-        const uint32_t slab = 4096u;
+    // 1. Lane 2 Phase 10 native Qwen4 sigmoid C=32 1-wave WY prefill with native FP16/BF16/FP32 SSM:
+    //    (T=8192 fits in 98 MiB workspace -> single slab, zero SSM unpack/pack, 3.70-3.90 ms/L!)
+    if (m >= 64u && !(gflags & 16u) && gdn_wy_enabled() && gdn_native_enabled() && g_kern.gdn_wy_prefill) {
+        const uint32_t slab = 8192u;
         const uint32_t ws_t = (m < slab) ? m : slab;
-        const uint64_t nchunks = ((uint64_t)ws_t + 63u) / 64u;
+        const uint64_t nchunks = ((uint64_t)ws_t + 31u) / 32u;
         const uint64_t wy_need = ((((uint64_t)ws_t * 16u * 128u * 2u + 255ull) & ~255ull) * 2ull)
-                               + (((nchunks * 32u * 64u * 64u * 2u + 255ull) & ~255ull) * 2ull)
+                               + (((nchunks * 32u * 32u * 32u * 2u + 255ull) & ~255ull) * 2ull)
                                + ((((uint64_t)ws_t * 32u * 4u + 255ull) & ~255ull) * 2ull);
-        const int32_t ssm_elems = 32 * 128 * 128; // 524,288 elems = 2 MiB FP32 / 1 MiB BF16
-        const uint64_t ssm_f32_bytes = (bf16_flag != 0u) ? ((uint64_t)ssm_elems * 4u) : 0ull;
-        uint64_t ws = ensure_prefill_ws(wy_need + ssm_f32_bytes);
+        uint64_t ws = ensure_prefill_ws(wy_need);
         if (ws != 0) {
             uint64_t t0 = prof_begin(stream);
-            uint64_t wy_ssm = ssm_state;
-            if (bf16_flag != 0u) {
-                wy_ssm = ws + wy_need;
-                int32_t crc = g_glue.ssm_bf16_to_f32(
-                    (const void *)(uintptr_t)ssm_state, (void *)(uintptr_t)wy_ssm, ssm_elems, (void *)(uintptr_t)stream
-                );
-                if (crc != 0) { prof_end(PROF_GDN, t0, stream, m); return crc; }
-            }
-            const uint32_t wy_flags = (flags & ~1u) | (1u << 17);
+            const uint32_t wy_flags = (flags & ~1u) | (1u << 17) | ssm_flag;
             for (uint32_t r0 = 0; r0 < m; r0 += slab) {
                 uint32_t rm = (m - r0 < slab) ? (m - r0) : slab;
                 int32_t rc = q4_cuda_k_gdn_wy_prefill(
@@ -2567,24 +2581,18 @@ int32_t q4_cuda_g_gdn_decode_sigmoid(uint64_t stream, uint64_t qkv, uint64_t z, 
                     a_proj + (uint64_t)r0 * 32u * 2u,
                     b_proj + (uint64_t)r0 * 32u * 2u,
                     conv_w, a_log, dt_bias, norm_w, 0,
-                    conv_state, wy_ssm,
+                    conv_state, ssm_state,
                     y_out + (uint64_t)r0 * 4096u * 2u,
                     0, 0, ws, rm, eps, wy_flags
                 );
                 if (rc != 0) { prof_end(PROF_GDN, t0, stream, m); return rc; }
-            }
-            if (bf16_flag != 0u) {
-                int32_t crc = g_glue.ssm_f32_to_bf16(
-                    (const void *)(uintptr_t)wy_ssm, (void *)(uintptr_t)ssm_state, ssm_elems, (void *)(uintptr_t)stream
-                );
-                if (crc != 0) { prof_end(PROF_GDN, t0, stream, m); return crc; }
             }
             prof_end(PROF_GDN, t0, stream, m);
             return 0;
         }
     }
 
-    // 2. Fallback glue WY prefill (used only if Q4_GDN_NATIVE=0 or Q4_SSM_BF16=1)
+    // 2. Fallback glue WY prefill (used only if Q4_GDN_NATIVE=0)
     if (m >= 64u && !(gflags & 16u) && gdn_wy_enabled() && g_glue.gdn_wy_prefill_sigmoid) {
         const uint32_t slab = 4096u;
         const uint32_t ws_t = (m < slab) ? m : slab;
@@ -2619,13 +2627,23 @@ int32_t q4_cuda_g_gdn_decode_sigmoid(uint64_t stream, uint64_t qkv, uint64_t z, 
         }
     }
 
-    // 3. Lane 2 Phase 9 native M=1..16 non-replay GDN decode (interleaved 96-CTA M=1 = 0.703 ms/30L, PDL-safe conv shift!)
-    //    NOTE: Q4_FLAG_REPLAY_SSM (16u) with commit_len=0 stays on g_glue so conv_state is preserved untouched for deferred replay.
-    if (m <= 16u && !(gflags & 16u) && bf16_flag == 0u && gdn_native_enabled() && g_kern.gdn_decode_step) {
+    // 3. Lane 2 Phase 10 native M=1..16 GDN decode & strictly non-mutating ReplaySSM (FP16/BF16/FP32 SSM):
+    //    - M=1 non-replay: 96-CTA interleaved k_gdn_decode_ssm_m1 + PDL-chained k_gdn_rmsnorm_gate (2 launches/L).
+    //    - Q4_FLAG_REPLAY_SSM (16u): conv_state untouched; when ssm_commit==0 (deferred replay), pass
+    //      ssm_commit=ssm_state with commit_len=0 so neither ssm_commit nor ssm_state is written!
+    if (m <= 16u && gdn_native_enabled() && g_kern.gdn_decode_step &&
+        (!(gflags & 16u) || gdn_replay_native_enabled())) {
+        uint64_t eff_commit = ssm_commit;
+        uint32_t eff_clen = commit_len;
+        if ((gflags & 16u) && eff_commit == 0) {
+            eff_commit = ssm_state;
+            eff_clen = 0u;
+        }
         uint64_t t0 = prof_begin(stream);
         int32_t rc = q4_cuda_k_gdn_decode_step(
             stream, qkv, z, a_proj, b_proj, conv_w, a_log, dt_bias, norm_w,
-            conv_state, ssm_state, ssm_commit, y_out, m, commit_len, eps, flags | (1u << 17)
+            conv_state, ssm_state, eff_commit, y_out, m, eff_clen, eps,
+            flags | (1u << 17) | ssm_flag
         );
         prof_end(PROF_GDN, t0, stream, m);
         return rc;
@@ -3217,16 +3235,48 @@ static inline int prefill_dense_exact_mode(void) {
 static inline int use_exact_prefill_linear(const q4_exl3_mat_t *w) {
     int mode = prefill_dense_exact_mode();
     if (mode <= 0) return 0;
-    if (mode == 1) return 1;
-    // Default mode 6: keep GDN out_proj & FA2 o_proj (4096->2048) exact EXL3 to avoid E4M3 outlier clipping
+    if (mode == 1 || mode == 8) return 1;
+    // Modes 6/7: keep GDN out_proj & FA2 o_proj (4096->2048) exact EXL3 to avoid E4M3 outlier clipping
     // on gated attention/GDN outputs (clears 16,384-row prefill KL <= 0.021930 at minimal prefill cost).
-    if (mode == 6) return (w->k == 4096u && w->n == 2048u);
+    if (mode == 6 || mode == 7) return (w->k == 4096u && w->n == 2048u);
     if (mode == 5) return (w->n <= 2048u || w->k <= 512u);
     return 0;
 }
 
-// Fast MXFP8 prefill linear projection for M >= 64 (exact EXL3-6b FP16 TC for out_proj/o_proj, fallback decode slabs for M < 64)
+static int32_t call_p10_dense_prefill(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_bf16, uint32_t m, uint32_t flags) {
+    k_exl3_dense_desc_t d;
+    memset(&d, 0, sizeof(d));
+    d.x = (const void *)(uintptr_t)x_bf16;
+    d.trellis = (const void *)(uintptr_t)w->trellis;
+    d.suh = (const void *)(uintptr_t)w->suh;
+    d.svh = (const void *)(uintptr_t)w->svh;
+    d.y = (void *)(uintptr_t)y_bf16;
+    d.m = (int32_t)m;
+    d.n = (int32_t)w->n;
+    d.k = (int32_t)w->k;
+    d.k2 = (int32_t)(w->bpw * 2u);
+    d.codebook = 2; // Q4_CB_MUL1
+    d.x_dtype = 1;  // BF16
+    d.y_dtype = 1;  // BF16
+    d.sk = 1;
+    d.flags = (flags & ~1u) | 4u; // Q4_FLAG_FUSED_ROT_IN
+    uint64_t t0 = prof_begin(stream);
+    int32_t rc = g_kern.exl3_dense_decode(&d, (void *)(uintptr_t)stream);
+    prof_end(PROF_EXL3_PREFILL, t0, stream, m);
+    return rc;
+}
+
+// Fast prefill linear projection:
+// - Mode 8 (Phase 10 native): exact FP16-TC EXL3 prefill (`k_exl3_dense_prefill_fp16`) for all M > 256 shapes (cos=1.000000).
+// - Mode 7 (Phase 10 hybrid): native FP16-TC EXL3 on 4096->2048 (M > 256), MXFP8 elsewhere.
+// - Mode 6 (Sprint 4 baseline): glue FP16-TC `exl3_prefill_tc_k12` on 4096->2048, MXFP8 elsewhere.
 int32_t q4_cuda_k_exl3_prefill_linear(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_bf16, uint64_t mxfp8_ws, uint64_t mxfp8_ws_bytes, uint64_t split_z, uint64_t counters, uint32_t m, uint32_t flags) {
+    const int mode = prefill_dense_exact_mode();
+    if (m > 256u && (mode == 8 || (mode == 7 && use_exact_prefill_linear(w))) &&
+        g_kern.exl3_dense_decode && (w->bpw == 4u || w->bpw == 6u || w->bpw == 8u) &&
+        (w->n & 127u) == 0u && (w->k & 127u) == 0u) {
+        return call_p10_dense_prefill(stream, w, x_bf16, y_bf16, m, flags);
+    }
     if (m >= 64u && use_exact_prefill_linear(w) && w->bpw == 6u && (w->n & 127u) == 0u && (w->k & 127u) == 0u && g_glue.exl3_prefill_tc_k12) {
         uint64_t xh_bytes = ((uint64_t)m * (uint64_t)w->k * 2u + 255u) & ~255ull;
         uint64_t ws_xh = (xh_bytes <= mxfp8_ws_bytes) ? mxfp8_ws : ensure_prefill_ws(xh_bytes);

@@ -30,7 +30,9 @@
 #define Q4G_FLAG_EVICT      2u
 #define Q4G_FLAG_REPLAY_SSM 16u
 #define Q4G_FLAG_CAUSAL     128u
-#define Q4G_FLAG_SSM_BF16   256u
+#define Q4G_FLAG_SSM_BF16     256u
+#define Q4G_FLAG_SSM_FP16     (1u << 18)
+#define Q4G_FLAG_SSM_BF16_P10 (1u << 19)
 
 namespace q4g {
 
@@ -129,7 +131,14 @@ __device__ __forceinline__ void st_cs_u2(uint2* ptr, uint2 v) {
 }
 
 __device__ __forceinline__ void load_ssm_row4(const float* ssm_state, size_t elem_off, uint32_t flags, uint64_t pol, float out[4]) {
-    if (flags & Q4G_FLAG_SSM_BF16) {
+    if (flags & Q4G_FLAG_SSM_FP16) {
+        const half* hp = reinterpret_cast<const half*>(ssm_state) + elem_off;
+        const uint2 u = (flags & Q4G_FLAG_EVICT) ? ld_v2_evict(hp, pol)
+                                                 : __ldg(reinterpret_cast<const uint2*>(hp));
+        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+        out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+    } else if (flags & (Q4G_FLAG_SSM_BF16 | Q4G_FLAG_SSM_BF16_P10)) {
         const __nv_bfloat16* bp = reinterpret_cast<const __nv_bfloat16*>(ssm_state) + elem_off;
         const uint2 u = (flags & Q4G_FLAG_EVICT) ? ld_v2_evict(bp, pol)
                                                  : __ldg(reinterpret_cast<const uint2*>(bp));
@@ -145,7 +154,17 @@ __device__ __forceinline__ void load_ssm_row4(const float* ssm_state, size_t ele
 }
 
 __device__ __forceinline__ void store_ssm_row4(float* ssm_state, size_t elem_off, uint32_t flags, const float in[4]) {
-    if (flags & Q4G_FLAG_SSM_BF16) {
+    if (flags & Q4G_FLAG_SSM_FP16) {
+        const half2 h0 = __floats2half2_rn(fminf(fmaxf(in[0], -65504.0f), 65504.0f),
+                                           fminf(fmaxf(in[1], -65504.0f), 65504.0f));
+        const half2 h1 = __floats2half2_rn(fminf(fmaxf(in[2], -65504.0f), 65504.0f),
+                                           fminf(fmaxf(in[3], -65504.0f), 65504.0f));
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&h0);
+        u.y = *reinterpret_cast<const uint32_t*>(&h1);
+        half* hp = reinterpret_cast<half*>(ssm_state) + elem_off;
+        st_cs_u2(reinterpret_cast<uint2*>(hp), u);
+    } else if (flags & (Q4G_FLAG_SSM_BF16 | Q4G_FLAG_SSM_BF16_P10)) {
         const __nv_bfloat162 b0 = __floats2bfloat162_rn(in[0], in[1]);
         const __nv_bfloat162 b1 = __floats2bfloat162_rn(in[2], in[3]);
         uint2 u;
@@ -160,7 +179,13 @@ __device__ __forceinline__ void store_ssm_row4(float* ssm_state, size_t elem_off
 }
 
 __device__ __forceinline__ void round_ssm_row4_bf16(uint32_t flags, float s[4]) {
-    if (flags & Q4G_FLAG_SSM_BF16) {
+    if (flags & Q4G_FLAG_SSM_FP16) {
+        const float2 f0 = __half22float2(__floats2half2_rn(fminf(fmaxf(s[0], -65504.0f), 65504.0f),
+                                                           fminf(fmaxf(s[1], -65504.0f), 65504.0f)));
+        const float2 f1 = __half22float2(__floats2half2_rn(fminf(fmaxf(s[2], -65504.0f), 65504.0f),
+                                                           fminf(fmaxf(s[3], -65504.0f), 65504.0f)));
+        s[0] = f0.x; s[1] = f0.y; s[2] = f1.x; s[3] = f1.y;
+    } else if (flags & (Q4G_FLAG_SSM_BF16 | Q4G_FLAG_SSM_BF16_P10)) {
         const float2 f0 = __bfloat1622float2(__floats2bfloat162_rn(s[0], s[1]));
         const float2 f1 = __bfloat1622float2(__floats2bfloat162_rn(s[2], s[3]));
         s[0] = f0.x; s[1] = f0.y; s[2] = f1.x; s[3] = f1.y;
@@ -1696,7 +1721,18 @@ k_gdn_wy_k2_g(const __nv_bfloat16* __restrict__ qkv,
 
     float S_reg[8][4];
     const size_t s_head_base = static_cast<size_t>(hv) * DV * DK;
-    if (flags & Q4G_FLAG_SSM_BF16) {
+    if (flags & Q4G_FLAG_SSM_FP16) {
+        const half* ssm_h = reinterpret_cast<const half*>(ssm_state);
+#pragma unroll
+        for (int k8 = 0; k8 < 8; ++k8) {
+            const int d0 = dv0 + wd * 16 + g;
+            const int c0 = wk * 64 + k8 * 8 + 2 * t;
+            const float2 p0 = __half22float2(*reinterpret_cast<const half2*>(ssm_h + s_head_base + static_cast<size_t>(d0) * DK + c0));
+            const float2 p1 = __half22float2(*reinterpret_cast<const half2*>(ssm_h + s_head_base + static_cast<size_t>(d0 + 8) * DK + c0));
+            S_reg[k8][0] = p0.x; S_reg[k8][1] = p0.y;
+            S_reg[k8][2] = p1.x; S_reg[k8][3] = p1.y;
+        }
+    } else if (flags & (Q4G_FLAG_SSM_BF16 | Q4G_FLAG_SSM_BF16_P10)) {
         const __nv_bfloat16* ssm_b = reinterpret_cast<const __nv_bfloat16*>(ssm_state);
 #pragma unroll
         for (int k8 = 0; k8 < 8; ++k8) {
@@ -1948,7 +1984,18 @@ k_gdn_wy_k2_g(const __nv_bfloat16* __restrict__ qkv,
         __syncthreads();
     }
 
-    if (flags & Q4G_FLAG_SSM_BF16) {
+    if (flags & Q4G_FLAG_SSM_FP16) {
+        half* ssm_h = reinterpret_cast<half*>(ssm_state);
+#pragma unroll
+        for (int k8 = 0; k8 < 8; ++k8) {
+            const int d0 = dv0 + wd * 16 + g;
+            const int c0 = wk * 64 + k8 * 8 + 2 * t;
+            *reinterpret_cast<half2*>(ssm_h + s_head_base + static_cast<size_t>(d0) * DK + c0) =
+                __floats2half2_rn(fminf(fmaxf(S_reg[k8][0], -65504.0f), 65504.0f), fminf(fmaxf(S_reg[k8][1], -65504.0f), 65504.0f));
+            *reinterpret_cast<half2*>(ssm_h + s_head_base + static_cast<size_t>(d0 + 8) * DK + c0) =
+                __floats2half2_rn(fminf(fmaxf(S_reg[k8][2], -65504.0f), 65504.0f), fminf(fmaxf(S_reg[k8][3], -65504.0f), 65504.0f));
+        }
+    } else if (flags & (Q4G_FLAG_SSM_BF16 | Q4G_FLAG_SSM_BF16_P10)) {
         __nv_bfloat16* ssm_b = reinterpret_cast<__nv_bfloat16*>(ssm_state);
 #pragma unroll
         for (int k8 = 0; k8 < 8; ++k8) {
