@@ -516,6 +516,15 @@ typedef struct {
     int32_t (*ssm_f32_to_bf16)(const void *, void *, int32_t, void *);
     int32_t (*exl3_dense_tc_det)(const void *, const void *, const void *, const void *, void *, void *, int32_t, int32_t, int32_t, int32_t, void *);
     int32_t (*hc_down_act_prefill_tc)(const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, float, void *);
+    int32_t (*bf16_to_mxfp8_swz)(const void *, const void *, void *, void *, int32_t, int32_t, void *);
+    int32_t (*bf16_rot_in)(const void *, const void *, void *, int32_t, int32_t, void *);
+    int32_t (*exl3_dequant_mxfp8_swz)(const void *, const void *, void *, void *, int32_t, int32_t, int32_t, void *);
+    int32_t (*exl3_dequant_bf16)(const void *, const void *, void *, int32_t, int32_t, int32_t, void *);
+    int32_t (*f16_to_bf16)(const void *, void *, int64_t, void *);
+    int32_t (*hc_inject_down_mxfp8_prefill)(void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, float, void *);
+    int32_t (*hc_up_mxfp8_prefill)(const void *, const void *, const void *, const void *, const void *, const void *, void *, int32_t, int32_t, void *);
+    int32_t (*dflash2_ring_scatter_dev)(const void *, const void *, void *, void *, const void *, int32_t, int32_t, int32_t, void *);
+    int32_t (*mxfp8_gate_up_swiglu_small_m)(const void *, const void *, const void *, const void *, const void *, void *, int32_t, int32_t, int32_t, uint32_t, void *);
 } q4_glue_t;
 
 static q4_glue_t g_glue;
@@ -1208,6 +1217,190 @@ int32_t q4_cuda_prewarm_mmap(uint64_t ptr, uint64_t len, uint32_t threads, uint6
     return 0;
 }
 
+// Fast multi-threaded C bulk PLE gather directly from mmap into double-buffered pinned host staging + async HtoD
+typedef struct {
+    const uint8_t *mmap_base;
+    uint64_t mmap_len;
+    const uint64_t *shard_file_offsets;
+    const uint64_t *shard_rows;
+    uint64_t n_shards;
+    uint64_t shard0_rows;
+    uint64_t shard_row_bytes;
+    const uint64_t *head_offsets;
+    const uint64_t *head_vocab_sizes;
+    uint64_t n_heads;
+    int64_t m0, m1, m2;
+    uint32_t eos_token_id;
+    uint32_t heads_per_ngram;
+    uint32_t prev2, prev1;
+    const uint32_t *tokens;
+    size_t n_tokens;
+    uint8_t *dst_buf;
+    size_t tok_start;
+    size_t tok_end;
+} ple_bulk_task_t;
+
+static inline uint64_t ple_hash_uid_c(
+    uint32_t t_prev2, uint32_t t_prev1, uint32_t t_cur,
+    uint32_t eos_token_id, int64_t m0, int64_t m1, int64_t m2,
+    int is_trigram, uint64_t vocab_size, uint64_t offset
+) {
+    if (vocab_size == 0) return offset;
+    uint64_t s0 = (uint64_t)t_cur;
+    uint64_t s1 = (uint64_t)t_prev1;
+    uint64_t s2 = (t_prev1 == eos_token_id) ? (uint64_t)eos_token_id : (uint64_t)t_prev2;
+    uint64_t mixed2 = (s0 * (uint64_t)m0) ^ (s1 * (uint64_t)m1);
+    int64_t mixed = (int64_t)(is_trigram ? (mixed2 ^ (s2 * (uint64_t)m2)) : mixed2);
+    int64_t mi = (int64_t)vocab_size;
+    int64_t r = mixed % mi;
+    if (r < 0) r += mi;
+    return (uint64_t)r + offset;
+}
+
+static void *ple_bulk_worker(void *arg) {
+    const ple_bulk_task_t *t = (const ple_bulk_task_t *)arg;
+    const size_t token_bytes = (size_t)(t->n_heads * t->shard_row_bytes);
+    for (size_t i = t->tok_start; i < t->tok_end; ++i) {
+        uint32_t cur = t->tokens[i];
+        uint32_t p1 = (i == 0) ? t->prev1 : t->tokens[i - 1];
+        uint32_t p2 = (i == 0) ? t->prev2 : ((i == 1) ? t->prev1 : t->tokens[i - 2]);
+        uint8_t *dst = t->dst_buf + i * token_bytes;
+        for (uint64_t h = 0; h < t->n_heads; ++h) {
+            int is_tri = (h >= (uint64_t)t->heads_per_ngram);
+            uint64_t vsz = t->head_vocab_sizes[h];
+            uint64_t off = t->head_offsets[h];
+            uint64_t uid = ple_hash_uid_c(p2, p1, cur, t->eos_token_id, t->m0, t->m1, t->m2, is_tri, vsz, off);
+            uint64_t si = uid / t->shard0_rows;
+            uint64_t local_row = uid % t->shard0_rows;
+            if (si >= t->n_shards) si = t->n_shards - 1;
+            uint64_t srows = t->shard_rows[si];
+            if (local_row >= srows) local_row = srows - 1;
+            uint64_t byte_off = t->shard_file_offsets[si] + local_row * t->shard_row_bytes;
+            if (byte_off + t->shard_row_bytes <= t->mmap_len) {
+                memcpy(dst + h * t->shard_row_bytes, t->mmap_base + byte_off, (size_t)t->shard_row_bytes);
+            } else {
+                memset(dst + h * t->shard_row_bytes, 0, (size_t)t->shard_row_bytes);
+            }
+        }
+    }
+    return NULL;
+}
+
+static uint8_t *g_ple_pin[2] = {NULL, NULL};
+static size_t g_ple_pin_cap[2] = {0, 0};
+static CUevent g_ple_pin_ev[2] = {NULL, NULL};
+static int g_ple_pin_ev_live[2] = {0, 0};
+static int g_ple_pin_idx = 0;
+
+static uint8_t *ensure_ple_pin_buf(int slot, size_t need) {
+    if (g_ple_pin[slot] && g_ple_pin_cap[slot] >= need) return g_ple_pin[slot];
+    if (g_ple_pin[slot]) {
+        if (g_ple_pin_ev_live[slot] && g_ple_pin_ev[slot] && g_drv.cuEventSynchronize) {
+            g_drv.cuEventSynchronize(g_ple_pin_ev[slot]);
+            g_ple_pin_ev_live[slot] = 0;
+        }
+        if (g_drv.cuMemHostUnregister) g_drv.cuMemHostUnregister(g_ple_pin[slot]);
+        free(g_ple_pin[slot]);
+        g_ple_pin[slot] = NULL;
+        g_ple_pin_cap[slot] = 0;
+    }
+    size_t alloc_sz = need > (32ull * 1024ull * 1024ull) ? need : (32ull * 1024ull * 1024ull);
+    void *p = NULL;
+    if (posix_memalign(&p, 4096, alloc_sz) != 0 || !p) return NULL;
+    if (g_drv.cuMemHostRegister) {
+        (void)g_drv.cuMemHostRegister(p, alloc_sz, CU_MEMHOSTREGISTER_PORTABLE);
+    }
+    if (!g_ple_pin_ev[slot] && g_drv.cuEventCreate) {
+        g_drv.cuEventCreate(&g_ple_pin_ev[slot], CU_EVENT_DISABLE_TIMING);
+    }
+    g_ple_pin[slot] = (uint8_t *)p;
+    g_ple_pin_cap[slot] = alloc_sz;
+    return g_ple_pin[slot];
+}
+
+int32_t q4_cuda_ple_gather_bulk_async(
+    uint64_t mmap_base,
+    uint64_t mmap_len,
+    const uint64_t *shard_file_offsets, size_t n_shards,
+    const uint64_t *shard_rows, size_t n_shard_rows,
+    uint64_t shard_row_bytes,
+    const uint64_t *head_offsets, size_t n_head_offsets,
+    const uint64_t *head_vocab_sizes, size_t n_head_vocab_sizes,
+    int64_t mult0, int64_t mult1, int64_t mult2,
+    uint32_t eos_token_id,
+    uint32_t heads_per_ngram,
+    uint32_t prev2, uint32_t prev1,
+    const uint32_t *tokens, size_t n_tokens,
+    uint64_t dst_dev,
+    uint64_t stream
+) {
+    if (!g_drv.initialized) return -1;
+    if (n_tokens == 0 || n_shards == 0 || n_head_offsets == 0 || shard_row_bytes == 0) return 0;
+    if (n_shard_rows < n_shards || n_head_vocab_sizes < n_head_offsets || shard_rows[0] == 0) return -3;
+    size_t n_heads = n_head_offsets;
+    size_t total_bytes = n_tokens * n_heads * (size_t)shard_row_bytes;
+
+    int slot = g_ple_pin_idx;
+    g_ple_pin_idx ^= 1;
+    if (g_ple_pin_ev_live[slot] && g_ple_pin_ev[slot] && g_drv.cuEventSynchronize) {
+        g_drv.cuEventSynchronize(g_ple_pin_ev[slot]);
+        g_ple_pin_ev_live[slot] = 0;
+    }
+    uint8_t *dst_buf = ensure_ple_pin_buf(slot, total_bytes);
+    if (!dst_buf) return -4;
+
+    ple_bulk_task_t base;
+    base.mmap_base = (const uint8_t *)(uintptr_t)mmap_base;
+    base.mmap_len = mmap_len;
+    base.shard_file_offsets = shard_file_offsets;
+    base.shard_rows = shard_rows;
+    base.n_shards = (uint64_t)n_shards;
+    base.shard0_rows = shard_rows[0];
+    base.shard_row_bytes = shard_row_bytes;
+    base.head_offsets = head_offsets;
+    base.head_vocab_sizes = head_vocab_sizes;
+    base.n_heads = (uint64_t)n_heads;
+    base.m0 = mult0; base.m1 = mult1; base.m2 = mult2;
+    base.eos_token_id = eos_token_id;
+    base.heads_per_ngram = heads_per_ngram;
+    base.prev2 = prev2; base.prev1 = prev1;
+    base.tokens = tokens;
+    base.n_tokens = n_tokens;
+    base.dst_buf = dst_buf;
+
+    if (n_tokens >= 256) {
+        const size_t nt = 8;
+        pthread_t tids[8];
+        ple_bulk_task_t tasks[8];
+        size_t chunk = (n_tokens + nt - 1) / nt;
+        size_t launched = 0;
+        for (size_t i = 0; i < nt; ++i) {
+            size_t s = i * chunk;
+            if (s >= n_tokens) break;
+            size_t e = s + chunk;
+            if (e > n_tokens) e = n_tokens;
+            tasks[i] = base;
+            tasks[i].tok_start = s;
+            tasks[i].tok_end = e;
+            if (pthread_create(&tids[i], NULL, ple_bulk_worker, &tasks[i]) == 0) launched++;
+            else ple_bulk_worker(&tasks[i]);
+        }
+        for (size_t i = 0; i < launched; ++i) pthread_join(tids[i], NULL);
+    } else {
+        base.tok_start = 0;
+        base.tok_end = n_tokens;
+        ple_bulk_worker(&base);
+    }
+
+    CUresult rc = g_drv.cuMemcpyHtoDAsync((CUdeviceptr)dst_dev, dst_buf, total_bytes, (CUstream)(uintptr_t)stream);
+    if (rc == CUDA_SUCCESS && g_ple_pin_ev[slot] && g_drv.cuEventRecord) {
+        if (g_drv.cuEventRecord(g_ple_pin_ev[slot], (CUstream)(uintptr_t)stream) == CUDA_SUCCESS) {
+            g_ple_pin_ev_live[slot] = 1;
+        }
+    }
+    return rc;
+}
+
 int32_t q4_cuda_host_register(uint64_t ptr, uint64_t len, uint64_t *out_dev_ptr) {
     if (!g_drv.initialized || !g_drv.cuMemHostRegister) return -1;
     CUresult rc = g_drv.cuMemHostRegister((void *)(uintptr_t)ptr, (size_t)len,
@@ -1559,7 +1752,19 @@ static void try_load_glue_near(const char *kernels_cpath) {
     g_glue.ssm_f32_to_bf16 = dlsym(glib, "q4g_ssm_f32_to_bf16");
     g_glue.exl3_dense_tc_det = dlsym(glib, "q4g_exl3_dense_tc_det");
     g_glue.hc_down_act_prefill_tc = dlsym(glib, "q4g_hc_down_act_prefill_tc");
+    g_glue.bf16_to_mxfp8_swz = dlsym(glib, "q4g_bf16_to_mxfp8_swz");
+    g_glue.bf16_rot_in = dlsym(glib, "q4g_bf16_rot_in");
+    g_glue.exl3_dequant_mxfp8_swz = dlsym(glib, "q4g_exl3_dequant_mxfp8_swz");
+    g_glue.exl3_dequant_bf16 = dlsym(glib, "q4g_exl3_dequant_bf16");
+    g_glue.f16_to_bf16 = dlsym(glib, "q4g_f16_to_bf16");
+    g_glue.hc_inject_down_mxfp8_prefill = dlsym(glib, "q4g_hc_inject_down_mxfp8_prefill");
+    g_glue.hc_up_mxfp8_prefill = dlsym(glib, "q4g_hc_up_mxfp8_prefill");
+    g_glue.dflash2_ring_scatter_dev = dlsym(glib, "q4g_dflash2_ring_scatter_dev");
+    g_glue.mxfp8_gate_up_swiglu_small_m = dlsym(glib, "q4g_mxfp8_gate_up_swiglu_small_m");
 }
+
+static void warmup_cublaslt_plans(void);
+static int32_t run_cublaslt_bf16_exl3(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_bf16, uint32_t m);
 
 int32_t q4_cuda_load_kernels(const uint8_t *so_path, size_t so_path_len, int32_t *out_abi_ver) {
     char cpath[4096];
@@ -1594,6 +1799,7 @@ int32_t q4_cuda_load_kernels(const uint8_t *so_path, size_t so_path_len, int32_t
     try_load_glue_near(cpath);
 
     *out_abi_ver = g_kern.abi_version ? (int32_t)g_kern.abi_version() : 0;
+    warmup_cublaslt_plans();
     return 0;
 }
 
@@ -1715,10 +1921,55 @@ static uint64_t g_last_hc_rinv_ptr = 0;
 static uint32_t g_last_hc_m = 0;
 static uint64_t g_last_hc_normed_h_ptr = 0;
 static uint32_t g_last_hc_normed_m = 0;
+static int g_det_prefill_mode = 0;
+
+static inline int hc_mxfp8_prefill_enabled(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_HC_MXFP8_PF");
+        cached = (e && e[0]) ? atoi(e) : 1;
+    }
+    return cached;
+}
+
+static inline int hc_up_mxfp8_enabled(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_HC_UP_MXFP8");
+        cached = (e && e[0]) ? atoi(e) : 1;
+    }
+    return cached;
+}
 
 int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weights_t *w, uint64_t act_out, uint64_t inj_out, uint64_t split_part, uint64_t counters, uint32_t m, uint32_t flags) {
     g_last_hc_rinv_ptr = 0;
     g_last_hc_normed_h_ptr = 0;
+    g_det_prefill_mode = (flags & (1u << 18)) ? 1 : 0;
+
+    // 0. Wave-9 native sm_121a MXFP8 TC prefill HC Down (M > 256, non-det): exports rinv directly to HC Up!
+    if (m > 256u && !(flags & (1u << 18)) && !g_in_graph_capture && hc_mxfp8_prefill_enabled() &&
+        w->down.k == 8192u && w->hc_lowrank == 256u && g_glue.hc_inject_down_mxfp8_prefill) {
+        const uint64_t rinv_bytes = ((uint64_t)m * 4u * 4u + 255u) & ~255ull;
+        uint64_t ws = ensure_prefill_ws(rinv_bytes);
+        if (ws != 0) {
+            uint64_t t0 = prof_begin(stream);
+            g_last_hc_h_ptr = h_in;
+            g_last_hc_rinv_ptr = ws;
+            g_last_hc_m = m;
+            int32_t rc = g_glue.hc_inject_down_mxfp8_prefill(
+                (void *)(uintptr_t)h_in, NULL, NULL,
+                (const void *)(uintptr_t)w->hc_norm,
+                (const void *)(uintptr_t)w->down.codes,
+                (const void *)(uintptr_t)w->down.scales,
+                (void *)(uintptr_t)act_out,
+                w->has_inject ? (void *)(uintptr_t)inj_out : NULL,
+                (void *)(uintptr_t)ws,
+                (int32_t)m, (int32_t)w->down.n, w->eps, (void *)(uintptr_t)stream
+            );
+            prof_end(PROF_HC_DOWN, t0, stream, m);
+            return rc;
+        }
+    }
 
     // 1. Small-M (default M <= 16) rinv-cached HC Down+Act so subsequent HC Up-Mix skips 81 k_hc_stream_rinv launches (~1.66 ms/tok win!).
     if (m <= hc_glue_max_m() && g_glue.hc_down_act && split_part != 0) {
@@ -1741,9 +1992,9 @@ int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weight
         return rc;
     }
 
-    // 1b. Medium/High-M batched verify (M = 64..256): BM=64/BN=64/SK=8 0-ULP FP16-TC HC Down+Act
-    //     (4x fewer W_down reads & L2-shared H reads, 0-ULP bit-exact with M=1, sharing rinv directly with hc_gated_up_tc_det!).
-    if (m >= 64u && m <= 256u && !g_in_graph_capture && hc_up_tc_enabled() && w->down.k == 8192u && w->hc_lowrank == 256u &&
+    // 1b. Medium/High-M batched verify (M = 64..256) and deterministic distinct-batch prefill (FLAG_DET_PREFILL):
+    //     BM=64/BN=64/SK=8 0-ULP FP16-TC HC Down+Act (0-ULP bit-exact with M=1, shares rinv with hc_gated_up_tc_det!).
+    if (m >= 64u && (m <= 256u || (flags & (1u << 18))) && !g_in_graph_capture && hc_up_tc_enabled() && w->down.k == 8192u && w->hc_lowrank == 256u &&
         g_glue.hc_down_act_prefill_tc && g_glue.hc_gated_up_prefill_tc) {
         const uint64_t rinv_bytes = ((uint64_t)m * 4u * 4u + 255u) & ~255ull;
         const uint64_t sp_bytes = (uint64_t)m * 8u * (uint64_t)w->down.n * 4u + 256u;
@@ -1854,10 +2105,68 @@ int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weight
     return 0;
 }
 
+int32_t q4_cuda_g_hc_apply_inject(uint64_t stream, uint64_t h_inout, uint64_t y_in, uint64_t inj_raw, uint32_t m, uint32_t d);
+
+int32_t q4_cuda_k_hc_inject_down_act(uint64_t stream, uint64_t h_inout, uint64_t y_prev, uint64_t inj_prev, const q4_hc_weights_t *w, uint64_t act_out, uint64_t inj_out, uint64_t split_part, uint64_t counters, uint32_t m, uint32_t flags) {
+    g_det_prefill_mode = (flags & (1u << 18)) ? 1 : 0;
+    if (m > 256u && !(flags & (1u << 18)) && !g_in_graph_capture && hc_mxfp8_prefill_enabled() &&
+        w->down.k == 8192u && w->hc_lowrank == 256u && g_glue.hc_inject_down_mxfp8_prefill) {
+        const uint64_t rinv_bytes = ((uint64_t)m * 4u * 4u + 255u) & ~255ull;
+        uint64_t ws = ensure_prefill_ws(rinv_bytes);
+        if (ws != 0) {
+            uint64_t t0 = prof_begin(stream);
+            g_last_hc_h_ptr = h_inout;
+            g_last_hc_rinv_ptr = ws;
+            g_last_hc_m = m;
+            int32_t rc = g_glue.hc_inject_down_mxfp8_prefill(
+                (void *)(uintptr_t)h_inout,
+                (const void *)(uintptr_t)y_prev,
+                (const void *)(uintptr_t)inj_prev,
+                (const void *)(uintptr_t)w->hc_norm,
+                (const void *)(uintptr_t)w->down.codes,
+                (const void *)(uintptr_t)w->down.scales,
+                (void *)(uintptr_t)act_out,
+                w->has_inject ? (void *)(uintptr_t)inj_out : NULL,
+                (void *)(uintptr_t)ws,
+                (int32_t)m, (int32_t)w->down.n, w->eps, (void *)(uintptr_t)stream
+            );
+            prof_end(PROF_HC_DOWN, t0, stream, m);
+            return rc;
+        }
+    }
+    int32_t rc = q4_cuda_g_hc_apply_inject(stream, h_inout, y_prev, inj_prev, m, w->down.k / w->hc_count);
+    if (rc != 0) return rc;
+    return q4_cuda_k_hc_down_act(stream, h_inout, w, act_out, inj_out, split_part, counters, m, flags);
+}
+
 int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_t *w, uint64_t act_in, uint64_t inj_in, uint64_t x_out, uint64_t h_out, uint32_t m, uint32_t flags) {
-    // 0a. Medium/High-M batched verify (M = 64..256): BM=64/BN=64 0-ULP FP16-TC HC Up,
-    //     reusing rinv cached by q4g_hc_down_act_prefill_tc (eliminates 4,096-CTA small-M up kernel!).
-    if (m >= 64u && m <= 256u && !g_in_graph_capture && hc_up_tc_enabled() && g_glue.hc_gated_up_prefill_tc &&
+    // 00. Wave-9 native sm_121a MXFP8 TC prefill HC Up (M > 256, non-det), consuming cached rinv directly!
+    if (m > 256u && !(flags & (1u << 18)) && !g_in_graph_capture && hc_mxfp8_prefill_enabled() && hc_up_mxfp8_enabled() &&
+        g_glue.hc_up_mxfp8_prefill && w->hc_lowrank == 256u && w->down.k == 8192u &&
+        g_last_hc_rinv_ptr != 0 && g_last_hc_h_ptr == h_in && g_last_hc_m == m) {
+        uint64_t t0 = prof_begin(stream);
+        uint32_t d_stream = w->down.k / w->hc_count;
+        uint64_t rinv_ptr = g_last_hc_rinv_ptr;
+        g_last_hc_normed_h_ptr = 0;
+        g_last_hc_rinv_ptr = 0;
+        int32_t rc = g_glue.hc_up_mxfp8_prefill(
+            (const void *)(uintptr_t)h_in,
+            (const void *)(uintptr_t)rinv_ptr,
+            (const void *)(uintptr_t)w->hc_norm,
+            (const void *)(uintptr_t)w->up.codes,
+            (const void *)(uintptr_t)w->up.scales,
+            (const void *)(uintptr_t)act_in,
+            (void *)(uintptr_t)x_out,
+            (int32_t)m, (int32_t)d_stream, (void *)(uintptr_t)stream
+        );
+        prof_end(PROF_HC_UP, t0, stream, m);
+        return rc;
+    }
+
+    // 0a. Medium/High-M batched verify (M = 64..256), deterministic distinct-batch prefill (FLAG_DET_PREFILL),
+    //     or exact FP16-TC HC Up fallback when Q4_HC_UP_MXFP8=0, reusing cached rinv!
+    if (m >= 64u && (m <= 256u || (flags & (1u << 18)) || !hc_up_mxfp8_enabled()) && !g_in_graph_capture &&
+        hc_up_tc_enabled() && g_glue.hc_gated_up_prefill_tc &&
         w->hc_lowrank == 256u && w->down.k == 8192u && g_last_hc_rinv_ptr != 0 && g_last_hc_h_ptr == h_in && g_last_hc_m == m) {
         uint64_t t0 = prof_begin(stream);
         uint32_t d_stream = w->down.k / w->hc_count;
@@ -2280,9 +2589,9 @@ int32_t q4_cuda_k_moe_decode(uint64_t stream, const q4_moe_weights_t *w, uint64_
     if (!g_kern.moe_route_topk || !g_kern.moe_exl3_gate_up_swiglu || !g_kern.moe_exl3_down) return -6;
 
     // 1. Native sm_121a MXFP8 TC Grouped MoE Prefill for M > 256 (keeps M=1..256 decode 0-ULP exact!)
-    if (m > 256u && g_glue.swiglu_mul && g_glue.f16_matvec_bf16 && g_glue.shared_expert_accum_f32 &&
+    if (m > 256u && !(flags & (1u << 18)) && g_glue.swiglu_mul && g_glue.f16_matvec_bf16 && g_glue.shared_expert_accum_f32 &&
         w->num_experts <= 256u && w->top_k <= 8u) {
-        const uint32_t slab = 4096u;
+        const uint32_t slab = 8192u;
         const uint64_t k = w->hidden_size;
         const uint64_t inter = w->inter_size;
         const uint64_t topk = w->top_k;
@@ -2547,8 +2856,36 @@ int32_t q4_cuda_g_hc_stream_mean(uint64_t stream, uint64_t h_in, uint64_t tap_ou
     return g_glue.hc_stream_mean((const void *)(uintptr_t)h_in, (void *)(uintptr_t)tap_out, (int32_t)m, (int32_t)d, (void *)(uintptr_t)stream);
 }
 
+static int32_t run_cublaslt_bf16_gemm(uint64_t stream, uint64_t x_bf16, uint64_t w_bf16, uint64_t y_bf16, uint32_t m, uint32_t n, uint32_t k);
+static uint64_t ensure_lt_scratch(uint64_t need);
+static int ensure_cublaslt(void);
+
+static inline int f16_mv_lt_enabled(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_F16_MV_LT");
+        cached = (e && e[0] == '0') ? 0 : 1;
+    }
+    return cached;
+}
+
 int32_t q4_cuda_g_f16_matvec_bf16(uint64_t stream, uint64_t x_bf16, uint64_t w_f16, uint64_t y_bf16, uint32_t m, uint32_t n, uint32_t k) {
     if (!g_glue.f16_matvec_bf16) return -6;
+    if (m > 256u && n >= 8u && (k & 7u) == 0u && !g_in_graph_capture && !g_det_prefill_mode &&
+        f16_mv_lt_enabled() && g_glue.f16_to_bf16 && ensure_cublaslt()) {
+        uint64_t w_bytes = ((uint64_t)n * (uint64_t)k * 2ull + 255ull) & ~255ull;
+        uint64_t w_bf16 = ensure_lt_scratch(w_bytes);
+        if (w_bf16 != 0) {
+            uint64_t t0 = prof_begin(stream);
+            int32_t rc = g_glue.f16_to_bf16((const void *)(uintptr_t)w_f16, (void *)(uintptr_t)w_bf16,
+                                            (int64_t)((uint64_t)n * (uint64_t)k), (void *)(uintptr_t)stream);
+            if (rc == 0) {
+                rc = run_cublaslt_bf16_gemm(stream, x_bf16, w_bf16, y_bf16, m, n, k);
+            }
+            prof_end(PROF_F16_MV, t0, stream, m);
+            if (rc == 0) return 0;
+        }
+    }
     uint64_t t0 = prof_begin(stream);
     int32_t rc = g_glue.f16_matvec_bf16((const void *)(uintptr_t)x_bf16, (const void *)(uintptr_t)w_f16, (void *)(uintptr_t)y_bf16, (int32_t)m, (int32_t)n, (int32_t)k, (void *)(uintptr_t)stream);
     prof_end(PROF_F16_MV, t0, stream, m);
@@ -2882,6 +3219,90 @@ int32_t q4_cuda_g_dflash2_qk_norm_rope_dev(uint64_t stream, uint64_t norm_w, uin
     );
     prof_end(PROF_DFLASH, tp, stream, m);
     return rc;
+}
+
+int32_t q4_cuda_g_dflash2_ring_scatter_dev(uint64_t stream, uint64_t k_in, uint64_t v_in, uint64_t ring_k, uint64_t ring_v, uint64_t meta_dev, uint32_t m, uint32_t kv_width, uint32_t ring_rows) {
+    if (!g_glue.dflash2_ring_scatter_dev) return -6;
+    uint64_t tp = prof_begin(stream);
+    int32_t rc = g_glue.dflash2_ring_scatter_dev(
+        (const void *)(uintptr_t)k_in, (const void *)(uintptr_t)v_in,
+        (void *)(uintptr_t)ring_k, (void *)(uintptr_t)ring_v,
+        (const void *)(uintptr_t)meta_dev,
+        (int32_t)m, (int32_t)kv_width, (int32_t)ring_rows, (void *)(uintptr_t)stream
+    );
+    prof_end(PROF_DFLASH, tp, stream, m);
+    return rc;
+}
+
+int32_t q4_cuda_g_mxfp8_gemm(uint64_t stream, uint64_t x_bf16, const q4_mxfp8_mat_t *w, uint64_t y_bf16, uint32_t m, uint32_t flags);
+
+int32_t q4_cuda_g_mxfp8_gate_up_swiglu(uint64_t stream, uint64_t x_bf16, const q4_mxfp8_mat_t *w_gate, const q4_mxfp8_mat_t *w_up, uint64_t y_bf16, uint64_t tmp_up_bf16, uint32_t m, uint32_t flags) {
+    if (m < 32u && g_glue.mxfp8_gate_up_swiglu_small_m && (w_gate->k & 63u) == 0u && w_gate->n == w_up->n && w_gate->k == w_up->k) {
+        uint64_t tp = prof_begin(stream);
+        int32_t rc = g_glue.mxfp8_gate_up_swiglu_small_m(
+            (const void *)(uintptr_t)x_bf16,
+            (const void *)(uintptr_t)w_gate->codes, (const void *)(uintptr_t)w_gate->scales,
+            (const void *)(uintptr_t)w_up->codes, (const void *)(uintptr_t)w_up->scales,
+            (void *)(uintptr_t)y_bf16,
+            (int32_t)m, (int32_t)w_gate->n, (int32_t)w_gate->k, flags, (void *)(uintptr_t)stream
+        );
+        prof_end(PROF_DFLASH, tp, stream, m);
+        return rc;
+    }
+    if (dflash_tc_enabled() && !g_in_graph_capture && m >= 32u &&
+        (w_gate->n & 63u) == 0u && (w_gate->k & 63u) == 0u && w_gate->n == w_up->n && w_gate->k == w_up->k &&
+        g_kern.mxfp8_quantize && g_kern.mxfp8_gemm_prefill && g_glue.swiglu_mul) {
+        const uint64_t afp8_sz = ((uint64_t)m * (uint64_t)w_gate->k + 255u) & ~255ull;
+        const uint64_t asc_sz  = ((uint64_t)m * (uint64_t)(w_gate->k / 32u) + 255u) & ~255ull;
+        uint64_t ws = ensure_prefill_ws(afp8_sz + asc_sz);
+        if (ws != 0) {
+            const uint32_t qflags = flags & ~1u;
+            k_mxfp8_quant_desc_t qd;
+            memset(&qd, 0, sizeof(qd));
+            qd.x = (const void *)(uintptr_t)x_bf16;
+            qd.x_fp8 = (void *)(uintptr_t)ws;
+            qd.x_sc = (void *)(uintptr_t)(ws + afp8_sz);
+            qd.m = (int32_t)m;
+            qd.k = (int32_t)w_gate->k;
+            qd.x_dtype = 1;
+            qd.flags = qflags;
+            uint64_t tp = prof_begin(stream);
+            int32_t rc = g_kern.mxfp8_quantize(&qd, (void *)(uintptr_t)stream);
+            if (rc == 0) {
+                k_mxfp8_gemm_desc_t gd;
+                memset(&gd, 0, sizeof(gd));
+                gd.a_fp8 = (const void *)(uintptr_t)ws;
+                gd.a_sc = (const void *)(uintptr_t)(ws + afp8_sz);
+                gd.w_fp8 = (const void *)(uintptr_t)w_gate->codes;
+                gd.w_sc = (const void *)(uintptr_t)w_gate->scales;
+                gd.y = (void *)(uintptr_t)y_bf16;
+                gd.m = (int32_t)m;
+                gd.n = (int32_t)w_gate->n;
+                gd.k = (int32_t)w_gate->k;
+                gd.y_dtype = 1;
+                gd.alpha = 1.0f;
+                gd.flags = qflags;
+                rc = g_kern.mxfp8_gemm_prefill(&gd, (void *)(uintptr_t)stream);
+                if (rc == 0) {
+                    gd.w_fp8 = (const void *)(uintptr_t)w_up->codes;
+                    gd.w_sc = (const void *)(uintptr_t)w_up->scales;
+                    gd.y = (void *)(uintptr_t)tmp_up_bf16;
+                    rc = g_kern.mxfp8_gemm_prefill(&gd, (void *)(uintptr_t)stream);
+                }
+                if (rc == 0) {
+                    rc = g_glue.swiglu_mul((const void *)(uintptr_t)y_bf16, (const void *)(uintptr_t)tmp_up_bf16,
+                                           (void *)(uintptr_t)y_bf16, (int32_t)(m * w_gate->n), (void *)(uintptr_t)stream);
+                }
+            }
+            prof_end(PROF_DFLASH, tp, stream, m);
+            return rc;
+        }
+    }
+    int32_t rc = q4_cuda_g_mxfp8_gemm(stream, x_bf16, w_gate, y_bf16, m, flags);
+    if (rc != 0) return rc;
+    rc = q4_cuda_g_mxfp8_gemm(stream, x_bf16, w_up, tmp_up_bf16, m, flags);
+    if (rc != 0) return rc;
+    return q4_cuda_g_swiglu_mul(stream, y_bf16, tmp_up_bf16, y_bf16, m * w_gate->n);
 }
 
 int32_t q4_cuda_g_dflash2_block_attn_dev(uint64_t stream, uint64_t q, uint64_t kb, uint64_t vb, uint64_t ring_k, uint64_t ring_v, uint64_t meta_dev, uint64_t out, uint32_t block_rows, uint32_t nq, uint32_t nkv, uint32_t hd, uint32_t ring_rows, uint32_t window, float scale) {
@@ -3223,11 +3644,399 @@ int32_t q4_cuda_g_kl_row_stats(uint64_t stream, uint64_t logits_f32, uint64_t re
     );
 }
 
+// ---------- Dynamic cuBLASLt (SM121a MXFP8 & BF16 Tensor Core Prefill) ----------
+
+#define Q4_CUDA_R_32F       0
+#define Q4_CUDA_R_16BF      14
+#define Q4_CUDA_R_8F_E4M3   28
+#define Q4_CUBLAS_COMPUTE_32F 68
+#define Q4_CUBLAS_OP_N      0
+#define Q4_CUBLAS_OP_T      1
+#define Q4_LT_DESC_TRANSA   3
+#define Q4_LT_DESC_TRANSB   4
+#define Q4_LT_DESC_A_SCALE_PTR  17
+#define Q4_LT_DESC_B_SCALE_PTR  18
+#define Q4_LT_DESC_A_SCALE_MODE 31
+#define Q4_LT_DESC_B_SCALE_MODE 32
+#define Q4_LT_SCALE_VEC32_UE8M0 2
+#define Q4_LT_PREF_MAX_WS   1
+
+typedef struct { uint64_t data[8]; } q4_lt_algo_t;
+typedef struct {
+    q4_lt_algo_t algo;
+    size_t workspaceSize;
+    int32_t state;
+    float wavesCount;
+    int32_t reserved[4];
+} q4_lt_heuristic_t;
+
+typedef struct {
+    uint32_t m, n, k, ldd;
+    int used;
+    void *desc;
+    void *a_lay;
+    void *b_lay;
+    void *c_lay;
+    q4_lt_algo_t algo;
+    size_t ws_need;
+} q4_lt_plan_t;
+
+#define Q4_LT_PLAN_CAP 128
+
+typedef struct {
+    int probed;
+    int ready;
+    void *lib;
+    void *handle;
+    int32_t (*create)(void **);
+    int32_t (*destroy)(void *);
+    int32_t (*matmulDescCreate)(void **, int32_t, int32_t);
+    int32_t (*matmulDescDestroy)(void *);
+    int32_t (*matmulDescSetAttr)(void *, int32_t, const void *, size_t);
+    int32_t (*matrixLayoutCreate)(void **, int32_t, uint64_t, uint64_t, int64_t);
+    int32_t (*matrixLayoutDestroy)(void *);
+    int32_t (*prefCreate)(void **);
+    int32_t (*prefDestroy)(void *);
+    int32_t (*prefSetAttr)(void *, int32_t, const void *, size_t);
+    int32_t (*getHeuristic)(void *, void *, void *, void *, void *, void *, void *, int32_t, q4_lt_heuristic_t *, int32_t *);
+    int32_t (*matmul)(void *, void *, const void *, const void *, void *, const void *, void *, const void *, const void *, void *, void *, void *, const q4_lt_algo_t *, void *, size_t, void *);
+    uint64_t ws_ptr;
+    size_t ws_bytes;
+    uint64_t scratch_ptr;
+    uint64_t scratch_bytes;
+    q4_lt_plan_t mx_plans[Q4_LT_PLAN_CAP];
+    q4_lt_plan_t bf16_plans[Q4_LT_PLAN_CAP];
+    uint32_t mx_evict;
+    uint32_t bf16_evict;
+} q4_cublaslt_t;
+
+static q4_cublaslt_t g_lt;
+
+static uint64_t ensure_lt_scratch(uint64_t need) {
+    if (g_lt.scratch_ptr != 0 && g_lt.scratch_bytes >= need) return g_lt.scratch_ptr;
+    if (!g_drv.initialized || !g_drv.cuMemAlloc) return 0;
+    uint64_t alloc_sz = need > (96ull * 1024ull * 1024ull) ? need : (96ull * 1024ull * 1024ull);
+    if (g_lt.scratch_ptr != 0) {
+        g_drv.cuMemFree((CUdeviceptr)g_lt.scratch_ptr);
+        g_lt.scratch_ptr = 0;
+        g_lt.scratch_bytes = 0;
+    }
+    CUdeviceptr p = 0;
+    if (g_drv.cuMemAlloc(&p, (size_t)alloc_sz) != CUDA_SUCCESS) return 0;
+    g_lt.scratch_ptr = (uint64_t)p;
+    g_lt.scratch_bytes = alloc_sz;
+    return g_lt.scratch_ptr;
+}
+
+static int ensure_cublaslt(void) {
+    if (__builtin_expect(g_lt.probed, 1)) return g_lt.ready;
+    g_lt.probed = 1;
+    if (!g_drv.initialized) return 0;
+    void *lib = dlopen("libcublasLt.so.13", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libcublasLt.so.12", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libcublasLt.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return 0;
+    int missing = 0;
+    g_lt.lib = lib;
+    g_lt.create = sym_req(lib, "cublasLtCreate", &missing);
+    g_lt.destroy = sym_req(lib, "cublasLtDestroy", &missing);
+    g_lt.matmulDescCreate = sym_req(lib, "cublasLtMatmulDescCreate", &missing);
+    g_lt.matmulDescDestroy = sym_req(lib, "cublasLtMatmulDescDestroy", &missing);
+    g_lt.matmulDescSetAttr = sym_req(lib, "cublasLtMatmulDescSetAttribute", &missing);
+    g_lt.matrixLayoutCreate = sym_req(lib, "cublasLtMatrixLayoutCreate", &missing);
+    g_lt.matrixLayoutDestroy = sym_req(lib, "cublasLtMatrixLayoutDestroy", &missing);
+    g_lt.prefCreate = sym_req(lib, "cublasLtMatmulPreferenceCreate", &missing);
+    g_lt.prefDestroy = sym_req(lib, "cublasLtMatmulPreferenceDestroy", &missing);
+    g_lt.prefSetAttr = sym_req(lib, "cublasLtMatmulPreferenceSetAttribute", &missing);
+    g_lt.getHeuristic = sym_req(lib, "cublasLtMatmulAlgoGetHeuristic", &missing);
+    g_lt.matmul = sym_req(lib, "cublasLtMatmul", &missing);
+    if (missing) return 0;
+    if (g_lt.create(&g_lt.handle) != 0 || !g_lt.handle) return 0;
+    CUdeviceptr ws = 0;
+    size_t ws_sz = 32ull * 1024ull * 1024ull;
+    if (g_drv.cuMemAlloc(&ws, ws_sz) != CUDA_SUCCESS) return 0;
+    g_lt.ws_ptr = (uint64_t)ws;
+    g_lt.ws_bytes = ws_sz;
+    g_lt.ready = 1;
+    return 1;
+}
+
+static void destroy_lt_plan(q4_lt_plan_t *p) {
+    if (!p->used) return;
+    if (p->c_lay) g_lt.matrixLayoutDestroy(p->c_lay);
+    if (p->b_lay) g_lt.matrixLayoutDestroy(p->b_lay);
+    if (p->a_lay) g_lt.matrixLayoutDestroy(p->a_lay);
+    if (p->desc) g_lt.matmulDescDestroy(p->desc);
+    memset(p, 0, sizeof(*p));
+}
+
+static q4_lt_plan_t *get_mxfp8_plan(uint32_t m, uint32_t n, uint32_t k, uint32_t ldd) {
+    int free_idx = -1;
+    for (int i = 0; i < Q4_LT_PLAN_CAP; ++i) {
+        if (g_lt.mx_plans[i].used) {
+            if (g_lt.mx_plans[i].m == m && g_lt.mx_plans[i].n == n &&
+                g_lt.mx_plans[i].k == k && g_lt.mx_plans[i].ldd == ldd) {
+                return &g_lt.mx_plans[i];
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    int idx = free_idx;
+    if (idx < 0) {
+        idx = (int)(g_lt.mx_evict++ % Q4_LT_PLAN_CAP);
+        destroy_lt_plan(&g_lt.mx_plans[idx]);
+    }
+    q4_lt_plan_t p;
+    memset(&p, 0, sizeof(p));
+    int32_t ta = Q4_CUBLAS_OP_T, tb = Q4_CUBLAS_OP_N;
+    int32_t sm = Q4_LT_SCALE_VEC32_UE8M0;
+    const void *dummy = (const void *)(uintptr_t)0x1000;
+    if (g_lt.matmulDescCreate(&p.desc, Q4_CUBLAS_COMPUTE_32F, Q4_CUDA_R_32F) != 0) return NULL;
+    if (g_lt.matmulDescSetAttr(p.desc, Q4_LT_DESC_TRANSA, &ta, sizeof(ta)) != 0 ||
+        g_lt.matmulDescSetAttr(p.desc, Q4_LT_DESC_TRANSB, &tb, sizeof(tb)) != 0 ||
+        g_lt.matmulDescSetAttr(p.desc, Q4_LT_DESC_A_SCALE_MODE, &sm, sizeof(sm)) != 0 ||
+        g_lt.matmulDescSetAttr(p.desc, Q4_LT_DESC_B_SCALE_MODE, &sm, sizeof(sm)) != 0 ||
+        g_lt.matmulDescSetAttr(p.desc, Q4_LT_DESC_A_SCALE_PTR, &dummy, sizeof(dummy)) != 0 ||
+        g_lt.matmulDescSetAttr(p.desc, Q4_LT_DESC_B_SCALE_PTR, &dummy, sizeof(dummy)) != 0 ||
+        g_lt.matrixLayoutCreate(&p.a_lay, Q4_CUDA_R_8F_E4M3, k, n, (int64_t)k) != 0 ||
+        g_lt.matrixLayoutCreate(&p.b_lay, Q4_CUDA_R_8F_E4M3, k, m, (int64_t)k) != 0 ||
+        g_lt.matrixLayoutCreate(&p.c_lay, Q4_CUDA_R_16BF, n, m, (int64_t)ldd) != 0) {
+        p.used = 1;
+        destroy_lt_plan(&p);
+        return NULL;
+    }
+    void *pref = NULL;
+    if (g_lt.prefCreate(&pref) != 0) { p.used = 1; destroy_lt_plan(&p); return NULL; }
+    uint64_t limit = (uint64_t)g_lt.ws_bytes;
+    g_lt.prefSetAttr(pref, Q4_LT_PREF_MAX_WS, &limit, sizeof(limit));
+    q4_lt_heuristic_t found[8];
+    int32_t count = 0;
+    int32_t rc = g_lt.getHeuristic(g_lt.handle, p.desc, p.a_lay, p.b_lay, p.c_lay, p.c_lay, pref, 8, found, &count);
+    g_lt.prefDestroy(pref);
+    if (rc != 0 || count < 1 || found[0].state != 0) { p.used = 1; destroy_lt_plan(&p); return NULL; }
+    int pick = 0;
+    // GB10 sm_121a verified cuBLASLt MXFP8 heuristic picks (Wave-8)
+    if (m >= 2048u && count >= 2) {
+        if ((k == 2048u && (n == 4096u || n == 2048u || n == 512u)) || (k == 512u && n == 2048u)) {
+            for (int i = count - 1; i >= 0; --i) {
+                if (found[i].state == 0 && found[i].workspaceSize <= g_lt.ws_bytes) { pick = i; break; }
+            }
+        } else if (k == 2048u && n == 8192u && found[1].state == 0 && found[1].workspaceSize <= g_lt.ws_bytes) {
+            pick = 1;
+        }
+    }
+    p.m = m; p.n = n; p.k = k; p.ldd = ldd;
+    p.algo = found[pick].algo;
+    p.ws_need = found[pick].workspaceSize;
+    p.used = 1;
+    g_lt.mx_plans[idx] = p;
+    return &g_lt.mx_plans[idx];
+}
+
+static q4_lt_plan_t *get_bf16_plan(uint32_t m, uint32_t n, uint32_t k, uint32_t ldd) {
+    int free_idx = -1;
+    for (int i = 0; i < Q4_LT_PLAN_CAP; ++i) {
+        if (g_lt.bf16_plans[i].used) {
+            if (g_lt.bf16_plans[i].m == m && g_lt.bf16_plans[i].n == n &&
+                g_lt.bf16_plans[i].k == k && g_lt.bf16_plans[i].ldd == ldd) {
+                return &g_lt.bf16_plans[i];
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    int idx = free_idx;
+    if (idx < 0) {
+        idx = (int)(g_lt.bf16_evict++ % Q4_LT_PLAN_CAP);
+        destroy_lt_plan(&g_lt.bf16_plans[idx]);
+    }
+    q4_lt_plan_t p;
+    memset(&p, 0, sizeof(p));
+    int32_t ta = Q4_CUBLAS_OP_T, tb = Q4_CUBLAS_OP_N;
+    if (g_lt.matmulDescCreate(&p.desc, Q4_CUBLAS_COMPUTE_32F, Q4_CUDA_R_32F) != 0) return NULL;
+    if (g_lt.matmulDescSetAttr(p.desc, Q4_LT_DESC_TRANSA, &ta, sizeof(ta)) != 0 ||
+        g_lt.matmulDescSetAttr(p.desc, Q4_LT_DESC_TRANSB, &tb, sizeof(tb)) != 0 ||
+        g_lt.matrixLayoutCreate(&p.a_lay, Q4_CUDA_R_16BF, k, n, (int64_t)k) != 0 ||
+        g_lt.matrixLayoutCreate(&p.b_lay, Q4_CUDA_R_16BF, k, m, (int64_t)k) != 0 ||
+        g_lt.matrixLayoutCreate(&p.c_lay, Q4_CUDA_R_16BF, n, m, (int64_t)ldd) != 0) {
+        p.used = 1;
+        destroy_lt_plan(&p);
+        return NULL;
+    }
+    void *pref = NULL;
+    if (g_lt.prefCreate(&pref) != 0) { p.used = 1; destroy_lt_plan(&p); return NULL; }
+    uint64_t limit = (uint64_t)g_lt.ws_bytes;
+    g_lt.prefSetAttr(pref, Q4_LT_PREF_MAX_WS, &limit, sizeof(limit));
+    q4_lt_heuristic_t found[1];
+    int32_t count = 0;
+    int32_t rc = g_lt.getHeuristic(g_lt.handle, p.desc, p.a_lay, p.b_lay, p.c_lay, p.c_lay, pref, 1, found, &count);
+    g_lt.prefDestroy(pref);
+    if (rc != 0 || count < 1 || found[0].state != 0) { p.used = 1; destroy_lt_plan(&p); return NULL; }
+    p.m = m; p.n = n; p.k = k; p.ldd = ldd;
+    p.algo = found[0].algo;
+    p.ws_need = found[0].workspaceSize;
+    p.used = 1;
+    g_lt.bf16_plans[idx] = p;
+    return &g_lt.bf16_plans[idx];
+}
+
+static int32_t run_cublaslt_bf16_gemm(uint64_t stream, uint64_t x_bf16, uint64_t w_bf16, uint64_t y_bf16, uint32_t m, uint32_t n, uint32_t k) {
+    if (!ensure_cublaslt()) return -6;
+    q4_lt_plan_t *plan = get_bf16_plan(m, n, k, n);
+    if (!plan || plan->ws_need > g_lt.ws_bytes) return -6;
+    float one = 1.0f, zero = 0.0f;
+    return g_lt.matmul(
+        g_lt.handle, plan->desc,
+        &one,
+        (const void *)(uintptr_t)w_bf16, plan->a_lay,
+        (const void *)(uintptr_t)x_bf16, plan->b_lay,
+        &zero,
+        (const void *)(uintptr_t)y_bf16, plan->c_lay,
+        (void *)(uintptr_t)y_bf16, plan->c_lay,
+        &plan->algo,
+        (void *)(uintptr_t)g_lt.ws_ptr, g_lt.ws_bytes,
+        (void *)(uintptr_t)stream
+    );
+}
+
+static int32_t run_cublaslt_mxfp8_exl3(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_bf16, uint32_t m) {
+    if (!ensure_cublaslt() || !g_glue.bf16_to_mxfp8_swz || !g_glue.exl3_dequant_mxfp8_swz) return -6;
+    q4_lt_plan_t *plan = get_mxfp8_plan(m, w->n, w->k, w->n);
+    if (!plan || plan->ws_need > g_lt.ws_bytes) return -6;
+    uint64_t m_pad = ((uint64_t)m + 127ull) & ~127ull;
+    uint64_t x_fp8_sz = (m_pad * (uint64_t)w->k + 255ull) & ~255ull;
+    uint64_t x_sc_sz  = (m_pad * (uint64_t)(w->k >> 5) + 255ull) & ~255ull;
+    uint64_t w_fp8_sz = ((uint64_t)w->n * (uint64_t)w->k + 255ull) & ~255ull;
+    uint64_t w_sc_sz  = ((uint64_t)w->n * (uint64_t)(w->k >> 5) + 255ull) & ~255ull;
+    uint64_t sc = ensure_lt_scratch(x_fp8_sz + x_sc_sz + w_fp8_sz + w_sc_sz);
+    if (sc == 0) return -4;
+    uint64_t x_fp8 = sc;
+    uint64_t x_sc  = x_fp8 + x_fp8_sz;
+    uint64_t w_fp8 = x_sc  + x_sc_sz;
+    uint64_t w_sc  = w_fp8 + w_fp8_sz;
+
+    int32_t rc = g_glue.exl3_dequant_mxfp8_swz(
+        (const void *)(uintptr_t)w->trellis, (const void *)(uintptr_t)w->svh,
+        (void *)(uintptr_t)w_fp8, (void *)(uintptr_t)w_sc,
+        (int32_t)w->n, (int32_t)w->k, (int32_t)(w->bpw * 2u), (void *)(uintptr_t)stream
+    );
+    if (rc != 0) return rc;
+    rc = g_glue.bf16_to_mxfp8_swz(
+        (const void *)(uintptr_t)x_bf16, (const void *)(uintptr_t)w->suh,
+        (void *)(uintptr_t)x_fp8, (void *)(uintptr_t)x_sc,
+        (int32_t)m, (int32_t)w->k, (void *)(uintptr_t)stream
+    );
+    if (rc != 0) return rc;
+    const void *a_sc_ptr = (const void *)(uintptr_t)w_sc;
+    const void *b_sc_ptr = (const void *)(uintptr_t)x_sc;
+    if (g_lt.matmulDescSetAttr(plan->desc, Q4_LT_DESC_A_SCALE_PTR, &a_sc_ptr, sizeof(a_sc_ptr)) != 0 ||
+        g_lt.matmulDescSetAttr(plan->desc, Q4_LT_DESC_B_SCALE_PTR, &b_sc_ptr, sizeof(b_sc_ptr)) != 0) return -6;
+    float one = 1.0f, zero = 0.0f;
+    return g_lt.matmul(
+        g_lt.handle, plan->desc,
+        &one,
+        (const void *)(uintptr_t)w_fp8, plan->a_lay,
+        (const void *)(uintptr_t)x_fp8, plan->b_lay,
+        &zero,
+        (const void *)(uintptr_t)y_bf16, plan->c_lay,
+        (void *)(uintptr_t)y_bf16, plan->c_lay,
+        &plan->algo,
+        (void *)(uintptr_t)g_lt.ws_ptr, g_lt.ws_bytes,
+        (void *)(uintptr_t)stream
+    );
+}
+
+static int32_t run_cublaslt_bf16_exl3(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_bf16, uint32_t m) {
+    if (!ensure_cublaslt() || !g_glue.bf16_rot_in || !g_glue.exl3_dequant_bf16) return -6;
+    uint64_t x_sz = ((uint64_t)m * (uint64_t)w->k * 2ull + 255ull) & ~255ull;
+    uint64_t w_sz = ((uint64_t)w->n * (uint64_t)w->k * 2ull + 255ull) & ~255ull;
+    uint64_t sc = ensure_lt_scratch(x_sz + w_sz);
+    if (sc == 0) return -4;
+    uint64_t x_rot = sc;
+    uint64_t w_bf16 = x_rot + x_sz;
+    int32_t rc = g_glue.exl3_dequant_bf16(
+        (const void *)(uintptr_t)w->trellis, (const void *)(uintptr_t)w->svh,
+        (void *)(uintptr_t)w_bf16,
+        (int32_t)w->n, (int32_t)w->k, (int32_t)(w->bpw * 2u), (void *)(uintptr_t)stream
+    );
+    if (rc != 0) return rc;
+    rc = g_glue.bf16_rot_in(
+        (const void *)(uintptr_t)x_bf16, (const void *)(uintptr_t)w->suh,
+        (void *)(uintptr_t)x_rot, (int32_t)m, (int32_t)w->k, (void *)(uintptr_t)stream
+    );
+    if (rc != 0) return rc;
+    return run_cublaslt_bf16_gemm(stream, x_rot, w_bf16, y_bf16, m, w->n, w->k);
+}
+
+static void warmup_cublaslt_plans(void) {
+    static int warmed = 0;
+    if (warmed || !g_drv.initialized) return;
+    warmed = 1;
+    if (!ensure_cublaslt()) return;
+    // Pre-populate common 8K/2K prefill heuristics and trigger cuBLASLt cubin init before request #1.
+    static const uint32_t mx_shapes[][3] = {
+        {8192u, 8192u, 2048u},
+        {8192u, 4096u, 2048u},
+        {8192u, 512u,  2048u},
+        {8192u, 2048u, 512u},
+        {2048u, 8192u, 2048u},
+        {2048u, 4096u, 2048u},
+        {2048u, 512u,  2048u},
+        {2048u, 2048u, 512u},
+        {128u,  128u,  128u},
+    };
+    static const uint32_t bf_shapes[][3] = {
+        {8192u, 2048u, 4096u},
+        {8192u, 1024u, 2048u},
+        {8192u, 512u,  2048u},
+        {8192u, 2048u, 512u},
+        {8192u, 32u,   2048u},
+        {2048u, 8192u, 256u},
+        {2048u, 2048u, 256u},
+        {2048u, 2048u, 4096u},
+        {2048u, 1024u, 2048u},
+        {2048u, 512u,  2048u},
+        {2048u, 2048u, 512u},
+        {2048u, 32u,   2048u},
+        {128u,  128u,  128u},
+    };
+    for (size_t i = 0; i < sizeof(mx_shapes) / sizeof(mx_shapes[0]); ++i) {
+        (void)get_mxfp8_plan(mx_shapes[i][0], mx_shapes[i][1], mx_shapes[i][2], mx_shapes[i][1]);
+    }
+    for (size_t i = 0; i < sizeof(bf_shapes) / sizeof(bf_shapes[0]); ++i) {
+        (void)get_bf16_plan(bf_shapes[i][0], bf_shapes[i][1], bf_shapes[i][2], bf_shapes[i][1]);
+    }
+    // Execute one tiny 128x128x128 BF16 + MXFP8 GEMM so cuBLASLt kernels are loaded onto the GPU now.
+    uint64_t sc = ensure_lt_scratch(1024u * 1024u);
+    if (sc != 0) {
+        g_drv.cuMemsetD8Async((CUdeviceptr)sc, 0, 1024u * 1024u, NULL);
+        (void)run_cublaslt_bf16_gemm(0, sc, sc + 65536u, sc + 131072u, 128u, 128u, 128u);
+        q4_lt_plan_t *mp = get_mxfp8_plan(128u, 128u, 128u, 128u);
+        if (mp && mp->ws_need <= g_lt.ws_bytes) {
+            const void *a_sc = (const void *)(uintptr_t)(sc + 262144u);
+            const void *b_sc = (const void *)(uintptr_t)(sc + 278528u);
+            g_drv.cuMemsetD8Async((CUdeviceptr)(sc + 262144u), 127, 32768u, NULL);
+            if (g_lt.matmulDescSetAttr(mp->desc, Q4_LT_DESC_A_SCALE_PTR, &a_sc, sizeof(a_sc)) == 0 &&
+                g_lt.matmulDescSetAttr(mp->desc, Q4_LT_DESC_B_SCALE_PTR, &b_sc, sizeof(b_sc)) == 0) {
+                float one = 1.0f, zero = 0.0f;
+                (void)g_lt.matmul(g_lt.handle, mp->desc, &one,
+                    (const void *)(uintptr_t)sc, mp->a_lay,
+                    (const void *)(uintptr_t)(sc + 65536u), mp->b_lay,
+                    &zero, (const void *)(uintptr_t)(sc + 131072u), mp->c_lay,
+                    (void *)(uintptr_t)(sc + 131072u), mp->c_lay,
+                    &mp->algo, (void *)(uintptr_t)g_lt.ws_ptr, g_lt.ws_bytes, NULL);
+            }
+        }
+        g_drv.cuStreamSynchronize(NULL);
+    }
+}
+
 static inline int prefill_dense_exact_mode(void) {
     static int cached = -1;
     if (__builtin_expect(cached < 0, 0)) {
         const char *e = getenv("Q4_PREFILL_DENSE_EXACT");
-        cached = (e && e[0]) ? atoi(e) : 6;
+        cached = (e && e[0]) ? atoi(e) : 9;
     }
     return cached;
 }
@@ -3267,11 +4076,36 @@ static int32_t call_p10_dense_prefill(uint64_t stream, const q4_exl3_mat_t *w, u
 }
 
 // Fast prefill linear projection:
-// - Mode 8 (Phase 10 native): exact FP16-TC EXL3 prefill (`k_exl3_dense_prefill_fp16`) for all M > 256 shapes (cos=1.000000).
+// - Mode 9 (default): Wave-9 hybrid cuBLASLt MXFP8 (N >= 4096) + cuBLASLt BF16 (4096->2048, K/V, shared expert).
+// - Mode 10: Wave-9 aggressive cuBLASLt MXFP8 (N >= 4096 or K >= 4096 & N >= 2048) + cuBLASLt BF16 (smaller).
+// - Mode 8 (Phase 10 native): exact FP16-TC EXL3 prefill (`k_exl3_dense_prefill_fp16`) for all M > 256 shapes.
 // - Mode 7 (Phase 10 hybrid): native FP16-TC EXL3 on 4096->2048 (M > 256), MXFP8 elsewhere.
 // - Mode 6 (Sprint 4 baseline): glue FP16-TC `exl3_prefill_tc_k12` on 4096->2048, MXFP8 elsewhere.
+static inline int sh_mxfp8_enabled(void) {
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_SH_MXFP8");
+        cached = (e && e[0]) ? atoi(e) : 1;
+    }
+    return cached;
+}
+
 int32_t q4_cuda_k_exl3_prefill_linear(uint64_t stream, const q4_exl3_mat_t *w, uint64_t x_bf16, uint64_t y_bf16, uint64_t mxfp8_ws, uint64_t mxfp8_ws_bytes, uint64_t split_z, uint64_t counters, uint32_t m, uint32_t flags) {
+    if (flags & (1u << 18)) {
+        return q4_cuda_k_exl3_dense_decode_typed(stream, w, x_bf16, y_bf16, split_z, counters, m, 1, flags);
+    }
     const int mode = prefill_dense_exact_mode();
+    if (m > 256u && (mode == 9 || mode == 10) && !g_in_graph_capture &&
+        (w->bpw == 4u || w->bpw == 5u || w->bpw == 6u || w->bpw == 8u) &&
+        (w->n & 127u) == 0u && (w->k & 127u) == 0u && ensure_cublaslt()) {
+        int is_sh = (w->n == 512u || w->k == 512u);
+        int use_mx = (w->n >= 4096u) || (is_sh && sh_mxfp8_enabled()) || (mode == 10 && w->k >= 4096u && w->n >= 2048u);
+        uint64_t t0 = prof_begin(stream);
+        int32_t rc = use_mx ? run_cublaslt_mxfp8_exl3(stream, w, x_bf16, y_bf16, m)
+                            : run_cublaslt_bf16_exl3(stream, w, x_bf16, y_bf16, m);
+        prof_end(use_mx ? PROF_EXL3_PREFILL : PROF_EXL3_DENSE, t0, stream, m);
+        if (rc == 0) return 0;
+    }
     if (m > 256u && (mode == 8 || (mode == 7 && use_exact_prefill_linear(w))) &&
         g_kern.exl3_dense_decode && (w->bpw == 4u || w->bpw == 6u || w->bpw == 8u) &&
         (w->n & 127u) == 0u && (w->k & 127u) == 0u) {

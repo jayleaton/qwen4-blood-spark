@@ -48,6 +48,24 @@ pub service Cuda {
     fn host_munmap(h: HostMapHandle) -> () fails { CudaError }
     fn host_read_slice(h: HostMapHandle, offset: u64, mut dst: [u8]) -> () fails { CudaError }
     fn prewarm_mmap(h: HostMapHandle, threads: u32) -> u64 fails { CudaError }
+    fn ple_gather_bulk_async(
+        h: HostMapHandle,
+        shard_file_offsets: [u64],
+        shard_rows: [u64],
+        shard_row_bytes: u64,
+        head_offsets: [u64],
+        head_vocab_sizes: [u64],
+        mult0: i64,
+        mult1: i64,
+        mult2: i64,
+        eos_token_id: u32,
+        heads_per_ngram: u32,
+        prev2: u32,
+        prev1: u32,
+        tokens: [u32],
+        dst_dev: DevPtr,
+        stream: StreamHandle,
+    ) -> () fails { CudaError }
     fn host_register(h: HostMapHandle) -> DevPtr fails { CudaError }
     fn host_unregister(h: HostMapHandle) -> () fails { CudaError }
     fn drop_page_cache(path: str) -> () fails { CudaError }
@@ -77,6 +95,7 @@ pub service Cuda {
     fn k_rmsnorm(stream: StreamHandle, x: DevPtr, w: DevPtr, y: DevPtr, m: u32, d: u32, w_dtype: i32, eps: f32, flags: u32) -> () fails { CudaError }
     fn k_qk_norm_rope(stream: StreamHandle, q: DevPtr, k: DevPtr, q_norm_w: DevPtr, k_norm_w: DevPtr, positions: DevPtr, m: u32, nq: u32, nkv: u32, hd: u32, rope_dim: u32, rope_theta: f32, eps: f32, flags: u32) -> () fails { CudaError }
     fn k_hc_down_act(stream: StreamHandle, h_in: DevPtr, w: HcWeightsDesc, act_out: DevPtr, inj_out: DevPtr, split_part: DevPtr, counters: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
+    fn k_hc_inject_down_act(stream: StreamHandle, h_inout: DevPtr, y_prev: DevPtr, inj_prev: DevPtr, w: HcWeightsDesc, act_out: DevPtr, inj_out: DevPtr, split_part: DevPtr, counters: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
     fn k_hc_up_mix(stream: StreamHandle, h_in: DevPtr, w: HcWeightsDesc, act_in: DevPtr, inj_in: DevPtr, x_out: DevPtr, h_out: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
     fn k_exl3_dense_decode(stream: StreamHandle, w: Exl3MatDesc, x_bf16: DevPtr, y_bf16: DevPtr, split_z: DevPtr, counters: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
     fn k_exl3_dequant_to_mxfp8(stream: StreamHandle, w: Exl3MatDesc, dst: Mxfp8MatDesc, flags: u32) -> () fails { CudaError }
@@ -112,6 +131,7 @@ pub service Cuda {
     fn g_dflash2_block_attn(stream: StreamHandle, q: DevPtr, kb: DevPtr, vb: DevPtr, ring_k: DevPtr, ring_v: DevPtr, out: DevPtr, block_rows: u32, nq: u32, nkv: u32, hd: u32, ring_begin: u32, ring_end: u32, ring_rows: u32, window: u32, scale: f32) -> () fails { CudaError }
     fn g_dflash2_selector_walk(stream: StreamHandle, head: HeadScreenDesc, x_bf16: DevPtr, gate_bf16: DevPtr, pred_cb_bf16: DevPtr, succ_cb_bf16: DevPtr, head_scratch: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, anchor_token: u32, rows: u32, rank: u32, flags: u32) -> () fails { CudaError }
     fn g_dflash2_qk_norm_rope_dev(stream: StreamHandle, norm_w: DevPtr, x_inout: DevPtr, meta_dev: DevPtr, m: u32, n_heads: u32, hd: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
+    fn g_dflash2_ring_scatter_dev(stream: StreamHandle, k_in: DevPtr, v_in: DevPtr, ring_k: DevPtr, ring_v: DevPtr, meta_dev: DevPtr, m: u32, kv_width: u32, ring_rows: u32) -> () fails { CudaError }
     fn g_dflash2_block_attn_dev(stream: StreamHandle, q: DevPtr, kb: DevPtr, vb: DevPtr, ring_k: DevPtr, ring_v: DevPtr, meta_dev: DevPtr, out: DevPtr, block_rows: u32, nq: u32, nkv: u32, hd: u32, ring_rows: u32, window: u32, scale: f32) -> () fails { CudaError }
     fn g_dflash2_selector_walk_dev(stream: StreamHandle, head: HeadScreenDesc, x_bf16: DevPtr, gate_bf16: DevPtr, pred_cb_bf16: DevPtr, succ_cb_bf16: DevPtr, meta_dev: DevPtr, head_scratch: DevPtr, out_tokens_i32: DevPtr, out_scores_f32: DevPtr, rows: u32, rank: u32, flags: u32) -> () fails { CudaError }
     fn g_ple_apply_batched(stream: StreamHandle, h_inout: DevPtr, key_raw: DevPtr, val_in: DevPtr, norm_key: DevPtr, norm_query: DevPtr, norm_conv: DevPtr, conv_w_f16: DevPtr, conv_state_base: DevPtr, tmp_gated: DevPtr, tmp_normed: DevPtr, slot_ids: DevPtr, slot_row_off: DevPtr, slot_row_cnt: DevPtr, n_slots: u32, m: u32, d: u32, eps: f32) -> () fails { CudaError }
@@ -128,6 +148,7 @@ pub service Cuda {
     fn g_full_attn_qkv_prep_batched(stream: StreamHandle, q_raw: DevPtr, k_in: DevPtr, v_in: DevPtr, q_nw: DevPtr, k_nw: DevPtr, positions: DevPtr, row_slot: DevPtr, page_table_ptrs: DevPtr, k_cache: DevPtr, v_cache: DevPtr, q_out: DevPtr, q_gate_out: DevPtr, m: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, rope_dim: u32, rope_theta: f32, eps: f32) -> () fails { CudaError }
     fn g_attn_decode_gqa_batched(stream: StreamHandle, q: DevPtr, q_gate: DevPtr, k_cache: DevPtr, v_cache: DevPtr, row_slot: DevPtr, page_table_ptrs: DevPtr, positions: DevPtr, y_out: DevPtr, m: u32, page_size: u32, nq: u32, nkv: u32, hd: u32, scale: f32) -> () fails { CudaError }
     fn g_mxfp8_gemm(stream: StreamHandle, x_bf16: DevPtr, w: Mxfp8MatDesc, y_bf16: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
+    fn g_mxfp8_gate_up_swiglu(stream: StreamHandle, x_bf16: DevPtr, w_gate: Mxfp8MatDesc, w_up: Mxfp8MatDesc, y_bf16: DevPtr, tmp_up_bf16: DevPtr, m: u32, flags: u32) -> () fails { CudaError }
     fn g_kl_row_stats(stream: StreamHandle, logits_f32: DevPtr, ref_top_ix: DevPtr, ref_top_lp: DevPtr, ref_residual: DevPtr, out_kl: DevPtr, out_argmax: DevPtr, m: u32, v: u32, k_ref: u32) -> () fails { CudaError }
 
     fn net_listen(host: str, port: u16) -> i32 fails { CudaError }
@@ -323,6 +344,48 @@ pub layer Live: Cuda needs { Sys } {
         csum
     }
 
+    fn ple_gather_bulk_async(
+        h: HostMapHandle,
+        shard_file_offsets: [u64],
+        shard_rows: [u64],
+        shard_row_bytes: u64,
+        head_offsets: [u64],
+        head_vocab_sizes: [u64],
+        mult0: i64,
+        mult1: i64,
+        mult2: i64,
+        eos_token_id: u32,
+        heads_per_ngram: u32,
+        prev2: u32,
+        prev1: u32,
+        tokens: [u32],
+        dst_dev: DevPtr,
+        stream: StreamHandle,
+    ) -> () fails { CudaError } {
+        check_drv(
+            Sys.ple_gather_bulk_async(
+                h.ptr,
+                h.len,
+                shard_file_offsets,
+                shard_rows,
+                shard_row_bytes,
+                head_offsets,
+                head_vocab_sizes,
+                mult0,
+                mult1,
+                mult2,
+                eos_token_id,
+                heads_per_ngram,
+                prev2,
+                prev1,
+                tokens,
+                dst_dev.raw,
+                stream.raw,
+            ),
+            "ple_gather_bulk_async",
+        )?
+    }
+
     fn host_register(h: HostMapHandle) -> DevPtr fails { CudaError } {
         let dp: u64 = 0u64
         check_drv(Sys.host_register(h.ptr, h.len, mut dp), "cuMemHostRegister")?
@@ -402,6 +465,9 @@ pub layer Live: Cuda needs { Sys } {
 
     fn k_hc_down_act(stream: StreamHandle, h_in: DevPtr, w: HcWeightsDesc, act_out: DevPtr, inj_out: DevPtr, split_part: DevPtr, counters: DevPtr, m: u32, flags: u32) -> () fails { CudaError } {
         check_kern(Sys.k_hc_down_act(stream.raw, h_in.raw, w, act_out.raw, inj_out.raw, split_part.raw, counters.raw, m, flags), "q4_hc_mxfp8_down_act")?
+    }
+    fn k_hc_inject_down_act(stream: StreamHandle, h_inout: DevPtr, y_prev: DevPtr, inj_prev: DevPtr, w: HcWeightsDesc, act_out: DevPtr, inj_out: DevPtr, split_part: DevPtr, counters: DevPtr, m: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.k_hc_inject_down_act(stream.raw, h_inout.raw, y_prev.raw, inj_prev.raw, w, act_out.raw, inj_out.raw, split_part.raw, counters.raw, m, flags), "q4_hc_inject_down_act")?
     }
 
     fn k_hc_up_mix(stream: StreamHandle, h_in: DevPtr, w: HcWeightsDesc, act_in: DevPtr, inj_in: DevPtr, x_out: DevPtr, h_out: DevPtr, m: u32, flags: u32) -> () fails { CudaError } {
@@ -545,6 +611,10 @@ pub layer Live: Cuda needs { Sys } {
         check_kern(Sys.g_dflash2_qk_norm_rope_dev(stream.raw, norm_w.raw, x_inout.raw, meta_dev.raw, m, n_heads, hd, rope_theta, eps), "q4g_dflash2_qk_norm_rope_dev")?
     }
 
+    fn g_dflash2_ring_scatter_dev(stream: StreamHandle, k_in: DevPtr, v_in: DevPtr, ring_k: DevPtr, ring_v: DevPtr, meta_dev: DevPtr, m: u32, kv_width: u32, ring_rows: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_dflash2_ring_scatter_dev(stream.raw, k_in.raw, v_in.raw, ring_k.raw, ring_v.raw, meta_dev.raw, m, kv_width, ring_rows), "q4g_dflash2_ring_scatter_dev")?
+    }
+
     fn g_dflash2_block_attn_dev(stream: StreamHandle, q: DevPtr, kb: DevPtr, vb: DevPtr, ring_k: DevPtr, ring_v: DevPtr, meta_dev: DevPtr, out: DevPtr, block_rows: u32, nq: u32, nkv: u32, hd: u32, ring_rows: u32, window: u32, scale: f32) -> () fails { CudaError } {
         check_kern(Sys.g_dflash2_block_attn_dev(stream.raw, q.raw, kb.raw, vb.raw, ring_k.raw, ring_v.raw, meta_dev.raw, out.raw, block_rows, nq, nkv, hd, ring_rows, window, scale), "q4g_dflash2_block_attn_dev")?
     }
@@ -607,6 +677,10 @@ pub layer Live: Cuda needs { Sys } {
 
     fn g_mxfp8_gemm(stream: StreamHandle, x_bf16: DevPtr, w: Mxfp8MatDesc, y_bf16: DevPtr, m: u32, flags: u32) -> () fails { CudaError } {
         check_kern(Sys.g_mxfp8_gemm(stream.raw, x_bf16.raw, w, y_bf16.raw, m, flags), "q4g_mxfp8_gemm_small_m")?
+    }
+
+    fn g_mxfp8_gate_up_swiglu(stream: StreamHandle, x_bf16: DevPtr, w_gate: Mxfp8MatDesc, w_up: Mxfp8MatDesc, y_bf16: DevPtr, tmp_up_bf16: DevPtr, m: u32, flags: u32) -> () fails { CudaError } {
+        check_kern(Sys.g_mxfp8_gate_up_swiglu(stream.raw, x_bf16.raw, w_gate, w_up, y_bf16.raw, tmp_up_bf16.raw, m, flags), "q4g_mxfp8_gate_up_swiglu")?
     }
 
     fn g_kl_row_stats(stream: StreamHandle, logits_f32: DevPtr, ref_top_ix: DevPtr, ref_top_lp: DevPtr, ref_residual: DevPtr, out_kl: DevPtr, out_argmax: DevPtr, m: u32, v: u32, k_ref: u32) -> () fails { CudaError } {
@@ -716,6 +790,24 @@ pub layer Mock: Cuda {
         for b in mut dst { b = 0u8 }
     }
     fn prewarm_mmap(_h: HostMapHandle, _threads: u32) -> u64 fails { CudaError } { 0u64 }
+    fn ple_gather_bulk_async(
+        _h: HostMapHandle,
+        _shard_file_offsets: [u64],
+        _shard_rows: [u64],
+        _shard_row_bytes: u64,
+        _head_offsets: [u64],
+        _head_vocab_sizes: [u64],
+        _mult0: i64,
+        _mult1: i64,
+        _mult2: i64,
+        _eos_token_id: u32,
+        _heads_per_ngram: u32,
+        _prev2: u32,
+        _prev1: u32,
+        _tokens: [u32],
+        _dst_dev: DevPtr,
+        _stream: StreamHandle,
+    ) -> () fails { CudaError } {}
     fn host_register(h: HostMapHandle) -> DevPtr fails { CudaError } { DevPtr { raw: h.ptr } }
     fn host_unregister(_h: HostMapHandle) -> () fails { CudaError } {}
     fn drop_page_cache(_path: str) -> () fails { CudaError } {}
@@ -741,6 +833,7 @@ pub layer Mock: Cuda {
     fn k_rmsnorm(_s: StreamHandle, _x: DevPtr, _w: DevPtr, _y: DevPtr, _m: u32, _d: u32, _dt: i32, _ep: f32, _fl: u32) -> () fails { CudaError } {}
     fn k_qk_norm_rope(_s: StreamHandle, _q: DevPtr, _k: DevPtr, _qw: DevPtr, _kw: DevPtr, _pos: DevPtr, _m: u32, _nq: u32, _nkv: u32, _hd: u32, _rd: u32, _th: f32, _ep: f32, _fl: u32) -> () fails { CudaError } {}
     fn k_hc_down_act(_s: StreamHandle, _h: DevPtr, _w: HcWeightsDesc, _act: DevPtr, _inj: DevPtr, _sp: DevPtr, _cnt: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
+    fn k_hc_inject_down_act(_s: StreamHandle, _h: DevPtr, _y: DevPtr, _ip: DevPtr, _w: HcWeightsDesc, _act: DevPtr, _inj: DevPtr, _sp: DevPtr, _cnt: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
     fn k_hc_up_mix(_s: StreamHandle, _h: DevPtr, _w: HcWeightsDesc, _act: DevPtr, _inj: DevPtr, _xo: DevPtr, _ho: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
     fn k_exl3_dense_decode(_s: StreamHandle, _w: Exl3MatDesc, _x: DevPtr, _y: DevPtr, _sz: DevPtr, _cnt: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
     fn k_exl3_dequant_to_mxfp8(_s: StreamHandle, _w: Exl3MatDesc, _dst: Mxfp8MatDesc, _fl: u32) -> () fails { CudaError } {}
@@ -785,6 +878,7 @@ pub layer Mock: Cuda {
     fn g_ple_conv_replay_batched(_s: StreamHandle, _gk: DevPtr, _cs: DevPtr, _si: DevPtr, _so: DevPtr, _sa: DevPtr, _ns: u32, _ch: u32) -> () fails { CudaError } {}
     fn g_dflash2_qk_norm_rope_batched(_s: StreamHandle, _nw: DevPtr, _x: DevPtr, _p: DevPtr, _m: u32, _nh: u32, _hd: u32, _th: f32, _ep: f32) -> () fails { CudaError } {}
     fn g_dflash2_ring_scatter_batched(_s: StreamHandle, _ki: DevPtr, _vi: DevPtr, _rk: DevPtr, _rv: DevPtr, _rs: DevPtr, _p: DevPtr, _m: u32, _kw: u32, _rsl: u32, _nl: u32, _l: u32, _rr: u32) -> () fails { CudaError } {}
+    fn g_dflash2_ring_scatter_dev(_s: StreamHandle, _ki: DevPtr, _vi: DevPtr, _rk: DevPtr, _rv: DevPtr, _md: DevPtr, _m: u32, _kw: u32, _rr: u32) -> () fails { CudaError } {}
     fn g_dflash2_block_attn_batched(_s: StreamHandle, _q: DevPtr, _kb: DevPtr, _vb: DevPtr, _rk: DevPtr, _rv: DevPtr, _si: DevPtr, _rb: DevPtr, _re: DevPtr, _o: DevPtr, _ns: u32, _bl: u32, _nq: u32, _nkv: u32, _hd: u32, _rsl: u32, _nl: u32, _l: u32, _rr: u32, _w: u32, _sc: f32) -> () fails { CudaError } {}
     fn g_dflash2_gather_masks(_s: StreamHandle, _src: DevPtr, _dst: DevPtr, _ns: u32, _bl: u32, _kd: u32, _d: u32) -> () fails { CudaError } {}
     fn g_dflash2_selector_walk_batched(_s: StreamHandle, _h: HeadScreenDesc, _x: DevPtr, _g: DevPtr, _pc: DevPtr, _sc: DevPtr, _at: DevPtr, _hs: DevPtr, _ot: DevPtr, _os: DevPtr, _ns: u32, _kd: u32, _rk: u32, _fl: u32) -> () fails { CudaError } {}
@@ -792,6 +886,7 @@ pub layer Mock: Cuda {
     fn g_full_attn_qkv_prep_batched(_s: StreamHandle, _qr: DevPtr, _ki: DevPtr, _vi: DevPtr, _qn: DevPtr, _kn: DevPtr, _p: DevPtr, _rs: DevPtr, _pt: DevPtr, _kc: DevPtr, _vc: DevPtr, _qo: DevPtr, _qg: DevPtr, _m: u32, _ps: u32, _nq: u32, _nkv: u32, _hd: u32, _rd: u32, _rt: f32, _ep: f32) -> () fails { CudaError } {}
     fn g_attn_decode_gqa_batched(_s: StreamHandle, _q: DevPtr, _qg: DevPtr, _kc: DevPtr, _vc: DevPtr, _rs: DevPtr, _pt: DevPtr, _p: DevPtr, _y: DevPtr, _m: u32, _ps: u32, _nq: u32, _nkv: u32, _hd: u32, _sc: f32) -> () fails { CudaError } {}
     fn g_mxfp8_gemm(_s: StreamHandle, _x: DevPtr, _w: Mxfp8MatDesc, _y: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
+    fn g_mxfp8_gate_up_swiglu(_s: StreamHandle, _x: DevPtr, _wg: Mxfp8MatDesc, _wu: Mxfp8MatDesc, _y: DevPtr, _tu: DevPtr, _m: u32, _fl: u32) -> () fails { CudaError } {}
     fn g_kl_row_stats(_s: StreamHandle, _l: DevPtr, _ix: DevPtr, _lp: DevPtr, _res: DevPtr, _ok: DevPtr, _oa: DevPtr, _m: u32, _v: u32, _kr: u32) -> () fails { CudaError } {}
 
     fn net_listen(_host: str, _port: u16) -> i32 fails { CudaError } { -1i32 }

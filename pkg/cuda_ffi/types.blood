@@ -11,6 +11,7 @@ pub const FLAG_LOGITS_FULL: u32 = 32u32
 pub const FLAG_XSM_ELIDE: u32 = 64u32
 pub const FLAG_CAUSAL: u32 = 128u32
 pub const FLAG_ACCUM_OUT: u32 = 256u32
+pub const FLAG_DET_PREFILL: u32 = 262144u32
 
 pub const DTYPE_F16: i32 = 0i32
 pub const DTYPE_BF16: i32 = 1i32

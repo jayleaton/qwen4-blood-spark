@@ -12,6 +12,8 @@ pub struct ServeOptions {
     pub port: u16
     pub max_requests: u64
     pub mock_mode: bool
+    pub disable_cuda_graph: bool
+    pub enable_dflash_chain: bool
 }
 
 pub fn ServeOptions.default() -> ServeOptions {
@@ -24,6 +26,8 @@ pub fn ServeOptions.default() -> ServeOptions {
         port: 8000u16,
         max_requests: 0u64,
         mock_mode: false,
+        disable_cuda_graph: false,
+        enable_dflash_chain: false,
     }
 }
 
@@ -125,14 +129,14 @@ priv layer LiveTargetAndDrafter(
         if n_out == 0u64 { return }
         let res = std.sync.Shared.with_mutex<EngineBundle, Result<Vec<u32>, model.Error>>(bundle, |mut b: EngineBundle| -> Result<Vec<u32>, model.Error> {
             let tmp: Vec<u32> = Vec.filled(n_out, 0u32)
-            // Keep short-prompt (<= 256 tok) concurrent prefill sub-batches <= 256 rows so they stay on the
-            // 0-ULP [ROW0-INV] exact EXL3/HC/MoE path matching single-request plain prefill regardless of arrival timing.
+            // Pack short-prompt (<= 256 tok) concurrent prefill requests into one single 0-ULP [ROW0-INV]
+            // deterministic pass (FLAG_DET_PREFILL) up to 4,096 rows so distinct.n32 runs in 1 pass instead of 7.
             let start: u64 = 0u64
             while start < n_out {
                 let end: u64 = start + 1u64
                 if tok_counts[start] <= 256u32 {
                     let sub_m: u32 = tok_counts[start]
-                    while end < n_out && tok_counts[end] <= 256u32 && sub_m + tok_counts[end] <= 256u32 {
+                    while end < n_out && tok_counts[end] <= 256u32 && sub_m + tok_counts[end] <= 4096u32 {
                         sub_m += tok_counts[end]
                         end += 1u64
                     }
@@ -1079,6 +1083,7 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
             return 2u8
         }
         let ecfg = model.EngineConfig.default()
+        if options.disable_cuda_graph { ecfg.enable_cuda_graph = false }
         let lopts = weights.LoadOptions.default()
         try {
             model.Qwen4Engine.load_from_dir(mdir, options.kernels_so, ecfg, lopts, true)?
@@ -1092,7 +1097,9 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
 
     let drafter = if !options.mock_mode && options.drafter_dir is .Some(ddir) {
         try {
-            model.Dflash2Drafter.load_from_dir(ddir, options.drafter_bits, engine.stream)?
+            let d0 = model.Dflash2Drafter.load_from_dir(ddir, options.drafter_bits, engine.stream)?
+            d0.enable_chain_step2 = options.enable_dflash_chain
+            move d0
         } catch {
             e => {
                 print_line("ERROR: dflash2 drafter load failed: ${e}")

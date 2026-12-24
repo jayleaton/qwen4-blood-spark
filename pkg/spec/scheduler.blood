@@ -420,18 +420,20 @@ pub fn Scheduler.step_once(
         }
     }
 
-    // 1. Chunked prefill pass (interleaved chunk size when decode slots are waiting)
+    // 1. Chunked prefill pass (interleaved chunk size when decode slots are waiting;
+    //    when solo with no waiting decode slots, pass full remaining prompt to `prefill_range`
+    //    so intermediate 8K chunks skip final HC, LM head, tap copies, and host syncs).
     if prefill_idx < sched.slots.len() {
-        let chunk_cap: u64 = if decode_indices.len() > 0u64 {
-            sched.config.chunk_interleaved
-        } else {
-            sched.config.chunk_solo
-        }
         let slot_id: u32 = sched.slots[prefill_idx].slot_id
         let pos: u64 = sched.slots[prefill_idx].prefill_pos
         let total: u64 = sched.slots[prefill_idx].prompt_tokens.len()
         let rem: u64 = total - pos
-        let take: u64 = if rem < chunk_cap { rem } else { chunk_cap }
+        let take: u64 = if decode_indices.len() > 0u64 {
+            let cap = sched.config.chunk_interleaved
+            if rem < cap { rem } else { cap }
+        } else {
+            rem
+        }
         let chunk_slice: [u32] = sched.slots[prefill_idx].prompt_tokens.view_of()[pos..(pos + take)]
         sched.slots[prefill_idx].state = .Prefilling
         let next_tok: u32 = TargetModel.prefill_chunk(slot_id, chunk_slice, pos)?

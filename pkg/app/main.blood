@@ -423,6 +423,12 @@ priv fn parse_serve_options() -> ServeOptions needs { std.sys.Env } {
         if arg == "--mock" {
             opts.mock_mode = true
             i += 1u64
+        } else if arg == "--no-graph" {
+            opts.disable_cuda_graph = true
+            i += 1u64
+        } else if arg == "--dflash-chain" {
+            opts.enable_dflash_chain = true
+            i += 1u64
         } else if arg == "--model" {
             opts.model_dir = std.sys.Env.arg(i + 1u64)
             i += 2u64

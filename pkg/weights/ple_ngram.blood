@@ -14,6 +14,8 @@ pub struct PleShardSlice {
 pub struct PleNgramTable {
     pub file: SafetensorsFile
     pub shards: Vec<PleShardSlice>
+    pub shard_file_offsets: Vec<u64>
+    pub shard_rows_vec: Vec<u64>
     pub multipliers: [i64; 3]
     pub head_offsets: Vec<u64>
     pub head_vocab_sizes: Vec<u64>
@@ -107,6 +109,8 @@ pub fn PleNgramTable.open(model_dir: str, config: Qwen4Config) -> PleNgramTable 
     }
 
     let shards: Vec<PleShardSlice> = Vec.with_capacity<PleShardSlice>(config.split_ngram_parts.to_u64())
+    let shard_file_offsets: Vec<u64> = Vec.with_capacity<u64>(config.split_ngram_parts.to_u64())
+    let shard_rows_vec: Vec<u64> = Vec.with_capacity<u64>(config.split_ngram_parts.to_u64())
     let cum_rows: u64 = 0u64
     for i in 0u32..config.split_ngram_parts {
         let key = "${base_key}.ngram_embedding.shard_${i}.weight"
@@ -120,6 +124,8 @@ pub fn PleNgramTable.open(model_dir: str, config: Qwen4Config) -> PleNgramTable 
         let dim = tm.shape[1]
         let row_bytes = dim * 2u64 // BF16
         shards.push(PleShardSlice { file_offset: tm.file_offset, start_row: cum_rows, rows, dim, row_bytes })
+        shard_file_offsets.push(tm.file_offset)
+        shard_rows_vec.push(rows)
         cum_rows += rows
     }
 
@@ -152,6 +158,8 @@ pub fn PleNgramTable.open(model_dir: str, config: Qwen4Config) -> PleNgramTable 
     PleNgramTable {
         file: sf,
         shards,
+        shard_file_offsets,
+        shard_rows_vec,
         multipliers: mults,
         head_offsets,
         head_vocab_sizes,
@@ -218,6 +226,40 @@ pub fn PleNgramTable.gather_token_into(
         written += sh.row_bytes
     }
     written
+}
+
+/// Bulk multi-threaded C gather directly from mmap into pinned host staging + async HtoD upload.
+pub fn PleNgramTable.gather_tokens_to_dev_async(
+    tbl: PleNgramTable,
+    prev2: u32,
+    prev1: u32,
+    tokens: [u32],
+    dst_dev: cuda_ffi.DevPtr,
+    stream: cuda_ffi.StreamHandle,
+) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    if tbl.shards.is_empty() || tokens.is_empty() { return }
+    try {
+        cuda_ffi.Cuda.ple_gather_bulk_async(
+            tbl.file.mapping,
+            tbl.shard_file_offsets.view_of(),
+            tbl.shard_rows_vec.view_of(),
+            tbl.shards[0].row_bytes,
+            tbl.head_offsets.view_of(),
+            tbl.head_vocab_sizes.view_of(),
+            tbl.multipliers[0],
+            tbl.multipliers[1],
+            tbl.multipliers[2],
+            tbl.eos_token_id,
+            tbl.heads_per_ngram,
+            prev2,
+            prev1,
+            tokens,
+            dst_dev,
+            stream,
+        )?
+    } catch {
+        e => fail from_cuda(move e)
+    }
 }
 
 pub fn PleNgramTable.close(move tbl: PleNgramTable) -> () needs { cuda_ffi.Cuda } fails { Error } {

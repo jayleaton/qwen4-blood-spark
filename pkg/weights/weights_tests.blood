@@ -112,6 +112,24 @@ priv layer FsBackedMock(file_bytes: Vec<u8>): cuda_ffi.Cuda {
         }
     }
     fn prewarm_mmap(_h: cuda_ffi.HostMapHandle, _threads: u32) -> u64 fails { cuda_ffi.CudaError } { file_bytes.len() }
+    fn ple_gather_bulk_async(
+        _h: cuda_ffi.HostMapHandle,
+        _shard_file_offsets: [u64],
+        _shard_rows: [u64],
+        _shard_row_bytes: u64,
+        _head_offsets: [u64],
+        _head_vocab_sizes: [u64],
+        _mult0: i64,
+        _mult1: i64,
+        _mult2: i64,
+        _eos_token_id: u32,
+        _heads_per_ngram: u32,
+        _prev2: u32,
+        _prev1: u32,
+        _tokens: [u32],
+        _dst_dev: cuda_ffi.DevPtr,
+        _stream: cuda_ffi.StreamHandle,
+    ) -> () fails { cuda_ffi.CudaError } {}
     fn host_register(h: cuda_ffi.HostMapHandle) -> cuda_ffi.DevPtr fails { cuda_ffi.CudaError } { cuda_ffi.DevPtr { raw: h.ptr } }
     fn host_unregister(_h: cuda_ffi.HostMapHandle) -> () fails { cuda_ffi.CudaError } {}
     fn drop_page_cache(_path: str) -> () fails { cuda_ffi.CudaError } {}
@@ -130,6 +148,7 @@ priv layer FsBackedMock(file_bytes: Vec<u8>): cuda_ffi.Cuda {
     fn k_rmsnorm(_s: cuda_ffi.StreamHandle, _x: cuda_ffi.DevPtr, _w: cuda_ffi.DevPtr, _y: cuda_ffi.DevPtr, _m: u32, _d: u32, _dt: i32, _ep: f32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
     fn k_qk_norm_rope(_s: cuda_ffi.StreamHandle, _q: cuda_ffi.DevPtr, _k: cuda_ffi.DevPtr, _qw: cuda_ffi.DevPtr, _kw: cuda_ffi.DevPtr, _p: cuda_ffi.DevPtr, _m: u32, _nq: u32, _nkv: u32, _hd: u32, _rd: u32, _th: f32, _ep: f32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
     fn k_hc_down_act(_s: cuda_ffi.StreamHandle, _h: cuda_ffi.DevPtr, _w: cuda_ffi.HcWeightsDesc, _a: cuda_ffi.DevPtr, _i: cuda_ffi.DevPtr, _sp: cuda_ffi.DevPtr, _c: cuda_ffi.DevPtr, _m: u32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn k_hc_inject_down_act(_s: cuda_ffi.StreamHandle, _h: cuda_ffi.DevPtr, _y: cuda_ffi.DevPtr, _ip: cuda_ffi.DevPtr, _w: cuda_ffi.HcWeightsDesc, _a: cuda_ffi.DevPtr, _i: cuda_ffi.DevPtr, _sp: cuda_ffi.DevPtr, _c: cuda_ffi.DevPtr, _m: u32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
     fn k_hc_up_mix(_s: cuda_ffi.StreamHandle, _h: cuda_ffi.DevPtr, _w: cuda_ffi.HcWeightsDesc, _a: cuda_ffi.DevPtr, _i: cuda_ffi.DevPtr, _xo: cuda_ffi.DevPtr, _ho: cuda_ffi.DevPtr, _m: u32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
     fn k_exl3_dense_decode(_s: cuda_ffi.StreamHandle, _w: cuda_ffi.Exl3MatDesc, _x: cuda_ffi.DevPtr, _y: cuda_ffi.DevPtr, _sz: cuda_ffi.DevPtr, _c: cuda_ffi.DevPtr, _m: u32, _f: u32) -> () fails { cuda_ffi.CudaError } {}
     fn k_exl3_dequant_to_mxfp8(_s: cuda_ffi.StreamHandle, _w: cuda_ffi.Exl3MatDesc, _d: cuda_ffi.Mxfp8MatDesc, _f: u32) -> () fails { cuda_ffi.CudaError } {}
@@ -174,6 +193,7 @@ priv layer FsBackedMock(file_bytes: Vec<u8>): cuda_ffi.Cuda {
     fn g_ple_conv_replay_batched(_s: cuda_ffi.StreamHandle, _gk: cuda_ffi.DevPtr, _cs: cuda_ffi.DevPtr, _si: cuda_ffi.DevPtr, _so: cuda_ffi.DevPtr, _sa: cuda_ffi.DevPtr, _ns: u32, _ch: u32) -> () fails { cuda_ffi.CudaError } {}
     fn g_dflash2_qk_norm_rope_batched(_s: cuda_ffi.StreamHandle, _nw: cuda_ffi.DevPtr, _x: cuda_ffi.DevPtr, _p: cuda_ffi.DevPtr, _m: u32, _nh: u32, _hd: u32, _th: f32, _ep: f32) -> () fails { cuda_ffi.CudaError } {}
     fn g_dflash2_ring_scatter_batched(_s: cuda_ffi.StreamHandle, _ki: cuda_ffi.DevPtr, _vi: cuda_ffi.DevPtr, _rk: cuda_ffi.DevPtr, _rv: cuda_ffi.DevPtr, _rs: cuda_ffi.DevPtr, _p: cuda_ffi.DevPtr, _m: u32, _kw: u32, _rsl: u32, _nl: u32, _l: u32, _rr: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn g_dflash2_ring_scatter_dev(_s: cuda_ffi.StreamHandle, _ki: cuda_ffi.DevPtr, _vi: cuda_ffi.DevPtr, _rk: cuda_ffi.DevPtr, _rv: cuda_ffi.DevPtr, _md: cuda_ffi.DevPtr, _m: u32, _kw: u32, _rr: u32) -> () fails { cuda_ffi.CudaError } {}
     fn g_dflash2_block_attn_batched(_s: cuda_ffi.StreamHandle, _q: cuda_ffi.DevPtr, _kb: cuda_ffi.DevPtr, _vb: cuda_ffi.DevPtr, _rk: cuda_ffi.DevPtr, _rv: cuda_ffi.DevPtr, _si: cuda_ffi.DevPtr, _rb: cuda_ffi.DevPtr, _re: cuda_ffi.DevPtr, _o: cuda_ffi.DevPtr, _ns: u32, _bl: u32, _nq: u32, _nkv: u32, _hd: u32, _rsl: u32, _nl: u32, _l: u32, _rr: u32, _w: u32, _sc: f32) -> () fails { cuda_ffi.CudaError } {}
     fn g_dflash2_gather_masks(_s: cuda_ffi.StreamHandle, _src: cuda_ffi.DevPtr, _dst: cuda_ffi.DevPtr, _ns: u32, _bl: u32, _kd: u32, _d: u32) -> () fails { cuda_ffi.CudaError } {}
     fn g_dflash2_selector_walk_batched(_s: cuda_ffi.StreamHandle, _h: cuda_ffi.HeadScreenDesc, _x: cuda_ffi.DevPtr, _g: cuda_ffi.DevPtr, _pc: cuda_ffi.DevPtr, _sc: cuda_ffi.DevPtr, _at: cuda_ffi.DevPtr, _hs: cuda_ffi.DevPtr, _ot: cuda_ffi.DevPtr, _os: cuda_ffi.DevPtr, _ns: u32, _kd: u32, _rk: u32, _fl: u32) -> () fails { cuda_ffi.CudaError } {}
@@ -181,6 +201,7 @@ priv layer FsBackedMock(file_bytes: Vec<u8>): cuda_ffi.Cuda {
     fn g_full_attn_qkv_prep_batched(_s: cuda_ffi.StreamHandle, _qr: cuda_ffi.DevPtr, _ki: cuda_ffi.DevPtr, _vi: cuda_ffi.DevPtr, _qn: cuda_ffi.DevPtr, _kn: cuda_ffi.DevPtr, _p: cuda_ffi.DevPtr, _rs: cuda_ffi.DevPtr, _pp: cuda_ffi.DevPtr, _kc: cuda_ffi.DevPtr, _vc: cuda_ffi.DevPtr, _qo: cuda_ffi.DevPtr, _qg: cuda_ffi.DevPtr, _m: u32, _ps: u32, _nq: u32, _nkv: u32, _hd: u32, _rd: u32, _rt: f32, _ep: f32) -> () fails { cuda_ffi.CudaError } {}
     fn g_attn_decode_gqa_batched(_s: cuda_ffi.StreamHandle, _q: cuda_ffi.DevPtr, _qg: cuda_ffi.DevPtr, _kc: cuda_ffi.DevPtr, _vc: cuda_ffi.DevPtr, _rs: cuda_ffi.DevPtr, _pp: cuda_ffi.DevPtr, _p: cuda_ffi.DevPtr, _y: cuda_ffi.DevPtr, _m: u32, _ps: u32, _nq: u32, _nkv: u32, _hd: u32, _sc: f32) -> () fails { cuda_ffi.CudaError } {}
     fn g_mxfp8_gemm(_s: cuda_ffi.StreamHandle, _x: cuda_ffi.DevPtr, _w: cuda_ffi.Mxfp8MatDesc, _y: cuda_ffi.DevPtr, _m: u32, _fl: u32) -> () fails { cuda_ffi.CudaError } {}
+    fn g_mxfp8_gate_up_swiglu(_s: cuda_ffi.StreamHandle, _x: cuda_ffi.DevPtr, _wg: cuda_ffi.Mxfp8MatDesc, _wu: cuda_ffi.Mxfp8MatDesc, _y: cuda_ffi.DevPtr, _tu: cuda_ffi.DevPtr, _m: u32, _fl: u32) -> () fails { cuda_ffi.CudaError } {}
     fn g_kl_row_stats(_s: cuda_ffi.StreamHandle, _l: cuda_ffi.DevPtr, _ix: cuda_ffi.DevPtr, _lp: cuda_ffi.DevPtr, _rs: cuda_ffi.DevPtr, _kl: cuda_ffi.DevPtr, _am: cuda_ffi.DevPtr, _m: u32, _v: u32, _kr: u32) -> () fails { cuda_ffi.CudaError } {}
     fn net_listen(_h: str, _p: u16) -> i32 fails { cuda_ffi.CudaError } { -1i32 }
     fn net_accept_nb(_l: i32) -> i32 fails { cuda_ffi.CudaError } { -1i32 }
