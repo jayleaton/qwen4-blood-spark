@@ -306,6 +306,7 @@ k_head_screen_fused(const __nv_bfloat16* __restrict__ x,
                     float* __restrict__ row_lb,
                     __nv_bfloat16* __restrict__ logits_out,
                     int m, int v, int k, uint32_t flags) {
+    pdl_launch();
     const int blk = static_cast<int>(blockIdx.x);   // 0..3879
     const int nb = v >> 6;
     if (blk >= nb) return;
@@ -413,7 +414,6 @@ k_head_screen_fused(const __nv_bfloat16* __restrict__ x,
         atomicMaxFloat(&row_lb[0], bm - margin);
     }
     (void)m;
-    pdl_launch();
 }
 
 // Fast BN=128 (2 blocks/CTA) M=1 Shadow LM-Head Screen:
@@ -431,6 +431,7 @@ k_head_screen_m1_bn128(const __nv_bfloat16* __restrict__ x,
                        float* __restrict__ row_lb,
                        __nv_bfloat16* __restrict__ logits_out,
                        int v, int k, uint32_t flags) {
+    pdl_launch();
     const int blk0 = static_cast<int>(blockIdx.x) * 2;
     const int nb   = v >> 6;
     if (blk0 >= nb) return;
@@ -564,7 +565,6 @@ k_head_screen_m1_bn128(const __nv_bfloat16* __restrict__ x,
         bub_out[blk0 + s_id]  = bm + margin;
         atomicMaxFloat(&row_lb[0], bm - margin);
     }
-    pdl_launch();
 }
 
 // ============================================================================
@@ -590,6 +590,7 @@ k_head_screen_fused_tc(const __nv_bfloat16* __restrict__ x,
                        float* __restrict__ row_lb,
                        __nv_bfloat16* __restrict__ logits_out,
                        int m, int v, int k, uint32_t flags) {
+    pdl_launch();
     constexpr int MAX_M = M_TILES * 16;
     const int blk = static_cast<int>(blockIdx.x);   // 0..3879
     const int nb = v >> 6;
@@ -818,7 +819,6 @@ k_head_screen_fused_tc(const __nv_bfloat16* __restrict__ x,
         bub_out[static_cast<size_t>(tid) * nb + blk]  = bm + margin;
         atomicMaxFloat(&row_lb[tid], bm - margin);
     }
-    pdl_launch();
 }
 
 // ============================================================================
@@ -843,6 +843,7 @@ k_head_screen_fused_tc_wide(const __nv_bfloat16* __restrict__ x,
                             float* __restrict__ row_lb,
                             __nv_bfloat16* __restrict__ logits_out,
                             int m, int v, int k, uint32_t flags) {
+    pdl_launch();
     constexpr int MAX_M = M_TILES * 16;
     const int blk = static_cast<int>(blockIdx.x);   // 0..3879
     const int nb = v >> 6;
@@ -1043,7 +1044,6 @@ k_head_screen_fused_tc_wide(const __nv_bfloat16* __restrict__ x,
         bub_out[static_cast<size_t>(tid) * nb + blk]  = bm + margin;
         atomicMaxFloat(&row_lb[tid], bm - margin);
     }
-    pdl_launch();
 }
 
 // ============================================================================
@@ -1068,6 +1068,7 @@ k_head_select_compact(const float* __restrict__ bmax,
                       uint32_t* __restrict__ uni_masks,
                       uint32_t* __restrict__ uni_count,
                       int m, int nb, int min_hot, int max_hot) {
+    pdl_launch();
     pdl_wait();
     extern __shared__ uint32_t s_masks[];  // [nb] bitmask of active rows per block
     __shared__ uint32_t hist[256];
@@ -1140,8 +1141,6 @@ k_head_select_compact(const float* __restrict__ bmax,
                 }
             }
             if (tid == 0) *uni_count = surv_cnt;
-            __syncthreads();
-            pdl_launch();
             return;
         }
 
@@ -1252,8 +1251,6 @@ k_head_select_compact(const float* __restrict__ bmax,
             }
         }
         if (tid == 0) *uni_count = (total_picked < total_cap) ? total_picked : total_cap;
-        __syncthreads();
-        pdl_launch();
         return;
     }
 
@@ -1277,8 +1274,6 @@ k_head_select_compact(const float* __restrict__ bmax,
                 }
             }
             if (tid == 0) *uni_count = surv_cnt;
-            __syncthreads();
-            pdl_launch();
             return;
         }
     }
@@ -1415,7 +1410,6 @@ k_head_select_compact(const float* __restrict__ bmax,
         const uint32_t tot = s_base;
         *uni_count = (tot < total_cap) ? tot : total_cap;
     }
-    pdl_launch();
     (void)min_hot;
 }
 
@@ -1441,6 +1435,7 @@ k_head_rescore_exl3_exact(const __nv_bfloat16* __restrict__ x,
                           float* __restrict__ out_scores,
                           int m, int v, int k, uint32_t flags, bool use_g_xh) {
     // Grid: (max_hot_total) CTAs, early-exit if blockIdx.x >= *uni_count (graph-capture safe!)
+    pdl_launch();
     pdl_wait();
     const uint32_t ucnt = ld_u32_pdl(uni_count);
     if (blockIdx.x >= ucnt) return;
@@ -1679,7 +1674,6 @@ k_head_rescore_exl3_exact(const __nv_bfloat16* __restrict__ x,
             if (out_tokens) out_tokens[tid] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best & 0xFFFFFFFFull));
         }
     }
-    pdl_launch();
 }
 
 // ============================================================================
@@ -1697,6 +1691,7 @@ k_head_prep_x_and_init(const __nv_bfloat16* __restrict__ x,
                        float* __restrict__ out_scores,
                        int32_t* __restrict__ out_tokens,
                        int m, int k, int nb, bool zero_uni_masks, bool prep_xh) {
+    pdl_launch();
     __shared__ float warp_ss[8];
     const int r    = static_cast<int>(blockIdx.x);
     const int tid  = static_cast<int>(threadIdx.x);
@@ -1787,7 +1782,6 @@ k_head_prep_x_and_init(const __nv_bfloat16* __restrict__ x,
             m_ptr[i] = make_uint4(0u, 0u, 0u, 0u);
         }
     }
-    pdl_launch();
 }
 
 // ============================================================================
@@ -1819,6 +1813,7 @@ k_head_screen_tc_bn128(const uint32_t* __restrict__ q4_w,
                        float* __restrict__ row_lb,
                        __nv_bfloat16* __restrict__ logits_out,
                        int m, int v, int k, uint32_t flags) {
+    pdl_launch();
     constexpr int MAX_M    = WM_CNT * MT_PER_W * 16;
     constexpr int NTHREADS = WM_CNT * WN_CNT * 32;
     constexpr int N8_PER_W = (BLKS_PER_CTA * 8) / WN_CNT;  // 2 or 4
@@ -2109,7 +2104,6 @@ k_head_screen_tc_bn128(const uint32_t* __restrict__ q4_w,
             atomicMaxFloat(&row_lb[rg], bm - margin);
         }
     }
-    pdl_launch();
 }
 
 // ============================================================================
@@ -2124,6 +2118,7 @@ k_head_select_rows_wide(const float* __restrict__ bmax,
                         const float* __restrict__ bub,
                         const float* __restrict__ row_lb,
                         int m, int nb, int max_hot) {
+    pdl_launch();
     __shared__ uint32_t s_picked[Q4_HEAD_MAX_NB >> 5];  // 128 u32 = 512 B (1 bit/block)
     __shared__ uint32_t hist[256];
     __shared__ uint32_t warp_cnt[8];
@@ -2208,7 +2203,6 @@ k_head_select_rows_wide(const float* __restrict__ bmax,
                     atomicOr(&g_head_uni_masks[tid + (i << 8)][rw], rbit);
                 }
             }
-            pdl_launch();
             return;
         }
 
@@ -2286,7 +2280,6 @@ k_head_select_rows_wide(const float* __restrict__ bmax,
 
         radix_pick_reg(k_bmax_reg, k_bmax, false);
         if (k_bub > 0) radix_pick_reg(k_bub_reg, k_bub, true);
-        pdl_launch();
         return;
     }
 
@@ -2305,7 +2298,6 @@ k_head_select_rows_wide(const float* __restrict__ bmax,
                 atomicOr(&g_head_uni_masks[b][rw], rbit);
             }
         }
-        pdl_launch();
         return;
     }
 
@@ -2374,11 +2366,11 @@ k_head_select_rows_wide(const float* __restrict__ bmax,
 
     radix_pick(bmax_r, k_bmax, false);
     if (k_bub > 0) radix_pick(bub_r, k_bub, true);
-    pdl_launch();
 }
 
 __global__ void __launch_bounds__(1024)
 k_head_compact_uni256(uint32_t* __restrict__ uni_count_out, int m, int nb, int max_hot) {
+    pdl_launch();
     __shared__ uint32_t warp_cnt[32];
     __shared__ uint32_t s_base;
 
@@ -2456,7 +2448,6 @@ k_head_compact_uni256(uint32_t* __restrict__ uni_count_out, int m, int nb, int m
         g_head_uni_cnt = tot;
         if (uni_count_out) *uni_count_out = tot;
     }
-    pdl_launch();
 }
 
 // ============================================================================
@@ -2476,6 +2467,7 @@ k_head_rescore_exl3_exact_wide(const half* __restrict__ xh_in,
                                int32_t* __restrict__ out_tokens,
                                float* __restrict__ out_scores,
                                int m, int v, int k, uint32_t flags) {
+    pdl_launch();
     pdl_wait();
     const uint32_t ucnt = ld_u32_pdl(&g_head_uni_cnt);
     const uint32_t uni_idx = static_cast<uint32_t>(blockIdx.y);
@@ -2734,7 +2726,6 @@ k_head_rescore_exl3_exact_wide(const half* __restrict__ xh_in,
             }
         }
     }
-    pdl_launch();
 }
 
 __global__ void __launch_bounds__(256)
@@ -2744,6 +2735,7 @@ k_head_init_bounds(const __nv_bfloat16* __restrict__ x,
                    float* __restrict__ out_scores,
                    int32_t* __restrict__ out_tokens,
                    int m, int k, bool prep_xh) {
+    pdl_launch();
     pdl_wait();
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < m) {
@@ -2771,7 +2763,6 @@ k_head_init_bounds(const __nv_bfloat16* __restrict__ x,
             store4_typed(g_head_xh, Q4_DTYPE_F16, ks * 128 + 4 * lane, xv);
         }
     }
-    pdl_launch();
 }
 
 }  // namespace q4

@@ -83,6 +83,7 @@ k_attn_decode_gqa_splitkv(const __nv_bfloat16* __restrict__ q,
                           __nv_bfloat16* __restrict__ y_out,
                           int m, int seq_len, int page_size, int num_splits,
                           float scale, uint32_t flags) {
+    pdl_launch();
     constexpr int NQ = 16, NKV = 2, HD = 256, TILE_T = 16;
     constexpr float LOG2E = 1.4426950408889634f;
 
@@ -291,8 +292,6 @@ k_attn_decode_gqa_splitkv(const __nv_bfloat16* __restrict__ q,
 #pragma unroll
         for (int j = 0; j < 8; ++j) out8[j] = acc[j] * inv_l;
         write_output(out8);
-        __syncthreads();
-        pdl_launch();
         return;
     }
 
@@ -341,8 +340,6 @@ k_attn_decode_gqa_splitkv(const __nv_bfloat16* __restrict__ q,
 #pragma unroll
         for (int j = 0; j < 8; ++j) out8[j] *= inv_l;
         write_output(out8);
-        __syncthreads();
-        pdl_launch();
     }
 }
 
@@ -359,6 +356,7 @@ k_attn_decode_gqa_splitkv_mrow(const __nv_bfloat16* __restrict__ q,
                                __nv_bfloat16* __restrict__ y_out,
                                int m, int seq_len, int page_size, int max_splits,
                                float scale, uint32_t flags) {
+    pdl_launch();
     (void)max_splits;
     constexpr int NQ = 16, NKV = 2, HD = 256, TILE_T = 16;
     constexpr float LOG2E = 1.4426950408889634f;
@@ -790,7 +788,6 @@ k_attn_decode_gqa_splitkv_mrow(const __nv_bfloat16* __restrict__ q,
             write_output_row(qr, out8);
         }
     }
-    pdl_launch();
 }
 
 __global__ void __launch_bounds__(512, 1)
@@ -802,6 +799,7 @@ k_attn_decode_gqa(const __nv_bfloat16* __restrict__ q,
                   __nv_bfloat16* __restrict__ y_out,
                   int m, int seq_len, int page_size, int nq, int nkv, int hd,
                   float scale, uint32_t flags) {
+    pdl_launch();
     pdl_wait();
     const int hq = static_cast<int>(blockIdx.x);
     const int qr = static_cast<int>(blockIdx.y);
@@ -1000,7 +998,6 @@ k_attn_decode_gqa(const __nv_bfloat16* __restrict__ q,
     for (int j = 0; j < 8; ++j) sm_o[warp][d0 + j] = acc[j];
     __syncthreads();
 
-    pdl_launch();
     if (warp == 0) {
         float gm = sm_m[0];
 #pragma unroll
@@ -1073,6 +1070,7 @@ k_attn_prefill_fa2(const __nv_bfloat16* __restrict__ q,
                    __nv_bfloat16* __restrict__ y_out,
                    int T, int S, int q_offset, int nq, int nkv, int hd,
                    float scale, uint32_t flags) {
+    pdl_launch();
     constexpr int HD = 256;
     constexpr int BM = UQ * 8;            // 128 or 64 query vectors
     constexpr int WARPS = BM / 16;        // 8 or 4 warps
@@ -1528,8 +1526,6 @@ k_attn_prefill_fa2(const __nv_bfloat16* __restrict__ q,
             *reinterpret_cast<uint32_t*>(y_out + off1) = *reinterpret_cast<const uint32_t*>(&p);
         }
     }
-    __syncthreads();
-    pdl_launch();
 }
 
 // ============================================================================
@@ -1599,6 +1595,7 @@ k_attn_prequant_k_vmax(const __nv_bfloat16* __restrict__ k,
                        const __nv_bfloat16* __restrict__ v,
                        const uint32_t* __restrict__ block_mask,
                        int S, int nkv, int n_qgrps, int mask_words) {
+    pdl_launch();
     constexpr int HD = 256;
     const int kb     = static_cast<int>(blockIdx.x);
     const int hkv    = static_cast<int>(blockIdx.y);
@@ -1628,7 +1625,6 @@ k_attn_prequant_k_vmax(const __nv_bfloat16* __restrict__ k,
             if (!__syncthreads_or(any)) {
                 g_attn_v_blk_max[blk_idx * HD + tid] = 0.0f;
                 if (kb == 0) g_attn_v_sc_ch[hkv * HD + tid] = 0.0f;
-                pdl_launch();
                 return;
             }
         }
@@ -1706,8 +1702,6 @@ k_attn_prequant_k_vmax(const __nv_bfloat16* __restrict__ k,
 #pragma unroll
     for (int w = 1; w < 8; ++w) cm = fmaxf(cm, V_wmax[w][tid]);
     g_attn_v_blk_max[blk_idx * HD + tid] = cm;
-    __syncthreads();
-    pdl_launch();
 }
 
 // Step 2: Quantize V using global per-channel scale into pre-permuted FP8 E4M3 (ldmatrix4-ready!)
@@ -1717,6 +1711,7 @@ __global__ void __launch_bounds__(256, TK == 64 ? 2 : 1)
 k_attn_prequant_v(const __nv_bfloat16* __restrict__ v,
                   const uint32_t* __restrict__ block_mask,
                   int S, int nkv, int n_qgrps, int mask_words) {
+    pdl_launch();
     constexpr int HD = 256;
     constexpr int S_STRIDE = HD + 8;  // +16 B pad -> conflict-free column reads
     const int kb     = static_cast<int>(blockIdx.x);
@@ -1746,7 +1741,6 @@ k_attn_prequant_v(const __nv_bfloat16* __restrict__ v,
                 }
             }
             if (!__syncthreads_or(any)) {
-                pdl_launch();
                 return;
             }
         }
@@ -1845,8 +1839,6 @@ k_attn_prequant_v(const __nv_bfloat16* __restrict__ v,
             if (half_d == 0) __syncthreads();
         }
     }
-    __syncthreads();
-    pdl_launch();
 }
 
 // Blackwell Native FP8 E4M3 FA2 prefill kernel:
@@ -1861,6 +1853,7 @@ k_attn_prefill_fa2_fp8(const __nv_bfloat16* __restrict__ q,
                        __nv_bfloat16* __restrict__ y_out,
                        int T, int S, int q_offset, int nq, int nkv,
                        float scale, uint32_t flags) {
+    pdl_launch();
     constexpr int BM = UQ * 8, HD = 256;
     constexpr int WARPS = BM / 16;
     constexpr int THREADS = WARPS * 32;
@@ -2365,8 +2358,6 @@ k_attn_prefill_fa2_fp8(const __nv_bfloat16* __restrict__ q,
             attn_st_cs_u32(y_out + off1, *reinterpret_cast<const uint32_t*>(&p));
         }
     }
-    __syncthreads();
-    pdl_launch();
 }
 
 // ============================================================================
@@ -2394,6 +2385,7 @@ k_attn_prefill_union4(const __nv_bfloat16* __restrict__ q,
                       __nv_bfloat16* __restrict__ y_out,
                       int T, int S, int q_offset, int nq, int nkv, int hd,
                       float scale, uint32_t flags) {
+    pdl_launch();
     constexpr int UQ = 4, HD = 256, PS_STRIDE = 40, TILE_CAP = 512;
     constexpr float LOG2E = 1.4426950408889634f;
     (void)hd;
@@ -2733,8 +2725,6 @@ k_attn_prefill_union4(const __nv_bfloat16* __restrict__ q,
             }
         }
     }
-    __syncthreads();
-    pdl_launch();
 }
 
 // ============================================================================
@@ -2744,6 +2734,7 @@ k_attn_prefill_union4(const __nv_bfloat16* __restrict__ q,
 __global__ void __launch_bounds__(256)
 k_rmsnorm(const __nv_bfloat16* __restrict__ x, const void* __restrict__ w, __nv_bfloat16* __restrict__ y,
           int m, int d, int w_dtype, float eps) {
+    pdl_launch();
     const int row = static_cast<int>(blockIdx.x);
     if (row >= m) return;
     const int tid = static_cast<int>(threadIdx.x);
@@ -2751,8 +2742,8 @@ k_rmsnorm(const __nv_bfloat16* __restrict__ x, const void* __restrict__ w, __nv_
     __shared__ float ws[8];
 
     // Fast single-pass register-cached 16B uint4 path for d <= 2048 & (d & 7) == 0 (eliminates 2nd global read of x!)
+    // Prefetch static norm weights BEFORE pdl_wait() so they overlap with upstream kernel!
     if (d <= 2048 && (d & 7) == 0) {
-        pdl_wait();
         const int i = tid * 8;
         float wv[8];
         if (i < d) {
@@ -2772,6 +2763,7 @@ k_rmsnorm(const __nv_bfloat16* __restrict__ x, const void* __restrict__ w, __nv_
                 wv[4] = w1[0]; wv[5] = w1[1]; wv[6] = w1[2]; wv[7] = w1[3];
             }
         }
+        pdl_wait();
         float v[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         float ss = 0.0f;
         if (i < d) {
@@ -2806,7 +2798,6 @@ k_rmsnorm(const __nv_bfloat16* __restrict__ x, const void* __restrict__ w, __nv_
                 *reinterpret_cast<const uint32_t*>(&p0), *reinterpret_cast<const uint32_t*>(&p1),
                 *reinterpret_cast<const uint32_t*>(&p2), *reinterpret_cast<const uint32_t*>(&p3));
         }
-        pdl_launch();
         return;
     }
 
@@ -2839,7 +2830,6 @@ k_rmsnorm(const __nv_bfloat16* __restrict__ x, const void* __restrict__ w, __nv_
         for (int j = 0; j < 4; ++j) v[j] = v[j] * inv * wv[j];
         store4_typed(yr, Q4_DTYPE_BF16, i, v);
     }
-    pdl_launch();
 }
 
 // Multi-row 256t (8 warps x 1 row = 8 rows/CTA, 32 regs -> 6 CTAs/SM = 100% occupancy) QK-Norm + partial RoPE (HD=256):
@@ -2850,6 +2840,7 @@ k_qk_norm_rope_head8(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ 
                      const __nv_bfloat16* __restrict__ q_nw, const __nv_bfloat16* __restrict__ k_nw,
                      const int32_t* __restrict__ positions, int m, int nq, int nkv,
                      int rope_dim, float neg_log2_theta_over_rdim, float eps) {
+    pdl_launch();
     const int head_idx = static_cast<int>(blockIdx.x);
     const int warp     = static_cast<int>(threadIdx.x) >> 5;
     const int lane     = static_cast<int>(threadIdx.x) & 31;
@@ -2871,14 +2862,14 @@ k_qk_norm_rope_head8(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ 
         }
     }
 
-    pdl_wait();
-
     const uint4 nwu = __ldg(reinterpret_cast<const uint4*>(nw + d0));
     const float2 wn0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwu.x));
     const float2 wn1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwu.y));
     const float2 wn2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwu.z));
     const float2 wn3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwu.w));
     const float wv[8] = {wn0.x, wn0.y, wn1.x, wn1.y, wn2.x, wn2.y, wn3.x, wn3.y};
+
+    pdl_wait();
 
     __nv_bfloat16* ptr = (is_k ? k : q) + (static_cast<size_t>(row) * (is_k ? nkv : nq) + h) * 256;
     const uint64_t pol = STREAM_EVICT ? l2_evict_first_pol() : 0ull;
@@ -2921,7 +2912,6 @@ k_qk_norm_rope_head8(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ 
         *reinterpret_cast<const uint32_t*>(&o2), *reinterpret_cast<const uint32_t*>(&o3));
     if constexpr (STREAM_EVICT) st_cs_u4(ptr + d0, out4);
     else                        *reinterpret_cast<uint4*>(ptr + d0) = out4;
-    pdl_launch();
 }
 
 // 1-warp-per-head, 16B uint4 coalesced, ZERO-__syncthreads() QK-Norm + partial RoPE (HD=256):
@@ -2932,6 +2922,7 @@ k_qk_norm_rope_head(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k
                     const __nv_bfloat16* __restrict__ q_nw, const __nv_bfloat16* __restrict__ k_nw,
                     const int32_t* __restrict__ positions, int m, int nq, int nkv,
                     int rope_dim, float neg_log2_theta_over_rdim, float eps) {
+    pdl_launch();
     const int head_idx = static_cast<int>(blockIdx.x);
     const int row      = static_cast<int>(blockIdx.y);
     if (head_idx >= (nq + nkv) || row >= m) return;
@@ -2952,14 +2943,14 @@ k_qk_norm_rope_head(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k
         }
     }
 
-    pdl_wait();
-
     const uint4 nwu = __ldg(reinterpret_cast<const uint4*>(nw + d0));
     const float2 wn0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwu.x));
     const float2 wn1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwu.y));
     const float2 wn2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwu.z));
     const float2 wn3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&nwu.w));
     const float wv[8] = {wn0.x, wn0.y, wn1.x, wn1.y, wn2.x, wn2.y, wn3.x, wn3.y};
+
+    pdl_wait();
 
     __nv_bfloat16* ptr = (is_k ? k : q) + (static_cast<size_t>(row) * (is_k ? nkv : nq) + h) * 256;
     const uint4 xu = ld_v4_pdl(ptr + d0);
@@ -3000,12 +2991,12 @@ k_qk_norm_rope_head(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k
     *reinterpret_cast<uint4*>(ptr + d0) = make_uint4(
         *reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1),
         *reinterpret_cast<const uint32_t*>(&o2), *reinterpret_cast<const uint32_t*>(&o3));
-    pdl_launch();
 }
 
 __global__ void __launch_bounds__(256)
 k_embed_gather(const __nv_bfloat16* __restrict__ table, const int32_t* __restrict__ ids,
                __nv_bfloat16* __restrict__ y, int m, int d, int vocab) {
+    pdl_launch();
     pdl_wait();
     const int row = static_cast<int>(blockIdx.x);
     if (row >= m) return;
@@ -3015,12 +3006,12 @@ k_embed_gather(const __nv_bfloat16* __restrict__ table, const int32_t* __restric
     const uint4* src = reinterpret_cast<const uint4*>(table + static_cast<size_t>(tok) * d);
     uint4* dst = reinterpret_cast<uint4*>(y + static_cast<size_t>(row) * d);
     for (int i = tid; i < (d >> 3); i += 256) dst[i] = src[i];
-    pdl_launch();
 }
 
 __global__ void __launch_bounds__(256)
 k_argmax_bf16(const __nv_bfloat16* __restrict__ logits, int32_t* __restrict__ out_tok,
               float* __restrict__ out_sc, int m, int v) {
+    pdl_launch();
     pdl_wait();
     const int row = static_cast<int>(blockIdx.x);
     if (row >= m) return;
@@ -3068,7 +3059,6 @@ k_argmax_bf16(const __nv_bfloat16* __restrict__ logits, int32_t* __restrict__ ou
             if (out_sc) out_sc[row] = bv;
         }
     }
-    pdl_launch();
 }
 
 // ============================================================================
@@ -3093,6 +3083,7 @@ k_attn_decode_gqa_splitkv_tc(const __nv_bfloat16* __restrict__ q,
                              __nv_bfloat16* __restrict__ y_out,
                              int m, int seq_len, int page_size, int max_splits,
                              float scale, uint32_t flags) {
+    pdl_launch();
     (void)max_splits;
     constexpr int NQ = 16, NKV = 2, HD = 256, TILE_T = 16;
     constexpr int BM = M_TILE * 8;
@@ -3522,8 +3513,6 @@ k_attn_decode_gqa_splitkv_tc(const __nv_bfloat16* __restrict__ q,
             }
         }
     }
-    __syncthreads();
-    pdl_launch();
 }
 
 }  // namespace q4
