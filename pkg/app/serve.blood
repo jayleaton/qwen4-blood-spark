@@ -1158,11 +1158,11 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
         //    and the 78-kernel DFlash2 k=7 draft CUDA Graph on slot 0 before announcing ready so lone-stream
         //    requests pay zero mid-request capture stalls, then time 2 steady-state P0 replays of each width
         //    (taking the faster replay) to seed LiveWindow & draft_ms with exact hardware latencies.
-        let _ = (try engine.decode_step(0u32, 1u32)).ok()
+        let _ = (try engine.decode_step(0u32, 15u32)).ok()
         let _ = (try engine.reset_slot(0u32)).ok()
         for rep in 0u64..2u64 {
             let t_m1: u64 = std.perf.now_ns()
-            if (try engine.decode_step(0u32, 1u32)).is_ok() {
+            if (try engine.decode_step(0u32, 15u32)).is_ok() {
                 let dt = (std.perf.now_ns() - t_m1).to_f64() / 1_000_000.0
                 if warm_verify_ms[0] <= 0.0 || dt < warm_verify_ms[0] {
                     warm_verify_ms[0] = dt
@@ -1170,19 +1170,21 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
             }
             let _ = (try engine.reset_slot(0u32)).ok()
         }
-        let warm_drafts: [u32; 14] = [1u32; 14]
+        // Use distinct realistic token IDs so MoE activates realistic unique expert counts at M=2,4,6,8
+        // (identical tokens route all M rows to the same 8 experts and distort LiveWindow's VL3 slope).
+        let warm_drafts: [u32; 14] = [791u32, 279u32, 323u32, 311u32, 374u32, 439u32, 505u32, 701u32, 814u32, 922u32, 1057u32, 1205u32, 1495u32, 1980u32]
         let warm_confs: [f32; 14] = [0.0f32; 14]
         let warm_out: [u32; 15] = [0u32; 15]
         let warm_k: [u64; 6] = [1u64, 3u64, 5u64, 7u64, 10u64, 14u64]
         let warm_n: u64 = if options.enable_dflash_chain && options.enable_lone_chain { 6u64 } else { 4u64 }
         for wi in 0u64..warm_n {
             let dk = warm_k[wi]
-            let _ = (try engine.verify_drafts(0u32, 1u32, warm_drafts[0u64..dk], mut warm_out[0u64..(dk + 1u64)])).ok()
+            let _ = (try engine.verify_drafts(0u32, 15u32, warm_drafts[0u64..dk], mut warm_out[0u64..(dk + 1u64)])).ok()
             let _ = (try engine.reset_slot(0u32)).ok()
             if wi < 4u64 {
                 for rep in 0u64..2u64 {
                     let t_v: u64 = std.perf.now_ns()
-                    if (try engine.verify_drafts(0u32, 1u32, warm_drafts[0u64..dk], mut warm_out[0u64..(dk + 1u64)])).is_ok() {
+                    if (try engine.verify_drafts(0u32, 15u32, warm_drafts[0u64..dk], mut warm_out[0u64..(dk + 1u64)])).is_ok() {
                         let dt = (std.perf.now_ns() - t_v).to_f64() / 1_000_000.0
                         if warm_verify_ms[wi + 1u64] <= 0.0 || dt < warm_verify_ms[wi + 1u64] {
                             warm_verify_ms[wi + 1u64] = dt
@@ -1193,13 +1195,20 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
             }
         }
         if !drafter.mock_mode {
-            let _ = (try drafter.draft_dflash2(mut engine, 0u32, 0u64, 1u32, 7u32, mut warm_drafts[0u64..7u64], mut warm_confs[0u64..7u64])).ok()
+            // Time fixed per-round speculative overhead (commit_gdn + absorb_pending_taps + draft_dflash2)
+            // right after verify_drafts without resetting slot 0, so VL3 sees the true fixed round overhead.
+            let warm_df_out: [u32; 7] = [0u32; 7]
+            let _ = (try engine.verify_drafts(0u32, 15u32, warm_drafts[0u64..7u64], mut warm_out[0u64..8u64])).ok()
+            let _ = (try engine.commit_gdn(0u32, 4u32)).ok()
+            let _ = (try drafter.draft_dflash2(mut engine, 0u32, 4u64, 15u32, 7u32, mut warm_df_out[0u64..7u64], mut warm_confs[0u64..7u64])).ok()
             let _ = (try engine.reset_slot(0u32)).ok()
             drafter.ring_begin[0] = 0u32
             drafter.ring_end[0] = 0u32
             for rep in 0u64..2u64 {
+                let _ = (try engine.verify_drafts(0u32, 15u32, warm_drafts[0u64..7u64], mut warm_out[0u64..8u64])).ok()
                 let t_df: u64 = std.perf.now_ns()
-                if (try drafter.draft_dflash2(mut engine, 0u32, 0u64, 1u32, 7u32, mut warm_drafts[0u64..7u64], mut warm_confs[0u64..7u64])).is_ok() {
+                let _ = (try engine.commit_gdn(0u32, 4u32)).ok()
+                if (try drafter.draft_dflash2(mut engine, 0u32, 4u64, 15u32, 7u32, mut warm_df_out[0u64..7u64], mut warm_confs[0u64..7u64])).is_ok() {
                     let dt = (std.perf.now_ns() - t_df).to_f64() / 1_000_000.0
                     if warm_draft_ms <= 0.0 || dt < warm_draft_ms {
                         warm_draft_ms = dt
