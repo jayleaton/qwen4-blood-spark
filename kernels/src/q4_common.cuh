@@ -689,6 +689,79 @@ __device__ __forceinline__ void exl3_sh_lane_words(const uint32_t* tile_smem, in
         w[i] = tile_smem[(word + i) % exl3_tile_words<K2>()];
 }
 
+// Fast register-shuffle EXL3 tile decode directly from SMEM (bit-exact 0-ULP vs exl3_sh_lane_words + exl3_decode_lane!):
+//   - K2 == 8:  1 LDS.32 + 1 __shfl_sync + 1 SHF.L (replaces 2 LDS.32 + %32 + 5 SHF.L!)
+//   - K2 == 12: 1.5 LDS.32 (48 unique reads/warp, ZERO %48!) + 2 __shfl_sync + 2 SHF.L
+template <int K2, int CB>
+__device__ __forceinline__ void exl3_decode_sh_tile(const uint32_t* tile_smem, int lane,
+                                                    uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+    if constexpr (K2 == 8) {
+        const uint32_t w1 = tile_smem[lane];
+        const uint32_t w0 = __shfl_sync(0xffffffffu, w1, (lane + 31) & 31);
+        const uint32_t hi = __funnelshift_l(w1, w0, 20);
+        b0[0] = exl3_decode2<CB>((hi >> 16) & 0xffffu, (hi >> 12) & 0xffffu);
+        b0[1] = exl3_decode2<CB>((hi >>  8) & 0xffffu, (hi >>  4) & 0xffffu);
+        b1[0] = exl3_decode2<CB>((w1 >> 12) & 0xffffu, (w1 >>  8) & 0xffffu);
+        b1[1] = exl3_decode2<CB>((w1 >>  4) & 0xffffu,  w1        & 0xffffu);
+    } else if constexpr (K2 == 12) {
+        const int half_l = lane >> 1;
+        const int odd    = lane & 1;
+        const uint32_t a = tile_smem[half_l * 3 + (odd << 1)];
+        const uint32_t b = odd ? 0u : tile_smem[half_l * 3 + 1];
+        const uint32_t prev_a = __shfl_sync(0xffffffffu, a, (lane + 31) & 31);
+        const uint32_t prev_b = __shfl_sync(0xffffffffu, b, lane ^ 1);
+        const uint32_t w0 = odd ? prev_b : prev_a;
+        const uint32_t w1 = a;
+        const uint32_t w2 = b;
+        const int off = odd ? 6 : 22;
+        const uint32_t hi  = __funnelshift_l(w1, w0, off);
+        const uint32_t mid = __funnelshift_l(w2, w1, off);
+        b0[0] = exl3_decode2<CB>((hi >> 16) & 0xffffu, (hi >> 10) & 0xffffu);
+        b0[1] = exl3_decode2<CB>((hi >>  4) & 0xffffu, __funnelshift_l(mid, hi, 18) >> 16);
+        b1[0] = exl3_decode2<CB>(__funnelshift_l(mid, hi, 24) >> 16, __funnelshift_l(mid, hi, 30) >> 16);
+        b1[1] = exl3_decode2<CB>((mid >> 12) & 0xffffu, (mid >> 6) & 0xffffu);
+    } else {
+        uint32_t lw[exl3_lane_words<K2>()];
+        exl3_sh_lane_words<K2>(tile_smem, lane, lw);
+        exl3_decode_lane<K2, CB>(lw, lane, b0, b1);
+    }
+}
+
+template <int K2, int CB>
+__device__ __forceinline__ void exl3_decode_sh_tile_div4(const uint32_t* tile_smem, int lane,
+                                                         uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+    if constexpr (K2 == 8) {
+        const uint32_t w1 = tile_smem[lane];
+        const uint32_t w0 = __shfl_sync(0xffffffffu, w1, (lane + 31) & 31);
+        const uint32_t hi = __funnelshift_l(w1, w0, 20);
+        b0[0] = exl3_decode2_div4<CB>((hi >> 16) & 0xffffu, (hi >> 12) & 0xffffu);
+        b0[1] = exl3_decode2_div4<CB>((hi >>  8) & 0xffffu, (hi >>  4) & 0xffffu);
+        b1[0] = exl3_decode2_div4<CB>((w1 >> 12) & 0xffffu, (w1 >>  8) & 0xffffu);
+        b1[1] = exl3_decode2_div4<CB>((w1 >>  4) & 0xffffu,  w1        & 0xffffu);
+    } else if constexpr (K2 == 12) {
+        const int half_l = lane >> 1;
+        const int odd    = lane & 1;
+        const uint32_t a = tile_smem[half_l * 3 + (odd << 1)];
+        const uint32_t b = odd ? 0u : tile_smem[half_l * 3 + 1];
+        const uint32_t prev_a = __shfl_sync(0xffffffffu, a, (lane + 31) & 31);
+        const uint32_t prev_b = __shfl_sync(0xffffffffu, b, lane ^ 1);
+        const uint32_t w0 = odd ? prev_b : prev_a;
+        const uint32_t w1 = a;
+        const uint32_t w2 = b;
+        const int off = odd ? 6 : 22;
+        const uint32_t hi  = __funnelshift_l(w1, w0, off);
+        const uint32_t mid = __funnelshift_l(w2, w1, off);
+        b0[0] = exl3_decode2_div4<CB>((hi >> 16) & 0xffffu, (hi >> 10) & 0xffffu);
+        b0[1] = exl3_decode2_div4<CB>((hi >>  4) & 0xffffu, __funnelshift_l(mid, hi, 18) >> 16);
+        b1[0] = exl3_decode2_div4<CB>(__funnelshift_l(mid, hi, 24) >> 16, __funnelshift_l(mid, hi, 30) >> 16);
+        b1[1] = exl3_decode2_div4<CB>((mid >> 12) & 0xffffu, (mid >> 6) & 0xffffu);
+    } else {
+        uint32_t lw[exl3_lane_words<K2>()];
+        exl3_sh_lane_words<K2>(tile_smem, lane, lw);
+        exl3_decode_lane_div4<K2, CB>(lw, lane, b0, b1);
+    }
+}
+
 __device__ __forceinline__ void fwht128(float (&v)[4], int lane) {
     const float a = v[0] + v[1], b = v[0] - v[1];
     const float c = v[2] + v[3], d = v[2] - v[3];
