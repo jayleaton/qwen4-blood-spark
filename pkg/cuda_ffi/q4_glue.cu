@@ -1989,12 +1989,13 @@ k_gdn_rmsnorm_sigmoid_gate(const __nv_bfloat16* __restrict__ z,
     if (head_idx >= m * nv) return;
 
     const size_t off = static_cast<size_t>(head_idx) * 128 + 4 * lane;
+    const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(norm_w + 4 * lane));
+    const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(norm_w + 4 * lane + 2));
+    pdl_wait();
     const float2 y0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(y + off));
     const float2 y1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(y + off + 2));
     const float2 z0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(z + off));
     const float2 z1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(z + off + 2));
-    const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(norm_w + 4 * lane));
-    const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(norm_w + 4 * lane + 2));
 
     float ss = y0.x * y0.x + y0.y * y0.y + y1.x * y1.x + y1.y * y1.y;
 #pragma unroll
@@ -2009,6 +2010,7 @@ k_gdn_rmsnorm_sigmoid_gate(const __nv_bfloat16* __restrict__ z,
         (y1.y * inv * w1.y) * fast_sigmoid_f32(z1.y));
     *reinterpret_cast<__nv_bfloat162*>(y + off) = o0;
     *reinterpret_cast<__nv_bfloat162*>(y + off + 2) = o1;
+    pdl_launch();
 }
 
 // ============================================================================
@@ -7826,6 +7828,7 @@ k_gdn_ssm_exact_batched(const __nv_bfloat16* __restrict__ qkv,
     const float dtb_h  = dt_bias[hv];
     const float q_scale = rsqrtf(static_cast<float>(DK));
     __syncthreads();
+    pdl_wait();
 
     for (int r = 0; r < rm; ++r) {
         const int gr = r0 + r;
@@ -7898,7 +7901,9 @@ k_gdn_ssm_exact_batched(const __nv_bfloat16* __restrict__ qkv,
                 if (lane16 == 0) {
                     y_raw[static_cast<size_t>(gr) * (NV * DV) + hv * DV + dv0 + dv_loc] = __float2bfloat16_rn(out_v);
                 }
-                round_ssm_row8(flags, s_reg8[d]);
+                if (r + 1 < rm) {
+                    round_ssm_row8(flags, s_reg8[d]);
+                }
             }
         } else {
             const float4 q4 = *reinterpret_cast<const float4*>(q_s + dk_col);
@@ -7946,6 +7951,7 @@ k_gdn_ssm_exact_batched(const __nv_bfloat16* __restrict__ qkv,
             }
         }
     }
+    pdl_launch();
 }
 
 __global__ void __launch_bounds__(256)
@@ -7967,6 +7973,7 @@ k_gdn_conv_shift_batched(const __nv_bfloat16* __restrict__ qkv,
     const size_t layer_idx = static_cast<size_t>(slot_id) * num_gdn_layers + gdn_layer;
     __nv_bfloat16* conv_state = conv_base + layer_idx * static_cast<size_t>(3) * ch;
     const __nv_bfloat16* qkv_s = qkv + static_cast<size_t>(r0) * ch;
+    pdl_wait();
 
     __nv_bfloat16 s0 = conv_state[static_cast<size_t>(0) * ch + c];
     __nv_bfloat16 s1 = conv_state[static_cast<size_t>(1) * ch + c];
@@ -7987,6 +7994,7 @@ k_gdn_conv_shift_batched(const __nv_bfloat16* __restrict__ qkv,
     conv_state[static_cast<size_t>(0) * ch + c] = s0;
     conv_state[static_cast<size_t>(1) * ch + c] = s1;
     conv_state[static_cast<size_t>(2) * ch + c] = s2;
+    pdl_launch();
 }
 
 // --- 19D. Batched Multi-Slot Full-Attention QKV Prep + Paged GQA Decode ---
@@ -8389,86 +8397,58 @@ int32_t q4g_gdn_decode_sigmoid_batched(const void* qkv, const void* z, const voi
         n_slots <= 0 || m <= 0 || num_gdn_layers <= 0) return -2;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const bool ssm16 = (flags & (Q4G_FLAG_SSM_FP16 | Q4G_FLAG_SSM_BF16 | Q4G_FLAG_SSM_BF16_P10)) != 0u;
-    if (n_slots <= 4) {
-        if (ssm16) {
-            k_gdn_ssm_exact_batched<4, true><<<dim3(8, 32, static_cast<unsigned>(n_slots)), dim3(128), 0, st>>>(
-                static_cast<const __nv_bfloat16*>(qkv),
-                static_cast<const __nv_bfloat16*>(a_proj),
-                static_cast<const __nv_bfloat16*>(b_proj),
-                static_cast<const __nv_bfloat16*>(conv_w),
-                static_cast<const float*>(a_log),
-                static_cast<const float*>(dt_bias),
-                static_cast<__nv_bfloat16*>(conv_base),
-                static_cast<float*>(ssm_base),
-                static_cast<__nv_bfloat16*>(y_out),
-                static_cast<const int32_t*>(slot_ids),
-                static_cast<const int32_t*>(slot_row_off),
-                static_cast<const int32_t*>(slot_row_cnt),
-                n_slots, num_gdn_layers, gdn_layer, flags);
-        } else {
-            k_gdn_ssm_exact_batched<4, false><<<dim3(8, 32, static_cast<unsigned>(n_slots)), dim3(128), 0, st>>>(
-                static_cast<const __nv_bfloat16*>(qkv),
-                static_cast<const __nv_bfloat16*>(a_proj),
-                static_cast<const __nv_bfloat16*>(b_proj),
-                static_cast<const __nv_bfloat16*>(conv_w),
-                static_cast<const float*>(a_log),
-                static_cast<const float*>(dt_bias),
-                static_cast<__nv_bfloat16*>(conv_base),
-                static_cast<float*>(ssm_base),
-                static_cast<__nv_bfloat16*>(y_out),
-                static_cast<const int32_t*>(slot_ids),
-                static_cast<const int32_t*>(slot_row_off),
-                static_cast<const int32_t*>(slot_row_cnt),
-                n_slots, num_gdn_layers, gdn_layer, flags);
-        }
+    int32_t rc = 0;
+    if (ssm16) {
+        rc = q4g_launch_pdl(
+            k_gdn_ssm_exact_batched<4, true>, dim3(8, 32, static_cast<unsigned>(n_slots)), dim3(128), 0, st, flags,
+            static_cast<const __nv_bfloat16*>(qkv),
+            static_cast<const __nv_bfloat16*>(a_proj),
+            static_cast<const __nv_bfloat16*>(b_proj),
+            static_cast<const __nv_bfloat16*>(conv_w),
+            static_cast<const float*>(a_log),
+            static_cast<const float*>(dt_bias),
+            static_cast<__nv_bfloat16*>(conv_base),
+            static_cast<float*>(ssm_base),
+            static_cast<__nv_bfloat16*>(y_out),
+            static_cast<const int32_t*>(slot_ids),
+            static_cast<const int32_t*>(slot_row_off),
+            static_cast<const int32_t*>(slot_row_cnt),
+            n_slots, num_gdn_layers, gdn_layer, flags);
     } else {
-        if (ssm16) {
-            k_gdn_ssm_exact_batched<8, true><<<dim3(4, 32, static_cast<unsigned>(n_slots)), dim3(128), 0, st>>>(
-                static_cast<const __nv_bfloat16*>(qkv),
-                static_cast<const __nv_bfloat16*>(a_proj),
-                static_cast<const __nv_bfloat16*>(b_proj),
-                static_cast<const __nv_bfloat16*>(conv_w),
-                static_cast<const float*>(a_log),
-                static_cast<const float*>(dt_bias),
-                static_cast<__nv_bfloat16*>(conv_base),
-                static_cast<float*>(ssm_base),
-                static_cast<__nv_bfloat16*>(y_out),
-                static_cast<const int32_t*>(slot_ids),
-                static_cast<const int32_t*>(slot_row_off),
-                static_cast<const int32_t*>(slot_row_cnt),
-                n_slots, num_gdn_layers, gdn_layer, flags);
-        } else {
-            k_gdn_ssm_exact_batched<8, false><<<dim3(4, 32, static_cast<unsigned>(n_slots)), dim3(128), 0, st>>>(
-                static_cast<const __nv_bfloat16*>(qkv),
-                static_cast<const __nv_bfloat16*>(a_proj),
-                static_cast<const __nv_bfloat16*>(b_proj),
-                static_cast<const __nv_bfloat16*>(conv_w),
-                static_cast<const float*>(a_log),
-                static_cast<const float*>(dt_bias),
-                static_cast<__nv_bfloat16*>(conv_base),
-                static_cast<float*>(ssm_base),
-                static_cast<__nv_bfloat16*>(y_out),
-                static_cast<const int32_t*>(slot_ids),
-                static_cast<const int32_t*>(slot_row_off),
-                static_cast<const int32_t*>(slot_row_cnt),
-                n_slots, num_gdn_layers, gdn_layer, flags);
-        }
+        rc = q4g_launch_pdl(
+            k_gdn_ssm_exact_batched<4, false>, dim3(8, 32, static_cast<unsigned>(n_slots)), dim3(128), 0, st, flags,
+            static_cast<const __nv_bfloat16*>(qkv),
+            static_cast<const __nv_bfloat16*>(a_proj),
+            static_cast<const __nv_bfloat16*>(b_proj),
+            static_cast<const __nv_bfloat16*>(conv_w),
+            static_cast<const float*>(a_log),
+            static_cast<const float*>(dt_bias),
+            static_cast<__nv_bfloat16*>(conv_base),
+            static_cast<float*>(ssm_base),
+            static_cast<__nv_bfloat16*>(y_out),
+            static_cast<const int32_t*>(slot_ids),
+            static_cast<const int32_t*>(slot_row_off),
+            static_cast<const int32_t*>(slot_row_cnt),
+            n_slots, num_gdn_layers, gdn_layer, flags);
     }
+    if (rc != 0) return rc;
     if (!(flags & Q4G_FLAG_REPLAY_SSM)) {
-        k_gdn_conv_shift_batched<<<dim3(32, static_cast<unsigned>(n_slots)), dim3(256), 0, st>>>(
+        rc = q4g_launch_pdl(
+            k_gdn_conv_shift_batched, dim3(32, static_cast<unsigned>(n_slots)), dim3(256), 0, st, flags,
             static_cast<const __nv_bfloat16*>(qkv),
             static_cast<__nv_bfloat16*>(conv_base),
             static_cast<const int32_t*>(slot_ids),
             static_cast<const int32_t*>(slot_row_off),
             static_cast<const int32_t*>(slot_row_cnt),
             n_slots, num_gdn_layers, gdn_layer, 8192, 0);
+        if (rc != 0) return rc;
     }
-    k_gdn_rmsnorm_sigmoid_gate<<<dim3(static_cast<unsigned>((m * 32 + 3) / 4)), dim3(128), 0, st>>>(
+    return q4g_launch_pdl(
+        k_gdn_rmsnorm_sigmoid_gate, dim3(static_cast<unsigned>((m * 32 + 3) / 4)), dim3(128), 0, st, flags,
         static_cast<const __nv_bfloat16*>(z),
         static_cast<const __nv_bfloat16*>(norm_w),
         static_cast<__nv_bfloat16*>(y_out),
         m, 32, eps);
-    return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
 
 int32_t q4g_full_attn_qkv_prep_batched(const void* q_raw, const void* k_in, const void* v_in,
@@ -8527,8 +8507,8 @@ int32_t q4g_attn_decode_gqa_batched(const void* q, const void* q_gate,
 
 namespace q4g {
 
-template <bool SSM16>
-__global__ void __launch_bounds__(128, 3)
+template <int DV_PER_WARP, bool SSM16>
+__global__ void __launch_bounds__(128, DV_PER_WARP <= 4 ? 6 : 3)
 k_gdn_state_replay_batched(const __nv_bfloat16* __restrict__ qkv,
                            const __nv_bfloat16* __restrict__ a_proj,
                            const __nv_bfloat16* __restrict__ b_proj,
@@ -8541,10 +8521,12 @@ k_gdn_state_replay_batched(const __nv_bfloat16* __restrict__ qkv,
                            const int32_t* __restrict__ slot_row_off,
                            const int32_t* __restrict__ slot_acc_len,
                            int n_slots, int num_gdn_layers, int gdn_layer, uint32_t flags) {
-    // Grid: (4, 32, n_slots), Block: 128 threads -> 1 batched launch commits all speculative slots!
+    // Grid: (8, 32, n_slots) for DV_PER_WARP=4 (6 CTAs/SM = 50% occupancy), Block: 128 threads
     constexpr int NK = 16, NV = 32, DK = 128, DV = 128;
     constexpr int CH = 2 * NK * DK + NV * DV;  // 8192
-    const int dv0 = static_cast<int>(blockIdx.x) * 32;
+    constexpr int DV_CTA = 4 * DV_PER_WARP;
+    constexpr int DV_PER_SUBW = DV_CTA / 8;
+    const int dv0 = static_cast<int>(blockIdx.x) * DV_CTA;
     const int hv  = static_cast<int>(blockIdx.y);
     const int b   = static_cast<int>(blockIdx.z);
     if (b >= n_slots) return;
@@ -8568,26 +8550,26 @@ k_gdn_state_replay_batched(const __nv_bfloat16* __restrict__ qkv,
     const int dk_col8 = lane16 * 8;
 
     __shared__ float k_s[DK];
-    __shared__ float v_s[32];
+    __shared__ float v_s[DV_CTA];
     __shared__ float conv_k[3][DK];
-    __shared__ float conv_v[3][32];
+    __shared__ float conv_v[3][DV_CTA];
     __shared__ float wk_sq[4];
 
     const uint64_t pol = (flags & Q4G_FLAG_EVICT) ? l2_evict_first_pol() : 0ull;
 
-    float s_reg4[SSM16 ? 1 : 8][4];
-    float s_reg8[SSM16 ? 4 : 1][8];
+    float s_reg4[SSM16 ? 1 : DV_PER_WARP][4];
+    float s_reg8[SSM16 ? DV_PER_SUBW : 1][8];
     const size_t s_head_base = static_cast<size_t>(hv) * DV * DK;
     if constexpr (SSM16) {
 #pragma unroll
-        for (int d = 0; d < 4; ++d) {
+        for (int d = 0; d < DV_PER_SUBW; ++d) {
             const int dv = dv0 + sub_w + d * 8;
             load_ssm_row8(ssm_state, s_head_base + static_cast<size_t>(dv) * DK + dk_col8, flags, pol, s_reg8[d]);
         }
     } else {
 #pragma unroll
-        for (int d = 0; d < 8; ++d) {
-            const int dv = dv0 + warp * 8 + d;
+        for (int d = 0; d < DV_PER_WARP; ++d) {
+            const int dv = dv0 + warp * DV_PER_WARP + d;
             load_ssm_row4(ssm_state, s_head_base + static_cast<size_t>(dv) * DK + dk_col, flags, pol, s_reg4[d]);
         }
     }
@@ -8597,7 +8579,7 @@ k_gdn_state_replay_batched(const __nv_bfloat16* __restrict__ qkv,
 
     for (int tap = 0; tap < 3; ++tap) {
         conv_k[tap][tid] = __bfloat162float(conv_state[static_cast<size_t>(tap) * CH + k_base + tid]);
-        if (tid < 32) {
+        if (tid < DV_CTA) {
             conv_v[tap][tid] = __bfloat162float(conv_state[static_cast<size_t>(tap) * CH + v_base + tid]);
         }
     }
@@ -8609,11 +8591,12 @@ k_gdn_state_replay_batched(const __nv_bfloat16* __restrict__ qkv,
     };
     float cw_k[4], cw_v[4];
     ld4_bf16(conv_w + static_cast<size_t>(k_base + tid) * 4, cw_k);
-    if (tid < 32) ld4_bf16(conv_w + static_cast<size_t>(v_base + tid) * 4, cw_v);
+    if (tid < DV_CTA) ld4_bf16(conv_w + static_cast<size_t>(v_base + tid) * 4, cw_v);
 
     const float alog_h = a_log[hv];
     const float dtb_h  = dt_bias[hv];
     __syncthreads();
+    pdl_wait();
 
     for (int r = 0; r < rows; ++r) {
         const int gr = r0 + r;
@@ -8623,7 +8606,7 @@ k_gdn_state_replay_batched(const __nv_bfloat16* __restrict__ qkv,
                                        conv_k[2][tid] * cw_k[2] + k_new * cw_k[3]);
         conv_k[0][tid] = conv_k[1][tid]; conv_k[1][tid] = conv_k[2][tid]; conv_k[2][tid] = k_new;
 
-        if (tid < 32) {
+        if (tid < DV_CTA) {
             const float v_new = __bfloat162float(row_qkv[v_base + tid]);
             const float vc = fast_silu_f32(conv_v[0][tid] * cw_v[0] + conv_v[1][tid] * cw_v[1] +
                                            conv_v[2][tid] * cw_v[2] + v_new * cw_v[3]);
@@ -8649,7 +8632,7 @@ k_gdn_state_replay_batched(const __nv_bfloat16* __restrict__ qkv,
             const float4 k0 = *reinterpret_cast<const float4*>(k_s + dk_col8);
             const float4 k1 = *reinterpret_cast<const float4*>(k_s + dk_col8 + 4);
 #pragma unroll
-            for (int d = 0; d < 4; ++d) {
+            for (int d = 0; d < DV_PER_SUBW; ++d) {
                 const int dv_loc = sub_w + d * 8;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) s_reg8[d][j] *= decay;
@@ -8662,13 +8645,15 @@ k_gdn_state_replay_batched(const __nv_bfloat16* __restrict__ qkv,
                 s_reg8[d][2] = __fmaf_rn(delta, k0.z, s_reg8[d][2]); s_reg8[d][3] = __fmaf_rn(delta, k0.w, s_reg8[d][3]);
                 s_reg8[d][4] = __fmaf_rn(delta, k1.x, s_reg8[d][4]); s_reg8[d][5] = __fmaf_rn(delta, k1.y, s_reg8[d][5]);
                 s_reg8[d][6] = __fmaf_rn(delta, k1.z, s_reg8[d][6]); s_reg8[d][7] = __fmaf_rn(delta, k1.w, s_reg8[d][7]);
-                round_ssm_row8(flags, s_reg8[d]);
+                if (r + 1 < rows) {
+                    round_ssm_row8(flags, s_reg8[d]);
+                }
             }
         } else {
             const float4 k4 = *reinterpret_cast<const float4*>(k_s + dk_col);
 #pragma unroll
-            for (int d = 0; d < 8; ++d) {
-                const int dv_loc = warp * 8 + d;
+            for (int d = 0; d < DV_PER_WARP; ++d) {
+                const int dv_loc = warp * DV_PER_WARP + d;
                 s_reg4[d][0] *= decay; s_reg4[d][1] *= decay;
                 s_reg4[d][2] *= decay; s_reg4[d][3] *= decay;
                 float pred = s_reg4[d][0] * k4.x + s_reg4[d][1] * k4.y + s_reg4[d][2] * k4.z + s_reg4[d][3] * k4.w;
@@ -8686,17 +8671,18 @@ k_gdn_state_replay_batched(const __nv_bfloat16* __restrict__ qkv,
 
     if constexpr (SSM16) {
 #pragma unroll
-        for (int d = 0; d < 4; ++d) {
+        for (int d = 0; d < DV_PER_SUBW; ++d) {
             const int dv = dv0 + sub_w + d * 8;
             store_ssm_row8(ssm_state, s_head_base + static_cast<size_t>(dv) * DK + dk_col8, flags, s_reg8[d]);
         }
     } else {
 #pragma unroll
-        for (int d = 0; d < 8; ++d) {
-            const int dv = dv0 + warp * 8 + d;
+        for (int d = 0; d < DV_PER_WARP; ++d) {
+            const int dv = dv0 + warp * DV_PER_WARP + d;
             store_ssm_row4(ssm_state, s_head_base + static_cast<size_t>(dv) * DK + dk_col, flags, s_reg4[d]);
         }
     }
+    pdl_launch();
 }
 
 __global__ void __launch_bounds__(256)
@@ -9177,8 +9163,10 @@ int32_t q4g_gdn_state_replay_batched(const void* qkv, const void* a_proj, const 
         n_slots <= 0 || num_gdn_layers <= 0) return -2;
     cudaStream_t st = static_cast<cudaStream_t>(stream);
     const bool ssm16 = (flags & (Q4G_FLAG_SSM_FP16 | Q4G_FLAG_SSM_BF16 | Q4G_FLAG_SSM_BF16_P10)) != 0u;
+    int32_t rc = 0;
     if (ssm16) {
-        k_gdn_state_replay_batched<true><<<dim3(4, 32, static_cast<unsigned>(n_slots)), dim3(128), 0, st>>>(
+        rc = q4g_launch_pdl(
+            k_gdn_state_replay_batched<4, true>, dim3(8, 32, static_cast<unsigned>(n_slots)), dim3(128), 0, st, flags,
             static_cast<const __nv_bfloat16*>(qkv),
             static_cast<const __nv_bfloat16*>(a_proj),
             static_cast<const __nv_bfloat16*>(b_proj),
@@ -9192,7 +9180,8 @@ int32_t q4g_gdn_state_replay_batched(const void* qkv, const void* a_proj, const 
             static_cast<const int32_t*>(slot_acc_len),
             n_slots, num_gdn_layers, gdn_layer, flags);
     } else {
-        k_gdn_state_replay_batched<false><<<dim3(4, 32, static_cast<unsigned>(n_slots)), dim3(128), 0, st>>>(
+        rc = q4g_launch_pdl(
+            k_gdn_state_replay_batched<4, false>, dim3(8, 32, static_cast<unsigned>(n_slots)), dim3(128), 0, st, flags,
             static_cast<const __nv_bfloat16*>(qkv),
             static_cast<const __nv_bfloat16*>(a_proj),
             static_cast<const __nv_bfloat16*>(b_proj),
@@ -9206,14 +9195,15 @@ int32_t q4g_gdn_state_replay_batched(const void* qkv, const void* a_proj, const 
             static_cast<const int32_t*>(slot_acc_len),
             n_slots, num_gdn_layers, gdn_layer, flags);
     }
-    k_gdn_conv_shift_batched<<<dim3(32, static_cast<unsigned>(n_slots)), dim3(256), 0, st>>>(
+    if (rc != 0) return rc;
+    return q4g_launch_pdl(
+        k_gdn_conv_shift_batched, dim3(32, static_cast<unsigned>(n_slots)), dim3(256), 0, st, flags,
         static_cast<const __nv_bfloat16*>(qkv),
         static_cast<__nv_bfloat16*>(conv_base),
         static_cast<const int32_t*>(slot_ids),
         static_cast<const int32_t*>(slot_row_off),
         static_cast<const int32_t*>(slot_acc_len),
         n_slots, num_gdn_layers, gdn_layer, 8192, 0);
-    return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
 
 int32_t q4g_ple_conv_replay_batched(const void* gated_key, void* conv_state_base,
