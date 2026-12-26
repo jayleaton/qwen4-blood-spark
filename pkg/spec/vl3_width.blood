@@ -111,10 +111,10 @@ pub fn choose_drafts_with_rate(
     stream_rate: f64,
 ) -> u32 {
     if proposed <= 1u32 { return proposed }
-    let cap: u64 = proposed.to_u64()
     if cal.lone_rounds < VL3_LONE_WARMUP_ROUNDS {
         return proposed
     }
+    let cap: u64 = proposed.to_u64()
     let full_rows: u64 = cap + 1u64
     if verify_ms_by_rows.len() < full_rows || confs.len() < cap {
         return proposed
@@ -135,19 +135,18 @@ pub fn choose_drafts_with_rate(
     let full_rate: f64 = (1.0 + full_exp) / full_ms
     let eff_rate: f64 = if stream_rate > full_rate { stream_rate } else { full_rate }
 
-    // Wave 8 discrete width ladder {1, 3, 5, 7, 10, 14}: only narrow when net gain exceeds VL3_NARROW_MARGIN_TOK
-    let choices: [u64; 6] = [1u64, 3u64, 5u64, 7u64, 10u64, 14u64]
+    // Exact 1-to-1 match with the 7 cached lone-stream verify CUDA Graphs (M = 2, 4, 6, 8, 11, 13, 15).
+    let choices: [u64; 7] = [1u64, 3u64, 5u64, 7u64, 10u64, 12u64, 14u64]
     let best_k: u64 = cap
     let best_val: f64 = (1.0 + full_exp) - eff_rate * full_ms
-    for ci in 0u64..6u64 {
-        let k: u64 = choices[ci]
-        if k < max_pos {
-            let ms_k: f64 = draft_ms + verify_ms_by_rows[k]
-            let val: f64 = (1.0 + exp_by_k[k]) - eff_rate * ms_k - VL3_NARROW_MARGIN_TOK
-            if val > best_val {
-                best_val = val
-                best_k = k
-            }
+    for i in 0u64..7u64 {
+        let k: u64 = choices[i]
+        if k >= max_pos { break }
+        let ms_k: f64 = draft_ms + verify_ms_by_rows[k]
+        let val: f64 = (1.0 + exp_by_k[k]) - eff_rate * ms_k - VL3_NARROW_MARGIN_TOK
+        if val > best_val {
+            best_val = val
+            best_k = k
         }
     }
     best_k.to_u32()

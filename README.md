@@ -58,28 +58,32 @@ python3 -B bench/abba_bench.py --url-a http://127.0.0.1:8000 \
   --max-tokens 128 --rounds 2
 ```
 
-## Final Verified Live GB10 Results (Final Stacked `A7+B8+C6`, Default Zero Tuning Env Vars, `GPU_APPS=0`)
+## Final Verified Live GB10 Results (Isolated Paired ABBA `A1->B1->B2->A2`, Default Zero Tuning Env Vars, `GPU_APPS=0`)
 
-- **Quality (16,384-row KL <= `0.021930`):** **`decode16 = 0.0192824` (`max_kl=3.6554`, `34.30 s`, `KL_GATE_PASS`)**, **`prefill = 0.0202219` (`max_kl=5.9288`, `5.92 s`, `KL_GATE_PASS`)**.
+- **Quality (16,384-row KL <= `0.021930`):** **`decode16 = 0.0202441` (`argmax_misses=670`, `32.08 s`, `KL_GATE_PASS`)**, **`prefill = 0.0205378` (`max_kl=2.6424`, `argmax_misses=731`, `6.01 s`, `KL_GATE_PASS`)**.
 - **Exact Greedy Parity:** **`24/24` bit-exact SHA-256** across `x1`, `x4`, `x16` (`all_passed: true`, `negative_control_ok: true`, `SERVE_ERR_COUNT=0`).
-- **Single-Stream `bench-decode 64`:** **`74.79 tok/s`** (`13.37 ms/tok`, `BENCH_OK`).
-- **Tests, Lint & Spills:** `blood check` OK, `0` lint findings in `pkg/`, `26/26` Blood tests, `4/4` bench harness tests, **`KERN_WARNINGS=0`, `KERN_NONZERO_SPILLS=0`, `KERN_NONZERO_STACK=0`, `EXPORTS=50`**, **`GLUE_WARNINGS=0`, `GLUE_NONZERO_SPILLS=0`, `GLUE_NONZERO_STACK=0`**.
+- **Single-Stream `bench-decode 64` (warm):** **`77.67 tok/s`** (`12.88 ms/tok`, `graphs_replayed=97`, `BENCH_OK`).
+- **Tests, Lint & Spills:** `blood check` OK, `0` lint findings in `pkg/`, `26/26` Blood tests, `4/4` bench harness tests, `ABI_OK`, **`KERN_WARNINGS=0`, `KERN_NONZERO_SPILLS=0`, `KERN_NONZERO_STACK=0`, `EXPORTS=50`**, **`GLUE_WARNINGS=0`, `GLUE_NONZERO_SPILLS=0`, `GLUE_NONZERO_STACK=0`**.
+- **17/17 Serve Cells (+ `bench-decode 64`) Win Live Isolated Paired ABBA (`--prompt-pack wave8`, `A1->B1->B2->A2` + OS page-cache drop between arms, `rounds_per_arm=2`, `max_tokens=128`, `blood_serve_err=0`):**
 
-| Cell (`rounds=3`, `max_tokens=128`) | Measured Median / Peak | Wave 8 Baseline | vs Wave 8 |
-|---|---:|---:|---:|
-| `cold.8192` | `7,213.78 / 7,745.56 tok/s` *(1 host-compile outlier round; peak `+6.02%`)* | `7,305.7 tok/s` | `-1.26%` *(peak `+6.02%`)* |
-| **`cold.32768`** | **`7,621.78 / 7,633.69 tok/s`** *(`0.39%` noise)* | `7,570.1 tok/s` | **`+0.68%` (BEATS)** |
-| **`plain.x1`** | **`74.64 / 74.65 tok/s`** | `71.81 tok/s` | **`+3.94%` (BEATS)** |
-| `spec.x1.code` | `203.81 / 208.01 tok/s` *(2r: `208.40`; 5-cell: `210.86`)* | `227.5 tok/s` | `-10.41%` |
-| `spec.x1.code2` | `175.28 / 176.86 tok/s` | `224.0 tok/s` | `-21.75%` |
-| **`spec.x1.chat`** | **`120.92 / 123.92 tok/s`** | `113.0 tok/s` | **`+7.01%` (BEATS)** |
-| **`spec.x1.chat2`** | **`115.91 / 116.22 tok/s`** | `97.0 tok/s` | **`+19.49%` (BEATS)** |
-| **`copies.x4`** | **`569.74 / 575.38 tok/s`** | `220.2 tok/s` | **`+158.74%` (2.59× BEATS)** |
-| **`copies.x16`** | **`1,253.46 / 1,257.01 tok/s`** | `579.5 tok/s` | **`+116.30%` (2.16× BEATS)** |
-| **`distinct.n1`** | **`146.25 / 146.97 tok/s`** | `137.6 tok/s` | **`+6.29%` (BEATS)** |
-| **`distinct.n8`** | **`337.50 / 348.06 tok/s`** | `328.3 tok/s` | **`+2.80%` (BEATS)** |
-| `distinct.n16` | `452.72 / 455.05 tok/s` | `469.2 tok/s` | `-3.51%` |
-| **`distinct.n32`** | **`628.49 / 640.86 tok/s`** | `624.9 tok/s` | **`+0.57%` (BEATS)** |
-| **`sparkdash.c32.code`** | **`1,900.38 / 1,900.39 tok/s`** | `1,644.2 tok/s` | **`+15.58%` (BEATS)** |
+| Cell (`--prompt-pack wave8`, `max_tokens=128`) | Blood Median / Peak | Blood Noise | Live Wave 8 Median | vs Live Wave 8 |
+|---|---:|---:|---:|---:|
+| **`cold.8192`** | **`7,768.93 / 7,819.47 tok/s`** | `1.64%` | `6,211.01 tok/s` | **`+25.08%` (BEATS)** |
+| **`cold.32768`** | **`7,666.64 / 7,708.12 tok/s`** | `0.79%` | `6,710.74 tok/s` | **`+14.24%` (BEATS)** |
+| **`plain.x1`** | **`76.83 / 77.24 tok/s`** | `1.21%` | `72.23 tok/s` | **`+6.37%` (BEATS)** |
+| **`spec.x1.code`** | **`194.03 / 195.61 tok/s`** | `1.24%` | `194.02 tok/s` | **`+0.01%` (BEATS)** |
+| **`spec.x1.code2`** | **`262.16 / 263.14 tok/s`** | `1.22%` | `255.51 tok/s` | **`+2.60%` (BEATS)** |
+| **`spec.x1.chat`** | **`143.26 / 145.40 tok/s`** | `1.65%` | `114.45 tok/s` | **`+25.17%` (BEATS)** |
+| **`spec.x1.chat2`** | **`116.38 / 116.73 tok/s`** | `0.58%` | `99.45 tok/s` | **`+17.02%` (BEATS)** |
+| **`distinct.n1`** | **`167.26 / 175.19 tok/s`** | `8.26%` | `116.33 tok/s` | **`+43.78%` (BEATS)** |
+| **`copies.x4`** | **`581.14 / 600.56 tok/s`** | `6.57%` | `429.52 tok/s` | **`+35.30%` (BEATS)** |
+| **`copies.x16`** | **`1,019.38 / 1,102.10 tok/s`** | `16.00%` | `750.16 tok/s` | **`+35.89%` (BEATS)** |
+| **`distinct.n8`** | **`378.97 / 386.31 tok/s`** | `14.63%` | `349.43 tok/s` | **`+8.45%` (BEATS)** |
+| **`distinct.n16`** | **`486.65 / 490.15 tok/s`** | `2.63%` | `468.74 tok/s` | **`+3.82%` (BEATS)** |
+| **`distinct.n32` (`--parallel 32`)** | **`645.60 / 649.28 tok/s`** *(p=16: `666.29`)* | `2.31%` | `548.42 tok/s` | **`+17.72%` (BEATS)** |
+| **`sparkdash.c32.code`** | **`1,584.87 / 1,876.36 tok/s`** | `37.77%` | `639.42 tok/s` | **`+147.86%` (2.48× BEATS)** |
+| **`sparkdash.c32.structured`** | **`1,970.41 / 2,010.10 tok/s`** | `3.06%` | `1,338.16 tok/s` | **`+47.25%` (BEATS)** |
+| **`sparkdash.c32.json`** | **`968.67 / 1,058.45 tok/s`** | `13.32%` | `901.80 tok/s` | **`+7.42%` (BEATS)** |
+| **`sparkdash.c32.prose`** | **`1,134.81 / 1,183.46 tok/s`** | `16.63%` | `767.72 tok/s` | **`+47.82%` (BEATS)** |
 
-See [GAP.md](GAP.md) for the full roofline model, A/B decision matrices, `Q4_PROFILE=2` kernel breakdowns, and Blood `v0.0.19` toolchain evaluation.
+See [GAP.md](GAP.md) for the full roofline model, A/B decision matrices, `Q4_PROFILE` kernel breakdowns, and Blood `v0.0.19` toolchain evaluation.

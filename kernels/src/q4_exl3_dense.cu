@@ -1824,10 +1824,10 @@ static inline int32_t dispatch_dense(const Q4Exl3DenseDesc* d, int sk, int64_t s
     }
 
     // Pre-rotate x ONCE into L2-resident g_dense_xh (PDL-chained, 4 rows/CTA):
-    //   - M >= 16 on wide shapes (nb >= 16, k >= 1024) and M > 16 on all shapes (nb >= 4, k >= 512).
+    //   - M >= 9 on wide shapes (nb >= 16, k >= 1024: Step-2 M=11/13/15 + M=16!) and M > 16 on all shapes (nb >= 4, k >= 512).
     //   - M <= 8 stays single-launch fused rot (eliminates 110 rot_in launches & wins on cold M=8!).
     const bool use_prerot = fused && (d->m <= Q4_DENSE_XH_MAX_M) && (d->k <= Q4_DENSE_XH_MAX_K) &&
-                            (((nb >= 16) && (d->k >= 1024) && (d->m >= 16)) ||
+                            (((nb >= 16) && (d->k >= 1024) && (d->m >= 9)) ||
                              ((nb >= 4)  && (d->k >= 512)  && (d->m > 16)));
     if (use_prerot) {
         const dim3 rgrid(static_cast<unsigned>((d->k + 511) / 512), static_cast<unsigned>((d->m + 3) / 4), 1);
@@ -1838,7 +1838,7 @@ static inline int32_t dispatch_dense(const Q4Exl3DenseDesc* d, int sk, int64_t s
 
     // Multi-row EXL3 Dense Decode for M=9..256 (0-ULP [ROW0-INV], exact choose_gb10_sk order!):
     //   - Zero-split_z in_cta<32> (256t, 2 CTAs/SM, 0 B spills): qkv/q M=32 and wide shapes at M>64 (nb*mb32 >= 48)
-    //   - Zero-split_z in_cta<16> (256t, 3 CTAs/SM, 0 B spills): qkv/q M=16
+    //   - Zero-split_z in_cta<16> (256t, 3 CTAs/SM, 0 B spills): qkv/q M=9..16 (Step-2 M=11/13/15 + M=16!)
     //   - Wave-aligned Split-K wide<32> (256t, 2 CTAs/SM): all M=9..32, PLUS L2-resident small shapes
     //     (kv/sh_gu nb=4, sh_dn nb=16 K<=512) at M=33..64 (2 CTAs/SM doubles occupancy vs wide<64>!)
     //   - Wave-aligned Split-K wide<64> (512t, 16-row epilogue): qkv/q, z, o/out at M=33..64 and fallback M>64.
@@ -1861,7 +1861,7 @@ static inline int32_t dispatch_dense(const Q4Exl3DenseDesc* d, int sk, int64_t s
                                      stride_k, stride_nb, d->m, d->n, d->k, sk, d->y_dtype, d->flags);
             }
         }
-        if (d->m == 16 && nb >= 48 && nb * mb16 >= 48) {
+        if (d->m <= 16 && nb >= 48 && nb * mb16 >= 48) {
             const size_t comp16 = static_cast<size_t>(2 * 16 * 64) * sizeof(half) + w_bytes;
             const size_t work16 = (comp16 > red_b) ? comp16 : red_b;
             const size_t smem16 = work16 + static_cast<size_t>(16 * 128) * sizeof(float);

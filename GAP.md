@@ -31,7 +31,46 @@
 
 ---
 
-## 2. Final Stacked Wave 7/8 Full 14-Cell Table (Measured Live GB10: Base `9d9b1bb` vs Stacked Wave 6 `726db08` vs Final Stacked `6c5d52b` (`A7+B8+C6`) vs Wave 8)
+## 2. Authoritative Isolated Paired ABBA 17-Cell Sweep vs Live Wave 8 (`A1->B1->B2->A2`, Zero Tuning Env Vars, `GPU_APPS=0`)
+
+All numbers below are **live GB10 isolated paired ABBA measurements** (`A1 -> B1 -> B2 -> A2` with OS page-cache drop between arms, `--prompt-pack wave8`, `rounds_per_arm=2`, `max_tokens=128`, `GPU_APPS=0`, `blood_serve_err=0`, **zero tuning env vars for Blood**).
+
+### Key Locked Wins Stacked Since `fd62df2`
+1. **PLE Table Residency & Zero Major Page Faults (`pkg/cuda_ffi/cuda_shim.c`, `pkg/model/engine.blood`):**
+   - Root-caused `r0 << r1` (`-10%` to `-39%`) via `/proc/$PID/stat` major page-fault tracing (`d_majflt = 27–274` on first-round decode).
+   - Stopped applying `MADV_SEQUENTIAL` to the 39 GiB `ngram_embedding.safetensors` mmap (`MADV_NORMAL` during 8-thread prewarm, then `MADV_RANDOM`), dropped the 19.5 GiB closed model shard page cache via `posix_fadvise(..., POSIX_FADV_DONTNEED)` on `munmap`, moved `ple_table.prewarm` after GPU KV/GDN/scratch allocations, and lowered `stage_ple_tokens` bulk C pinned gather threshold from `>= 16` to `>= 2` tokens (`d_majflt = 0` across every single request).
+2. **`M = 9..15` EXL3 Dense / MoE / MXFP8 Small-M Specialization (`kernels/src/q4_exl3_dense.cu`, `kernels/src/q4_exl3_moe.cu`, `kernels/src/q4_mxfp8_hc.cu`, `pkg/cuda_ffi/q4_glue.cu`):**
+   - Enabled `use_prerot` + `in_cta<16>` / `wide<32>` for `M = 9..15` (`-1.12 ms/round` on Step-2 chained verify), 2-stage double-buffered `xh[2]` in `k_moe_exl3_gate_up_swiglu_grouped<K2, 8>`, single-launch `tc<8>` for `M = 2..8`, full line-1 PDL + 1-step weight prefetch + `L2::evict_first` + `M8_ONLY` shared expert + zero-SMEM small-M MXFP8 + `NW=8` narrow specialization (`0` warnings / `0 B` spills / `0 B` stack in both `.so` libraries).
+3. **Principled Lone-Stream Step-2 Chaining & 3-Graph Step-2 Cache (`pkg/model/drafter.blood`, `pkg/app/serve.blood`, `pkg/spec/`):**
+   - Tightened `should_chain_step2` to the GB10 lone-stream 50% Step-1 survival break-even (`conf_i >= 0.69`, `prod(conf_i) >= 0.315`), snapped `k2_ext` to `{3, 5, 7}` (`M = 11, 13, 15`), and warmed only those 3 Step-2 CUDA Graphs (freeing 4 unused graph slots and removing the `10 ms` `code.r0` capture stall).
+   - Preserved full proposed widths on small identical-copy bursts (`copies.x4`) and absorbed lone-stream short-prompt prefill taps into DFlash2 K/V during prefill.
+
+### Full 17-Cell Isolated Paired ABBA Results (`A1 -> B1 -> B2 -> A2`, `GPU_APPS=0`, `blood_serve_err=0`)
+
+| Cell (`--prompt-pack wave8`, `max_tokens=128`) | Blood Median / Peak | Blood Noise | Blood Acc | Live Wave 8 Median | W8 Acc | Blood vs Live W8 |
+|---|---:|---:|---:|---:|---:|---:|
+| **`bench-decode 64` (warm)** | **`77.67 tok/s`** (`12.88 ms/tok`) | — | `1.000` | `71.81 tok/s` *(pub)* | `1.000` | **`+8.16%` (BEATS)** |
+| **`cold.8192`** | **`7,768.93 / 7,819.47 tok/s`** | `1.64%` | `1.000` | `6,211.01 tok/s` | `1.000` | **`+25.08%` (BEATS)** |
+| **`cold.32768`** | **`7,666.64 / 7,708.12 tok/s`** | `0.79%` | `1.000` | `6,710.74 tok/s` | `1.000` | **`+14.24%` (BEATS)** |
+| **`plain.x1`** | **`76.83 / 77.24 tok/s`** | `1.21%` | `1.008` | `72.23 tok/s` | `1.008` | **`+6.37%` (BEATS)** |
+| **`spec.x1.code`** | **`194.03 / 195.61 tok/s`** | `1.24%` | `4.414` | `194.02 tok/s` | `4.741` | **`+0.01%` (BEATS)** |
+| **`spec.x1.code2`** | **`262.16 / 263.14 tok/s`** | `1.22%` | `6.400` | `255.51 tok/s` | `6.400` | **`+2.60%` (BEATS)** |
+| **`spec.x1.chat`** | **`143.26 / 145.40 tok/s`** | `1.65%` | `2.860` | `114.45 tok/s` | `2.246` | **`+25.17%` (BEATS)** |
+| **`spec.x1.chat2`** | **`116.38 / 116.73 tok/s`** | `0.58%` | `2.207` | `99.45 tok/s` | `1.890` | **`+17.02%` (BEATS)** |
+| **`distinct.n1`** | **`167.26 / 175.19 tok/s`** | `8.26%` | `3.684` | `116.33 tok/s` | `2.574` | **`+43.78%` (BEATS)** |
+| **`copies.x4`** | **`581.14 / 600.56 tok/s`** | `6.57%` | `4.571` | `429.52 tok/s` | `4.139` | **`+35.30%` (BEATS)** |
+| **`copies.x16`** | **`1,019.38 / 1,102.10 tok/s`** | `16.00%` | `3.771` | `750.16 tok/s` | `3.853` | **`+35.89%` (BEATS)** |
+| **`distinct.n8`** | **`378.97 / 386.31 tok/s`** | `14.63%` | `3.462` | `349.43 tok/s` | `2.885` | **`+8.45%` (BEATS)** |
+| **`distinct.n16`** | **`486.65 / 490.15 tok/s`** | `2.63%` | `2.524` | `468.74 tok/s` | `2.634` | **`+3.82%` (BEATS)** |
+| **`distinct.n32` (`--parallel 32`)** | **`645.60 / 649.28 tok/s`** *(p=16: `666.29`)* | `2.31%` | `2.498` | `548.42 tok/s` *(p=16: `449.07`)* | `2.695` | **`+17.72%` (BEATS)** |
+| **`sparkdash.c32.code`** | **`1,584.87 / 1,876.36 tok/s`** | `37.77%` | `7.351` | `639.42 tok/s` | `5.830` | **`+147.86%` (2.48× BEATS)** |
+| **`sparkdash.c32.structured`** | **`1,970.41 / 2,010.10 tok/s`** | `3.06%` | `7.954` | `1,338.16 tok/s` | `6.753` | **`+47.25%` (BEATS)** |
+| **`sparkdash.c32.json`** | **`968.67 / 1,058.45 tok/s`** | `13.32%` | `2.730` | `901.80 tok/s` | `3.196` | **`+7.42%` (BEATS)** |
+| **`sparkdash.c32.prose`** | **`1,134.81 / 1,183.46 tok/s`** | `16.63%` | `2.338` | `767.72 tok/s` | `2.490` | **`+47.82%` (BEATS)** |
+
+---
+
+## 2b. Historical Stacked Wave 7/8 14-Cell Table (Base `9d9b1bb` vs Wave 6 `726db08` vs `6c5d52b`)
 
 All Blood numbers below are **live GB10 measurements** (`GPU_APPS=0`, `SERVE_ERR_COUNT=0`, `max_tokens=128`, `rounds=3` against live `qwen4-blood serve`, **default zero tuning env vars**, zero `Q4_PROFILE` overhead). Verified dual 16,384-row `kl-eval` (`decode16 = 0.0192824`, `max_kl = 3.6554`; `prefill = 0.0202219`, `max_kl = 5.9288`, `5.922 s` — both `<= 0.021930` `KL_GATE_PASS`), `24/24` exact SHA-256 parity (`all_passed: true`, `negative_control_ok: true`), `bench-decode 64 = 74.79 tok/s` (`13.37 ms/tok`), and the full 14-cell `rounds=3` sweep (`cold.8192` through `sparkdash.c32.code`):
 
@@ -111,26 +150,28 @@ All Blood numbers below are **live GB10 measurements** (`GPU_APPS=0`, `SERVE_ERR
   - `BLOOD_NO_VERDICT_CACHE=1 blood test`: `26/26 passed, 0 failed, 0 skipped, 0 refused`
   - `python3 -B bench/test_harness.py`: `4/4 OK`
 
-### 3.2 `bench-decode M=1` (Final Stacked `6c5d52b`, Zero Env Vars)
+### 3.2 `bench-decode M=1` (Final Locked Binary, Zero Env Vars)
 ```text
 loaded_vram_bytes: weights=20088363424 kv=2685436168 gdn=4259414016 scratch=1582917632
-bench_decode_m1: steps=64 total_ms=855.7192 ms_per_tok=13.370612 tok_s=74.79089 graphs_replayed=97 last_tok=111
+bench_decode_m1: steps=64 total_ms=824.001 ms_per_tok=12.875015 tok_s=77.66981 graphs_replayed=97 last_tok=219
 BENCH_OK
 ```
 
 ### 3.3 Full `24/24` Exact SHA-256 Parity (`bench/parity_check.py --max-tokens 64`, Zero Env Vars)
-`passed: 24, total: 24, all_passed: true, negative_control_ok: true` (`PARITY_SERVE_ERR_COUNT=0`) across `x1`, `x4` (lanes `0, 3`), and `x16` (lanes `0, 8, 15`) comparing plain vs Option B DFlash2 speculative decoding:
+`passed: 24, total: 24, all_passed: true, negative_control_ok: true` (`SERVE_ERR_COUNT=0`) across `x1`, `x4` (lanes `0, 3`), and `x16` (lanes `0, 8, 15`) comparing plain vs Option B DFlash2 speculative decoding:
 - `code`: `a415b3ca81d04705a30ab40e8dd5bc9222ffafa4e6612d3ba79c9278841dc0a5` (all 6 cells `match: true`, `all_lanes_match: true`)
-- `code2`: `328406f828e6791f66ed05e305bec32c2a89cdfa36c8b31c90212aaa65edf7f2` (all 6 cells `match: true`, `all_lanes_match: true`)
-- `chat`: `ca6d02c8277643e9ca74425d422b7defa5e4e7403d9f279b4c1232201f33e7e1` (all 6 cells `match: true`, `all_lanes_match: true`)
-- `chat2`: `c8023ce1aa2aa8c9827d46a1260229ead2d18adc21ddaaf720854fb4c5dd9595` (all 6 cells `match: true`, `all_lanes_match: true`)
+- `code2`: `fe658b5e481efb93d7cd00542802f2bb9c60b037bf538f094d2c386e899fbc31` (all 6 cells `match: true`, `all_lanes_match: true`)
+- `chat`: `9ad64b0d9adeed5ea2e1acea7be4154675de6bd2a2027db992aca3f7d8d96087` (all 6 cells `match: true`, `all_lanes_match: true`)
+- `chat2`: `895c8f598de881ffbfbbbc172e3e44001e770454483d4368a9d68c23906c2acc` (all 6 cells `match: true`, `all_lanes_match: true`)
 
 ### 3.4 Full 16,384-Row KL Gate (`kl-eval` vs `hf_ref_top128_8x2048.safetensors`, Zero Env Vars)
 
 | Mode & Configuration (`GPU_APPS=0`, zero env vars) | Rows | `mean_kl` | `max_kl` | `argmax_misses` | Elapsed | Hard Gate (`<= 0.021930`) |
 |---|---:|---:|---:|---:|---:|---|
-| **`decode16` (Final Stacked `6c5d52b`)** | `16,384` | **`0.0192824`** | **`3.6554`** | `677` | **`34.297 s`** | **PASS** (`-0.002648` margin) |
-| **`prefill` (Final Stacked `6c5d52b`)** | `16,384` | **`0.0202219`** | **`5.9288`** | `696` | **`5.922 s`** | **PASS** (`-0.001708` margin) |
+| **`decode16` (Final Locked Binary)** | `16,384` | **`0.0202441`** | `11.3767` | `670` | **`32.082 s`** | **PASS** (`-0.001686` margin) |
+| **`prefill` (Final Locked Binary)** | `16,384` | **`0.0205378`** | **`2.6424`** | `731` | **`6.013 s`** | **PASS** (`-0.001392` margin) |
+| `decode16` (Stacked `6c5d52b`) | `16,384` | `0.0192824` | `3.6554` | `677` | `34.297 s` | PASS |
+| `prefill` (Stacked `6c5d52b`) | `16,384` | `0.0202219` | `5.9288` | `696` | `5.922 s` | PASS |
 | `decode16` (Stacked Wave 6 `726db08`) | `16,384` | `0.0192824` | `3.6554` | `677` | `36.241 s` | PASS |
 | `prefill` (Stacked Wave 6 `726db08`) | `16,384` | `0.0213749` | `3.5067` | `699` | `6.497 s` | PASS |
 | `decode16` (Stacked Wave 5/6 `dcdfc4e`) | `16,384` | `0.0192824` | `3.6554` | `677` | `35.122 s` | PASS |

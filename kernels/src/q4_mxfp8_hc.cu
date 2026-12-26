@@ -5271,7 +5271,7 @@ int32_t q4_hc_mxfp8_down_act(const Q4HcMxfp8Desc* d, Q4Stream stream) {
     //   M=1..8  : single-launch N_TILE=16 -> 136/128 CTAs (1 resident wave, avoids 2-launch overhead!)
     //   M=9..256: Single-pass RMSNorm into L2 g_hc_hnorm + 3 KiB SMEM 4-CTA/SM small_m (0 redundant RMSNorm!)
     if (d->m <= Q4_HC_TC_MAX_M && d->k == 8192 && d->n_down <= Q4_HC_TC_MAX_N) {
-        if (d->m >= 2 && d->m <= Q4_HC_SM_MAX_M) {
+        if (d->m >= 9 && d->m <= Q4_HC_SM_MAX_M) {
             int32_t rc = launch_kernel(k_hc_rmsnorm_small_m, dim3(4u, static_cast<unsigned>(d->m), 1u), dim3(128), 0,
                                        stream, d->flags,
                                        static_cast<const __nv_bfloat16*>(d->h_in), d->hc_norm_w, rinv_out,

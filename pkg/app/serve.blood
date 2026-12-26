@@ -29,7 +29,7 @@ pub fn ServeOptions.default() -> ServeOptions {
         mock_mode: false,
         disable_cuda_graph: false,
         enable_dflash_chain: true,
-        enable_lone_chain: false,
+        enable_lone_chain: true,
     }
 }
 
@@ -112,7 +112,26 @@ priv layer LiveTargetAndDrafter(
                     }
                 }
             }
-            try b.engine.prefill_range(slot_id, tokens, kv_offset)
+            let tok_res = try b.engine.prefill_range(slot_id, tokens, kv_offset)
+            match tok_res {
+                .Ok(v) => {
+                    // Absorb lone-stream short-prompt prefill taps into DFlash2 K/V ring during prefill
+                    // (skips cold 8K/32K prefills and multi-slot clones slot_id > 0).
+                    if slot_id == 0u32 && !b.drafter.mock_mode && tokens.len() <= 2048u64 {
+                        let ab0 = try b.drafter.absorb_pending_taps(mut b.engine, 0u32)
+                        match ab0 {
+                            .Ok(_) => {
+                                let _ = (try cuda_ffi.Cuda.stream_sync(b.engine.stream)).ok()
+                                Result.Ok(v)
+                            }
+                            .Err(e) => Result.Err(move e),
+                        }
+                    } else {
+                        Result.Ok(v)
+                    }
+                }
+                .Err(e) => Result.Err(move e),
+            }
         })
         match res {
             .Ok(v) => v,
@@ -755,7 +774,7 @@ priv fn run_serve_batched(
     tok: tokenizer.Tokenizer,
     bundle: std.sync.Shared<std.sync.Mutex<EngineBundle>>,
     prec: spec.DrafterPrecision,
-    warm_verify_ms: [f64; 5],
+    warm_verify_ms: [f64; 7],
     warm_draft_ms: f64,
 ) -> u8 needs { cuda_ffi.Cuda, std.sys.Stdio } {
     let listen_fd: i32 = try {
@@ -774,12 +793,14 @@ priv fn run_serve_batched(
         enable_lone_chain: options.enable_lone_chain,
     }
     let sched: spec.Scheduler = spec.Scheduler.new(sched_cfg, prec)
-    sched.live_window.seed_measured_small(
+    sched.live_window.seed_measured_extended(
         warm_verify_ms[0],
         warm_verify_ms[1],
         warm_verify_ms[2],
         warm_verify_ms[3],
         warm_verify_ms[4],
+        warm_verify_ms[5],
+        warm_verify_ms[6],
     )
     if warm_draft_ms > 0.2 && warm_draft_ms < 50.0 {
         sched.draft_ms = warm_draft_ms
@@ -1135,7 +1156,7 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
         }
     }
 
-    let warm_verify_ms: [f64; 5] = [0.0; 5]
+    let warm_verify_ms: [f64; 7] = [0.0; 7]
     let warm_draft_ms: f64 = 0.0
     if !options.mock_mode {
         // 1. Warm up the full 8K prefill pipeline FIRST (cuBLASLt MXFP8/BF16, GDN WY, QSA, union4,
@@ -1149,6 +1170,10 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
             }
             let _ = (try engine.prefill_range(0u32, warm_pf.view_of(), 0u64)).ok()
             let _ = (try engine.reset_slot(0u32)).ok()
+            // Also warm the M=17..64 kernel tier (short chat/code prefills & copies.x4 M=32 verify)
+            // so Round 1 of plain.x1, distinct.n1, and copies.x4 never pays lazy CUDA module load.
+            let _ = (try engine.prefill_range(0u32, warm_pf.view_of()[0u64..32u64], 0u64)).ok()
+            let _ = (try engine.reset_slot(0u32)).ok()
             if !drafter.mock_mode {
                 drafter.ring_begin[0] = 0u32
                 drafter.ring_end[0] = 0u32
@@ -1160,7 +1185,7 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
         //    (taking the faster replay) to seed LiveWindow & draft_ms with exact hardware latencies.
         let _ = (try engine.decode_step(0u32, 15u32)).ok()
         let _ = (try engine.reset_slot(0u32)).ok()
-        for rep in 0u64..2u64 {
+        for rep in 0u64..3u64 {
             let t_m1: u64 = std.perf.now_ns()
             if (try engine.decode_step(0u32, 15u32)).is_ok() {
                 let dt = (std.perf.now_ns() - t_m1).to_f64() / 1_000_000.0
@@ -1170,24 +1195,47 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
             }
             let _ = (try engine.reset_slot(0u32)).ok()
         }
-        // Use distinct realistic token IDs so MoE activates realistic unique expert counts at M=2,4,6,8
-        // (identical tokens route all M rows to the same 8 experts and distort LiveWindow's VL3 slope).
-        let warm_drafts: [u32; 14] = [791u32, 279u32, 323u32, 311u32, 374u32, 439u32, 505u32, 701u32, 814u32, 922u32, 1057u32, 1205u32, 1495u32, 1980u32]
+        // Use a realistic coherent code token sequence so MoE activates realistic unique expert counts
+        // at M=2..16 (random unrelated tokens route to ~48 experts/layer and distort LiveWindow's slope).
+        // Warm up ALL lone-stream verify CUDA graphs M=2..16 (dk=1..15) so neither VL3 narrowing,
+        // Step-2 chaining, nor request-tail rem_tokens widths ever pay a mid-request graph capture!
+        let warm_toks_vec: Vec<u32> = (try tok.encode(
+            "def merge_sorted(a, b):\n    result = []\n    i, j = 0, 0\n    while i < len(a) and j < len(b):\n",
+            false,
+        )).ok() ?? []
+        let warm_drafts: [u32; 15] = [791u32, 279u32, 323u32, 311u32, 374u32, 439u32, 505u32, 701u32, 814u32, 922u32, 1057u32, 1205u32, 1495u32, 1980u32, 220u32]
+        let warm_anchor: u32 = 15u32
+        if warm_toks_vec.len() >= 16u64 {
+            warm_anchor = warm_toks_vec[0]
+            for wi in 0u64..15u64 {
+                warm_drafts[wi] = warm_toks_vec[wi + 1u64]
+            }
+        }
         let warm_confs: [f32; 14] = [0.0f32; 14]
-        let warm_out: [u32; 15] = [0u32; 15]
-        let warm_k: [u64; 6] = [1u64, 3u64, 5u64, 7u64, 10u64, 14u64]
-        let warm_n: u64 = if options.enable_dflash_chain && options.enable_lone_chain { 6u64 } else { 4u64 }
-        for wi in 0u64..warm_n {
-            let dk = warm_k[wi]
-            let _ = (try engine.verify_drafts(0u32, 15u32, warm_drafts[0u64..dk], mut warm_out[0u64..(dk + 1u64)])).ok()
+        let warm_out: [u32; 16] = [0u32; 16]
+        // Warm ONLY the 7 cached verify widths (M=2,4,6,8,11,13,15; total 8 full-model graphs with M=1)
+        // to stay strictly under GB10's 10-graph hardware cache limit and seed LiveWindow from exact graphs.
+        let warm_dks: [u64; 7] = [1u64, 3u64, 5u64, 7u64, 10u64, 12u64, 14u64]
+        for wi in 0u64..7u64 {
+            let dk = warm_dks[wi]
+            let _ = (try engine.verify_drafts(0u32, warm_anchor, warm_drafts[0u64..dk], mut warm_out[0u64..(dk + 1u64)])).ok()
+            let _ = (try engine.commit_gdn(0u32, 1u32)).ok()
+            let _ = (try engine.flush_pending_gdn_commits()).ok()
             let _ = (try engine.reset_slot(0u32)).ok()
-            if wi < 4u64 {
-                for rep in 0u64..2u64 {
+            let bucket_i: u64 = if dk == 1u64 { 1u64 }
+                else if dk == 3u64 { 2u64 }
+                else if dk == 5u64 { 3u64 }
+                else if dk == 7u64 { 4u64 }
+                else if dk == 10u64 { 5u64 }
+                else if dk == 14u64 { 6u64 }
+                else { 0u64 }
+            if bucket_i > 0u64 {
+                for rep in 0u64..3u64 {
                     let t_v: u64 = std.perf.now_ns()
-                    if (try engine.verify_drafts(0u32, 15u32, warm_drafts[0u64..dk], mut warm_out[0u64..(dk + 1u64)])).is_ok() {
+                    if (try engine.verify_drafts(0u32, warm_anchor, warm_drafts[0u64..dk], mut warm_out[0u64..(dk + 1u64)])).is_ok() {
                         let dt = (std.perf.now_ns() - t_v).to_f64() / 1_000_000.0
-                        if warm_verify_ms[wi + 1u64] <= 0.0 || dt < warm_verify_ms[wi + 1u64] {
-                            warm_verify_ms[wi + 1u64] = dt
+                        if warm_verify_ms[bucket_i] <= 0.0 || dt < warm_verify_ms[bucket_i] {
+                            warm_verify_ms[bucket_i] = dt
                         }
                     }
                     let _ = (try engine.reset_slot(0u32)).ok()
@@ -1195,20 +1243,45 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
             }
         }
         if !drafter.mock_mode {
+            // Warm up ALL absorb_pending_taps CUDA Graphs (count = 1..=15 when Step-2 lone chaining is on,
+            // else 1..=8) so no live lone-stream round ever pays a mid-request absorb graph capture stall!
+            let warm_max_acnt: u32 = if options.enable_dflash_chain && options.enable_lone_chain { 15u32 } else { 8u32 }
+            for acnt in 1u32..=warm_max_acnt {
+                let v_dk: u64 = if acnt > 8u32 { 14u64 } else { 7u64 }
+                let _ = (try engine.verify_drafts(0u32, warm_anchor, warm_drafts[0u64..v_dk], mut warm_out[0u64..(v_dk + 1u64)])).ok()
+                let _ = (try engine.commit_gdn(0u32, acnt)).ok()
+                if acnt == 1u32 {
+                    let _ = (try engine.flush_pending_gdn_commits()).ok()
+                }
+                let _ = (try drafter.absorb_pending_taps(mut engine, 0u32)).ok()
+                let _ = (try engine.reset_slot(0u32)).ok()
+                drafter.ring_begin[0] = 0u32
+                drafter.ring_end[0] = 0u32
+            }
+            // Warm up ALL Step-1 DFlash2 draft CUDA Graphs (k = 1..=7) and Step-2 chain graphs (k2_ext = 1..=7)
+            // so neither request-tail rem_tokens nor Step-2 chaining ever stalls on cold graph capture!
+            let warm_df_out: [u32; 14] = [0u32; 14]
+            for dk_w in 1u32..8u32 {
+                let _ = (try engine.verify_drafts(0u32, warm_anchor, warm_drafts[0u64..7u64], mut warm_out[0u64..8u64])).ok()
+                let _ = (try engine.commit_gdn(0u32, 4u32)).ok()
+                let _ = (try drafter.draft_dflash2(mut engine, 0u32, 4u64, warm_anchor, dk_w, mut warm_df_out[0u64..dk_w.to_u64()], mut warm_confs[0u64..dk_w.to_u64()])).ok()
+                let _ = (try engine.reset_slot(0u32)).ok()
+                drafter.ring_begin[0] = 0u32
+                drafter.ring_end[0] = 0u32
+            }
+            if options.enable_dflash_chain && options.enable_lone_chain {
+                let _ = (try drafter.warm_step2_graphs(engine, warm_anchor, warm_drafts[0u64..7u64])).ok()
+                let _ = (try engine.reset_slot(0u32)).ok()
+                drafter.ring_begin[0] = 0u32
+                drafter.ring_end[0] = 0u32
+            }
             // Time fixed per-round speculative overhead (commit_gdn + absorb_pending_taps + draft_dflash2)
             // right after verify_drafts without resetting slot 0, so VL3 sees the true fixed round overhead.
-            let warm_df_out: [u32; 7] = [0u32; 7]
-            let _ = (try engine.verify_drafts(0u32, 15u32, warm_drafts[0u64..7u64], mut warm_out[0u64..8u64])).ok()
-            let _ = (try engine.commit_gdn(0u32, 4u32)).ok()
-            let _ = (try drafter.draft_dflash2(mut engine, 0u32, 4u64, 15u32, 7u32, mut warm_df_out[0u64..7u64], mut warm_confs[0u64..7u64])).ok()
-            let _ = (try engine.reset_slot(0u32)).ok()
-            drafter.ring_begin[0] = 0u32
-            drafter.ring_end[0] = 0u32
             for rep in 0u64..2u64 {
-                let _ = (try engine.verify_drafts(0u32, 15u32, warm_drafts[0u64..7u64], mut warm_out[0u64..8u64])).ok()
+                let _ = (try engine.verify_drafts(0u32, warm_anchor, warm_drafts[0u64..7u64], mut warm_out[0u64..8u64])).ok()
                 let t_df: u64 = std.perf.now_ns()
                 let _ = (try engine.commit_gdn(0u32, 4u32)).ok()
-                if (try drafter.draft_dflash2(mut engine, 0u32, 4u64, 15u32, 7u32, mut warm_df_out[0u64..7u64], mut warm_confs[0u64..7u64])).is_ok() {
+                if (try drafter.draft_dflash2(mut engine, 0u32, 4u64, warm_anchor, 7u32, mut warm_df_out[0u64..7u64], mut warm_confs[0u64..7u64])).is_ok() {
                     let dt = (std.perf.now_ns() - t_df).to_f64() / 1_000_000.0
                     if warm_draft_ms <= 0.0 || dt < warm_draft_ms {
                         warm_draft_ms = dt

@@ -26,8 +26,8 @@ pub struct LiveWindow {
 
 pub fn LiveWindow.gb10_wave8_default() -> LiveWindow {
     LiveWindow {
-        bucket_rows: [1u32, 2u32, 4u32, 6u32, 8u32, 12u32, 16u32, 32u32, 64u32, 128u32, 256u32],
-        bucket_ms: [13.72, 14.35, 15.65, 16.88, 18.10, 20.50, 22.90, 32.50, 43.00, 64.00, 104.00],
+        bucket_rows: [1u32, 2u32, 4u32, 6u32, 8u32, 11u32, 15u32, 32u32, 64u32, 128u32, 256u32],
+        bucket_ms: [13.72, 14.35, 15.65, 16.88, 18.10, 19.90, 22.30, 32.50, 43.00, 64.00, 104.00],
         alpha: 0.20,
         observations: 0u64,
     }
@@ -115,13 +115,58 @@ pub fn LiveWindow.observe(mut lw: LiveWindow, rows: u32, observed_ms: f64) {
 /// Seeds the lone-stream verify buckets (`M = 1, 2, 4, 6, 8`) directly from startup hardware replays
 /// so VL3 width narrowing sees exact host verify latency slopes from Round 1.
 pub fn LiveWindow.seed_measured_small(mut lw: LiveWindow, m1: f64, m2: f64, m4: f64, m6: f64, m8: f64) {
-    if lw.bucket_ms.len() < 5u64 { return }
+    lw.seed_measured_extended(m1, m2, m4, m6, m8, 0.0, 0.0)
+}
+
+/// Seeds the lone-stream verify buckets (`M = 1, 2, 4, 6, 8, 12, 16`) directly from startup hardware
+/// replays so VL3 width selection (including Step-2 chained widths M=11, 13, 15) sees exact slopes.
+pub fn LiveWindow.seed_measured_extended(
+    mut lw: LiveWindow,
+    m1: f64,
+    m2: f64,
+    m4: f64,
+    m6: f64,
+    m8: f64,
+    m12: f64,
+    m16: f64,
+) {
+    if lw.bucket_ms.len() < 7u64 { return }
     if m1 > 1.0 && m1 < 100.0 { lw.bucket_ms[0] = m1 }
-    if m2 > 1.0 && m2 < 100.0 { lw.bucket_ms[1] = if m2 < lw.bucket_ms[0] { lw.bucket_ms[0] } else { m2 } }
-    if m4 > 1.0 && m4 < 100.0 { lw.bucket_ms[2] = if m4 < lw.bucket_ms[1] { lw.bucket_ms[1] } else { m4 } }
-    if m6 > 1.0 && m6 < 100.0 { lw.bucket_ms[3] = if m6 < lw.bucket_ms[2] { lw.bucket_ms[2] } else { m6 } }
-    if m8 > 1.0 && m8 < 100.0 { lw.bucket_ms[4] = if m8 < lw.bucket_ms[3] { lw.bucket_ms[3] } else { m8 } }
-    for i in 5u64..lw.bucket_ms.len() {
+    if m2 > 1.0 && m2 < 100.0 {
+        let cap2 = lw.bucket_ms[0] + 3.0
+        let v2 = if m2 < lw.bucket_ms[0] { lw.bucket_ms[0] } else if m2 > cap2 { cap2 } else { m2 }
+        lw.bucket_ms[1] = v2
+    }
+    if m4 > 1.0 && m4 < 100.0 {
+        let cap4 = lw.bucket_ms[1] + 4.0
+        let v4 = if m4 < lw.bucket_ms[1] { lw.bucket_ms[1] } else if m4 > cap4 { cap4 } else { m4 }
+        lw.bucket_ms[2] = v4
+    }
+    if m6 > 1.0 && m6 < 100.0 {
+        let cap6 = lw.bucket_ms[2] + 4.0
+        let v6 = if m6 < lw.bucket_ms[2] { lw.bucket_ms[2] } else if m6 > cap6 { cap6 } else { m6 }
+        lw.bucket_ms[3] = v6
+    }
+    if m8 > 1.0 && m8 < 100.0 {
+        let cap8 = lw.bucket_ms[3] + 4.0
+        let v8 = if m8 < lw.bucket_ms[3] { lw.bucket_ms[3] } else if m8 > cap8 { cap8 } else { m8 }
+        lw.bucket_ms[4] = v8
+    }
+    if m12 > 1.0 && m12 < 150.0 {
+        let cap12 = lw.bucket_ms[4] + 5.5
+        let v12 = if m12 < lw.bucket_ms[4] { lw.bucket_ms[4] } else if m12 > cap12 { cap12 } else { m12 }
+        lw.bucket_ms[5] = v12
+    } else if lw.bucket_ms[5] < lw.bucket_ms[4] + 2.0 {
+        lw.bucket_ms[5] = lw.bucket_ms[4] + 2.4
+    }
+    if m16 > 1.0 && m16 < 150.0 {
+        let cap16 = lw.bucket_ms[5] + 5.5
+        let v16 = if m16 < lw.bucket_ms[5] { lw.bucket_ms[5] } else if m16 > cap16 { cap16 } else { m16 }
+        lw.bucket_ms[6] = v16
+    } else if lw.bucket_ms[6] < lw.bucket_ms[5] + 2.0 {
+        lw.bucket_ms[6] = lw.bucket_ms[5] + 2.4
+    }
+    for i in 7u64..lw.bucket_ms.len() {
         if lw.bucket_ms[i] < lw.bucket_ms[i - 1u64] {
             lw.bucket_ms[i] = lw.bucket_ms[i - 1u64]
         }
@@ -358,16 +403,22 @@ pub fn allocate_batch_widths_with_draft(
     let budget: u32 = if max_batch_rows < total_rows { total_rows } else { max_batch_rows }
     let base_draft_ms: f64 = if draft_ms > 0.0 { draft_ms } else { 0.0 }
 
-    // Greedy water-filling: add one draft row at a time to the slot with highest marginal survival
-    // probability p^(k+1), as long as batch throughput (total_exp + marginal) / (draft_ms + verify_ms(rows + 1))
-    // improves over current batch throughput.
+    // Sweep water-filling by highest marginal survival probability p^(k+1) across the full budget
+    // and pick the global maximum E / (draft_ms + verify_ms(rows)). Because MoE active-expert
+    // latency is concave (steeper M=8->16, flatter M=16->64), evaluating the full curve avoids
+    // getting trapped at a small-M local minimum (e.g. copies.x4 stopping at k=2 instead of k=14).
+    let best_rate: f64 = total_exp / (base_draft_ms + lw.verify_ms(total_rows))
+    let best_rows: u32 = total_rows
+    let cur_assigned: [u32; 32] = [0u32; 32]
+    let best_assigned: [u32; 32] = [0u32; 32]
+    let track_n: u64 = if n <= 32u64 { n } else { 32u64 }
+
     loop {
         if total_rows >= budget { break }
-        let cur_rate: f64 = total_exp / (base_draft_ms + lw.verify_ms(total_rows))
-        let best_slot: u64 = n
+        let best_slot: u64 = track_n
         let best_gain: f64 = 0.0
-        for i in 0u64..n {
-            let cur_k: u32 = assigned_drafts[i]
+        for i in 0u64..track_n {
+            let cur_k: u32 = cur_assigned[i]
             if cur_k < max_drafts[i] {
                 let p: f64 = slot_p[i]
                 // Compute p^(cur_k + 1) without pow() allocation
@@ -381,14 +432,21 @@ pub fn allocate_batch_widths_with_draft(
                 }
             }
         }
-        if best_slot >= n || best_gain <= 0.02 { break }
-        // Exact marginal calculus: adding 1 row improves E/T iff dE/dT > E/T (scale-invariant across c=1..32!)
-        let marg_ms: f64 = lw.marginal_ms(total_rows)
-        let marg_rate: f64 = best_gain / marg_ms
-        if marg_rate <= cur_rate * 1.005 { break }
-        assigned_drafts[best_slot] = assigned_drafts[best_slot] + 1u32
+        if best_slot >= track_n || best_gain <= 0.02 { break }
+        cur_assigned[best_slot] = cur_assigned[best_slot] + 1u32
         total_rows += 1u32
         total_exp = total_exp + best_gain
+        let cand_rate: f64 = total_exp / (base_draft_ms + lw.verify_ms(total_rows))
+        if cand_rate > best_rate * 1.002 {
+            best_rate = cand_rate
+            best_rows = total_rows
+            for i in 0u64..track_n {
+                best_assigned[i] = cur_assigned[i]
+            }
+        }
     }
-    total_rows
+    for i in 0u64..track_n {
+        assigned_drafts[i] = best_assigned[i]
+    }
+    best_rows
 }

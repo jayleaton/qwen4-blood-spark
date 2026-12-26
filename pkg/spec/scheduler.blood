@@ -290,6 +290,20 @@ priv fn is_stop_token(cfg: SchedulerConfig, params: SamplingParams, tok: u32) ->
     tok == cfg.eos_token_id || tok == cfg.eot_token_id
 }
 
+/// Snaps a lone-stream speculative draft count `k` down to the largest width with a cached
+/// full-model CUDA Graph (`M = k + 1 in {2, 4, 6, 8, 11, 13, 15}`), preventing `+4.5 ms` ungraphed
+/// fallback rounds when `rem_tokens`, `Copy`, or `graft_tail` land on `M = 3, 5, 7, 9, 10, 12, 14`.
+priv fn snap_lone_graph_k(k: u32) -> u32 {
+    if k >= 14u32 { return 14u32 }
+    if k >= 12u32 { return 12u32 }
+    if k >= 10u32 { return 10u32 }
+    if k >= 7u32 { return 7u32 }
+    if k >= 5u32 { return 5u32 }
+    if k >= 3u32 { return 3u32 }
+    if k >= 1u32 { return 1u32 }
+    0u32
+}
+
 priv fn slots_share_exact_prefix(a: RequestSlot, b: RequestSlot) -> bool {
     if a.gdn_committed_len != b.gdn_committed_len || a.anchor_token != b.anchor_token { return false }
     let ha: [u32] = a.full_history.view_of()
@@ -709,15 +723,11 @@ pub fn Scheduler.step_once(
                 surv_p = sched.slots[sidx].pair.mtp_acc_ema
             }
             .DFlash2 => {
-                // Disable Step-2 chaining on lone stream by default (mirrors Wave-8 TF_FLASHNEXT_DFLASH_CHAIN=0:
-                // M<=8 verify is ~16.5ms vs M=15 ~23ms), while keeping Step-2 chaining on small shared-prefix
-                // bursts (n_reps == 1 && n_dec <= 4, e.g. copies.x4).
+                // Lone stream supports Step-2 chaining (up to 14 drafts) when `enable_lone_chain` is set;
+                // snap lone-stream `df2_cap` to cached CUDA Graph widths so request-tail `rem_tokens`
+                // never lands on ungraphed M=3,5,7,9,10,12,14 (+4.5 ms penalty).
                 let max_df2_for_batch: u32 = if n_dec == 1u64 {
                     if sched.config.enable_lone_chain { 14u32 } else { 7u32 }
-                } else if n_reps == 1u64 && n_dec <= 4u64 {
-                    let psb: u32 = sched.config.max_batch_rows / n_dec.to_u32()
-                    let mk: u32 = if psb > 1u32 { psb - 1u32 } else { 1u32 }
-                    if mk > 14u32 { 14u32 } else { mk }
                 } else {
                     7u32
                 }
@@ -749,9 +759,10 @@ pub fn Scheduler.step_once(
                         mut conf_buf,
                     )?
                 }
-                // Apply VL3 adaptive width narrowing on lone stream (n_dec == 1)
+                // Apply VL3 adaptive width narrowing on lone stream (n_dec == 1) once warmed up.
+                let vl3_draft_ms: f64 = if df2_k > 7u32 { draft_ms * 2.0 } else { draft_ms }
                 let after_vl3: u32 = if n_dec == 1u64 && sched.config.enable_vl3 && df2_k > 1u32 {
-                    choose_drafts(sched.slots[sidx].vl3, conf_buf, df2_k, prefix_ms, draft_ms)
+                    choose_drafts(sched.slots[sidx].vl3, conf_buf, df2_k, prefix_ms, vl3_draft_ms)
                 } else {
                     df2_k
                 }
@@ -767,14 +778,22 @@ pub fn Scheduler.step_once(
                 } else {
                     after_vl3
                 }
-                proposed = after_graft
-                // Geometric mean proxy for batch water-filling
+                // Only snap lone-stream graft extensions onto cached CUDA Graph widths (`1,3,5,7,10,12,14`)
+                // without shrinking request-tail `df2_cap` rounds.
+                proposed = if n_dec == 1u64 && after_graft > after_vl3 { snap_lone_graph_k(after_graft) } else { after_graft }
+                // Geometric mean proxy for batch water-filling (never let Step-2 tail confidences drag down head survival)
                 if proposed > 0u32 {
                     let sum_p: f64 = 0.0
+                    let head_n: u32 = if proposed < 7u32 { proposed } else { 7u32 }
+                    let sum_head: f64 = 0.0
                     for j in 0u32..proposed {
-                        sum_p = sum_p + sched.slots[sidx].vl3.prob_for(conf_buf[j.to_u64()])
+                        let pj: f64 = sched.slots[sidx].vl3.prob_for(conf_buf[j.to_u64()])
+                        sum_p = sum_p + pj
+                        if j < head_n { sum_head = sum_head + pj }
                     }
-                    surv_p = sum_p / proposed.to_f64()
+                    let all_p: f64 = sum_p / proposed.to_f64()
+                    let head_p: f64 = sum_head / head_n.to_f64()
+                    surv_p = if head_p > all_p { head_p } else { all_p }
                 }
             }
         }
@@ -799,7 +818,23 @@ pub fn Scheduler.step_once(
         assigned[di] = raw_counts[di]
     }
     let eff_batch_draft_ms: f64 = if measured_draft_ms > 0.2 { measured_draft_ms } else if n_reps > 0u64 { draft_ms } else { 0.0 }
-    let total_rows: u32 = if n_dec > 1u64 {
+    let total_rows: u32 = if n_dec > 1u64 && n_reps == 1u64 && n_dec <= 4u64 {
+        // Identical-copy small bursts (e.g. copies.x4) activate the exact same MoE experts across
+        // all copies, so distinct-token LiveWindow water-filling over-penalizes width. Keep full
+        // proposed drafts bounded only by `max_batch_rows`.
+        let max_per_slot: u32 = if sched.config.max_batch_rows > n_dec.to_u32() {
+            (sched.config.max_batch_rows / n_dec.to_u32()) - 1u32
+        } else {
+            0u32
+        }
+        let tr: u32 = 0u32
+        for di in 0u64..n_dec {
+            let k: u32 = if raw_counts[di] > max_per_slot { max_per_slot } else { raw_counts[di] }
+            assigned[di] = k
+            tr += 1u32 + k
+        }
+        tr
+    } else if n_dec > 1u64 {
         let tr: u32 = allocate_batch_widths_with_draft(
             sched.live_window,
             raw_counts.view_of(),

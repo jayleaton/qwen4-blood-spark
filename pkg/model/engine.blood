@@ -4,7 +4,7 @@
 namespace model
 
 pub const DFLASH_TAP_COUNT: u32 = 5u32
-pub const GRAPH_BUCKET_COUNT: u64 = 16u64
+pub const GRAPH_BUCKET_COUNT: u64 = 8u64
 pub const PLE_SLAB_ROWS: u32 = 2048u32
 
 @derive(Eq, Show)
@@ -308,18 +308,20 @@ pub fn ScratchArena.free_all(move arena: ScratchArena) -> () needs { cuda_ffi.Cu
     try { cuda_ffi.Cuda.mem_free(arena.base)? } catch { e => fail from_cuda(move e) }
 }
 
-/// Cached instantiated CUDA Graphs keyed by every single-slot decode/verify width `M in 1..=16`.
+/// Cached instantiated CUDA Graphs keyed by the 8 hot single-slot decode/verify widths
+/// `[1, 2, 4, 6, 8, 11, 13, 15]`. Capping resident full-model (~700-node) graphs at 8 avoids the
+/// GB10/CUDA 13.0 >10-graph hardware graph-cache eviction cliff (+11-13 ms on M=11..16).
 pub struct DecodeGraphCache {
-    pub widths: [u32; 16]
-    pub handles: [u64; 16]
+    pub widths: [u32; 8]
+    pub handles: [u64; 8]
     pub captured_count: u64
     pub replay_count: u64
 }
 
 pub fn DecodeGraphCache.new() -> DecodeGraphCache {
     DecodeGraphCache {
-        widths: [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32],
-        handles: [0u64; 16],
+        widths: [1u32, 2u32, 4u32, 6u32, 8u32, 11u32, 13u32, 15u32],
+        handles: [0u64; 8],
         captured_count: 0u64,
         replay_count: 0u64,
     }
@@ -458,15 +460,6 @@ pub fn Qwen4Engine.load_from_dir(
     let stream = try { cuda_ffi.Cuda.stream_create()? } catch { e => fail from_cuda(move e) }
     let model_config = try { weights.Qwen4Config.load(model_dir)? } catch { e => fail from_weights(move e) }
     let model_weights = try { weights.Qwen4Weights.load_from_dir(model_dir, model_config, stream, load_options)? } catch { e => fail from_weights(move e) }
-    let ple_table: Option<weights.PleNgramTable> = if open_ple {
-        let tbl = try { weights.PleNgramTable.open(model_dir, model_config)? } catch { e => fail from_weights(move e) }
-        // Pre-warm the 39 GB n-gram mmap into GB10 unified memory page cache so decode never stalls on NVMe page faults (~4 ms/tok saved).
-        let _ = (try tbl.prewarm(16u32)).ok()
-        .Some(move tbl)
-    } else {
-        .None
-    }
-
     let kv_pool = PagedKvPool.alloc(model_config, engine_config.kv_tier)?
     let gdn_pool = GdnStatePool.alloc(model_config, engine_config.kv_tier.max_slots + 1u32)?
     let arena = ScratchArena.alloc(model_config, engine_config)?
@@ -474,6 +467,15 @@ pub fn Qwen4Engine.load_from_dir(
     try { cuda_ffi.Cuda.memset_async(arena.moe_scratch.offset(arena.moe_scratch_bytes - 8192u64), 0u8, 8192u64, stream)? } catch { e => fail from_cuda(move e) }
     try { cuda_ffi.Cuda.memset_async(arena.ple_emb_buf, 0u8, engine_config.max_decode_rows.to_u64() * model_config.ple_embed_dim.to_u64() * 2u64, stream)? } catch { e => fail from_cuda(move e) }
     try { cuda_ffi.Cuda.stream_sync(stream)? } catch { e => fail from_cuda(move e) }
+
+    // Open & pre-warm the 39 GB n-gram mmap AFTER GPU allocations settle and checkpoint shard caches are dropped.
+    let ple_table: Option<weights.PleNgramTable> = if open_ple {
+        let tbl = try { weights.PleNgramTable.open(model_dir, model_config)? } catch { e => fail from_weights(move e) }
+        let _ = (try tbl.prewarm(16u32)).ok()
+        .Some(move tbl)
+    } else {
+        .None
+    }
 
     let ple_host_cap = engine_config.max_decode_rows.to_u64() * model_config.ple_embed_dim.to_u64() * 2u64
     let batch_i32_cap = engine_config.max_decode_rows.to_u64() * 4u64
@@ -629,7 +631,7 @@ priv fn Qwen4Engine.stage_ple_tokens(mut engine: Qwen4Engine, slot: u32, tokens:
         let row_bytes = tbl.token_embed_bytes()
         let total_bytes = tokens.len() * row_bytes
         if total_bytes > 0u64 {
-            if tokens.len() >= 16u64 {
+            if tokens.len() >= 2u64 {
                 try {
                     tbl.gather_tokens_to_dev_async(prev2, prev1, tokens, engine.arena.ple_emb_buf, engine.stream)?
                 } catch { e => fail from_weights(move e) }

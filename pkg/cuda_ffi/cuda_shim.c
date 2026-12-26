@@ -480,6 +480,12 @@ typedef struct {
     int32_t (*hc_down_act)(const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, float, uint32_t, void *);
     int32_t (*moe_route_topk)(const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, void *);
     int32_t (*shared_expert_accum_f32)(void *, const void *, const void *, const void *, int32_t, int32_t, void *);
+    int32_t (*shared_expert_accum_gated_f32)(void *, const void *, const void *, const void *, const void *, int32_t, int32_t, void *);
+    int32_t (*exl3_shared_expert_fused_f32)(const void *, const void *, void *, const void *,
+                                            const void *, const void *, const void *,
+                                            const void *, const void *, const void *,
+                                            const void *, const void *, const void *,
+                                            void *, int32_t, int32_t, int32_t, int32_t, uint32_t, void *);
     int32_t (*head_screen_and_rescore)(const void *, const void *, const void *, const void *, const void *, const void *, const void *, const void *, void *, void *, void *, int32_t, int32_t, int32_t, uint32_t, void *);
     int32_t (*head_shadow_f32_logits)(const void *, const void *, const void *, const void *, void *, int32_t, int32_t, int32_t, uint32_t, void *);
     int32_t (*mxfp8_gemm_small_m)(const void *, const void *, const void *, void *, int32_t, int32_t, int32_t, uint32_t, void *);
@@ -1170,6 +1176,15 @@ int32_t q4_cuda_launch_u64_ex(
 
 // ---------- Host mmap / Unified-Memory Prewarm / Load-Time MXFP8 Tiling ----------
 
+typedef struct {
+    uint64_t ptr;
+    uint64_t len;
+    char path[1024];
+} q4_mmap_entry_t;
+
+static pthread_mutex_t g_mmap_mu = PTHREAD_MUTEX_INITIALIZER;
+static q4_mmap_entry_t g_mmap_entries[32];
+
 int32_t q4_cuda_host_mmap_ro(const uint8_t *path, size_t path_len, uint64_t *out_ptr, uint64_t *out_len) {
     char cpath[4096];
     if (copy_cpath(path, path_len, cpath, sizeof(cpath)) != 0) return -3;
@@ -1183,15 +1198,57 @@ int32_t q4_cuda_host_mmap_ro(const uint8_t *path, size_t path_len, uint64_t *out
     int e = errno;
     close(fd);
     if (p == MAP_FAILED) return -e;
-    (void)madvise(p, sz, MADV_SEQUENTIAL);
-    *out_ptr = (uint64_t)(uintptr_t)p;
+    // Never mark the 39 GiB resident n-gram table MADV_SEQUENTIAL (Linux drop-behind evicts it on scan).
+    if (sz < (20ull << 30)) {
+        (void)madvise(p, sz, MADV_SEQUENTIAL);
+    } else {
+        (void)madvise(p, sz, MADV_NORMAL);
+    }
+    uint64_t up = (uint64_t)(uintptr_t)p;
+    pthread_mutex_lock(&g_mmap_mu);
+    for (int i = 0; i < 32; ++i) {
+        if (g_mmap_entries[i].ptr == 0) {
+            g_mmap_entries[i].ptr = up;
+            g_mmap_entries[i].len = (uint64_t)sz;
+            size_t ncopy = strlen(cpath);
+            if (ncopy >= sizeof(g_mmap_entries[i].path)) ncopy = sizeof(g_mmap_entries[i].path) - 1;
+            memcpy(g_mmap_entries[i].path, cpath, ncopy);
+            g_mmap_entries[i].path[ncopy] = '\0';
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mmap_mu);
+    *out_ptr = up;
     *out_len = (uint64_t)sz;
     return 0;
 }
 
 int32_t q4_cuda_host_munmap(uint64_t ptr, uint64_t len) {
     if (ptr == 0 || len == 0) return 0;
+    char drop_path[1024];
+    drop_path[0] = '\0';
+    pthread_mutex_lock(&g_mmap_mu);
+    for (int i = 0; i < 32; ++i) {
+        if (g_mmap_entries[i].ptr == ptr) {
+            if (len >= (64ull << 20) && len < (20ull << 30)) {
+                memcpy(drop_path, g_mmap_entries[i].path, sizeof(drop_path));
+            }
+            g_mmap_entries[i].ptr = 0;
+            g_mmap_entries[i].len = 0;
+            g_mmap_entries[i].path[0] = '\0';
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mmap_mu);
     if (munmap((void *)(uintptr_t)ptr, (size_t)len) != 0) return -errno;
+    // Drop already-uploaded checkpoint shards (~19 GiB) from OS page cache to free unified memory for PLE.
+    if (drop_path[0] != '\0') {
+        int fd = open(drop_path, O_RDONLY);
+        if (fd >= 0) {
+            (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            close(fd);
+        }
+    }
     return 0;
 }
 
@@ -1219,6 +1276,8 @@ static void *prewarm_worker(void *arg) {
 
 int32_t q4_cuda_prewarm_mmap(uint64_t ptr, uint64_t len, uint32_t threads, uint64_t *out_checksum) {
     if (ptr == 0 || len == 0) { *out_checksum = 0; return 0; }
+    // Ensure MADV_NORMAL during prewarm so Linux never drop-behinds scanned pages.
+    (void)madvise((void *)(uintptr_t)ptr, (size_t)len, MADV_NORMAL);
     uint32_t nt = threads < 1 ? 1 : (threads > 8 ? 8 : threads);
     pthread_t tids[16];
     prewarm_task_t tasks[16];
@@ -1236,7 +1295,7 @@ int32_t q4_cuda_prewarm_mmap(uint64_t ptr, uint64_t len, uint32_t threads, uint6
     }
     uint64_t total = 0;
     for (uint32_t i = 0; i < launched; i++) { pthread_join(tids[i], NULL); total += tasks[i].acc; }
-    // Switch PLE mmap to MADV_RANDOM after prewarm so random token lookups don't trigger sequential eviction.
+    // Switch PLE mmap to MADV_RANDOM after prewarm so random token lookups don't trigger 128 KiB readahead churn.
     (void)madvise((void *)(uintptr_t)ptr, (size_t)len, MADV_RANDOM);
     *out_checksum = total;
     return 0;
@@ -1741,6 +1800,8 @@ static void try_load_glue_near(const char *kernels_cpath) {
     g_glue.hc_down_act = dlsym(glib, "q4g_hc_down_act");
     g_glue.moe_route_topk = dlsym(glib, "q4g_moe_route_topk");
     g_glue.shared_expert_accum_f32 = dlsym(glib, "q4g_shared_expert_accum_f32");
+    g_glue.shared_expert_accum_gated_f32 = dlsym(glib, "q4g_shared_expert_accum_gated_f32");
+    g_glue.exl3_shared_expert_fused_f32 = dlsym(glib, "q4g_exl3_shared_expert_fused_f32");
     g_glue.head_screen_and_rescore = dlsym(glib, "q4g_head_screen_and_rescore");
     g_glue.head_shadow_f32_logits = dlsym(glib, "q4g_head_shadow_f32_logits");
     g_glue.mxfp8_gemm_small_m = dlsym(glib, "q4g_mxfp8_gemm_small_m");
@@ -3144,28 +3205,69 @@ int32_t q4_cuda_k_moe_decode(uint64_t stream, const q4_moe_weights_t *w, uint64_
         // Shared expert: y = bf16(moe_y_f32 + sigmoid(x @ shared_gate_w^T) * down(silu(gate(x)) * up(x)))
         if (g_glue.f16_matvec_bf16 && g_glue.swiglu_mul && (g_glue.shared_expert_accum_f32 || g_glue.shared_expert_accum) && w->shared_gate_w != 0 && w->shared_gate.trellis != 0) {
             uint64_t tsh0 = prof_begin(stream);
-            rc = g_glue.f16_matvec_bf16((const void *)(uintptr_t)x_sl, (const void *)(uintptr_t)w->shared_gate_w,
-                                        (void *)(uintptr_t)sh_gate_raw, (int32_t)rm, 1, (int32_t)w->hidden_size, (void *)(uintptr_t)stream);
-            if (rc != 0) return rc;
-            rc = q4_cuda_k_exl3_dense_decode_typed(stream, &w->shared_gate, x_sl, sh_g, rem_scratch, moe_counters, rm, 1, moe_flags);
-            if (rc != 0) return rc;
-            rc = q4_cuda_k_exl3_dense_decode_typed(stream, &w->shared_up, x_sl, sh_u, rem_scratch, moe_counters, rm, 1, moe_flags);
-            if (rc != 0) return rc;
-            rc = g_glue.swiglu_mul((const void *)(uintptr_t)sh_g, (const void *)(uintptr_t)sh_u, (void *)(uintptr_t)sh_g,
-                                   (int32_t)(rm * w->shared_gate.n), (void *)(uintptr_t)stream);
-            if (rc != 0) return rc;
-            rc = q4_cuda_k_exl3_dense_decode_typed(stream, &w->shared_down, sh_g, sh_out, rem_scratch, moe_counters, rm, 1, moe_flags);
-            if (rc != 0) return rc;
-            if (use_f32_moe_y) {
-                rc = g_glue.shared_expert_accum_f32((void *)(uintptr_t)y_sl, (const void *)(uintptr_t)moe_y_f32,
-                                                    (const void *)(uintptr_t)sh_out, (const void *)(uintptr_t)sh_gate_raw,
-                                                    (int32_t)rm, (int32_t)w->hidden_size, (void *)(uintptr_t)stream);
+            const uint64_t rem_bytes = (moe_counters > rem_scratch) ? (moe_counters - rem_scratch) : 0ull;
+            const uint32_t sh_slab = (rm < 64u) ? rm : 64u;
+            const uint64_t fused_need =
+                2ull * (((uint64_t)sh_slab * w->hidden_size * 2u + 255u) & ~255ull) +
+                ((2ull * (uint64_t)sh_slab * w->shared_gate.n * 4u + 255u) & ~255ull) +
+                (((uint64_t)sh_slab * w->shared_gate.n * 2u + 255u) & ~255ull) +
+                (((uint64_t)sh_slab * w->hidden_size * 4u + 255u) & ~255ull);
+            if (use_f32_moe_y && g_glue.exl3_shared_expert_fused_f32 &&
+                rm <= 256u && (w->shared_gate.bpw == 4u || w->shared_gate.bpw == 6u) &&
+                w->shared_up.bpw == w->shared_gate.bpw && w->shared_down.bpw == w->shared_gate.bpw &&
+                w->shared_gate.n == w->shared_up.n && w->shared_down.k == w->shared_gate.n &&
+                w->shared_down.n == w->hidden_size &&
+                (w->hidden_size & 127u) == 0u && (w->shared_gate.n & 127u) == 0u &&
+                fused_need <= rem_bytes) {
+                for (uint32_t sh_r0 = 0u; sh_r0 < rm; sh_r0 += 64u) {
+                    const uint32_t sh_m = (rm - sh_r0 < 64u) ? (rm - sh_r0) : 64u;
+                    const uint64_t sh_x = x_sl + (uint64_t)sh_r0 * w->hidden_size * 2u;
+                    const uint64_t sh_moe = moe_y_f32 + (uint64_t)sh_r0 * w->hidden_size * 4u;
+                    const uint64_t sh_y = y_sl + (uint64_t)sh_r0 * w->hidden_size * 2u;
+                    const uint32_t sh_flags = (rm > 64u) ? (moe_flags & ~2u) : moe_flags;
+                    rc = g_glue.exl3_shared_expert_fused_f32(
+                        (const void *)(uintptr_t)sh_x, (const void *)(uintptr_t)sh_moe,
+                        (void *)(uintptr_t)sh_y, (const void *)(uintptr_t)w->shared_gate_w,
+                        (const void *)(uintptr_t)w->shared_gate.trellis, (const void *)(uintptr_t)w->shared_gate.suh, (const void *)(uintptr_t)w->shared_gate.svh,
+                        (const void *)(uintptr_t)w->shared_up.trellis, (const void *)(uintptr_t)w->shared_up.suh, (const void *)(uintptr_t)w->shared_up.svh,
+                        (const void *)(uintptr_t)w->shared_down.trellis, (const void *)(uintptr_t)w->shared_down.suh, (const void *)(uintptr_t)w->shared_down.svh,
+                        (void *)(uintptr_t)rem_scratch, (int32_t)sh_m, (int32_t)w->hidden_size, (int32_t)w->shared_gate.n, (int32_t)(w->shared_gate.bpw * 2u),
+                        sh_flags, (void *)(uintptr_t)stream);
+                    if (rc != 0) return rc;
+                }
+                prof_end(PROF_MOE_SH, tsh0, stream, m);
             } else {
-                rc = g_glue.shared_expert_accum((void *)(uintptr_t)y_sl, (const void *)(uintptr_t)sh_out,
-                                                (const void *)(uintptr_t)sh_gate_raw, (int32_t)rm, (int32_t)w->hidden_size, (void *)(uintptr_t)stream);
+                const int use_fused_gate_accum = (use_f32_moe_y && g_glue.shared_expert_accum_gated_f32 && (w->hidden_size & 31u) == 0u);
+                if (!use_fused_gate_accum) {
+                    rc = g_glue.f16_matvec_bf16((const void *)(uintptr_t)x_sl, (const void *)(uintptr_t)w->shared_gate_w,
+                                                (void *)(uintptr_t)sh_gate_raw, (int32_t)rm, 1, (int32_t)w->hidden_size, (void *)(uintptr_t)stream);
+                    if (rc != 0) return rc;
+                }
+                rc = q4_cuda_k_exl3_dense_decode_typed(stream, &w->shared_gate, x_sl, sh_g, rem_scratch, moe_counters, rm, 1, moe_flags);
+                if (rc != 0) return rc;
+                rc = q4_cuda_k_exl3_dense_decode_typed(stream, &w->shared_up, x_sl, sh_u, rem_scratch, moe_counters, rm, 1, moe_flags);
+                if (rc != 0) return rc;
+                rc = g_glue.swiglu_mul((const void *)(uintptr_t)sh_g, (const void *)(uintptr_t)sh_u, (void *)(uintptr_t)sh_g,
+                                       (int32_t)(rm * w->shared_gate.n), (void *)(uintptr_t)stream);
+                if (rc != 0) return rc;
+                rc = q4_cuda_k_exl3_dense_decode_typed(stream, &w->shared_down, sh_g, sh_out, rem_scratch, moe_counters, rm, 1, moe_flags);
+                if (rc != 0) return rc;
+                if (use_fused_gate_accum) {
+                    rc = g_glue.shared_expert_accum_gated_f32((void *)(uintptr_t)y_sl, (const void *)(uintptr_t)moe_y_f32,
+                                                              (const void *)(uintptr_t)sh_out, (const void *)(uintptr_t)x_sl,
+                                                              (const void *)(uintptr_t)w->shared_gate_w,
+                                                              (int32_t)rm, (int32_t)w->hidden_size, (void *)(uintptr_t)stream);
+                } else if (use_f32_moe_y) {
+                    rc = g_glue.shared_expert_accum_f32((void *)(uintptr_t)y_sl, (const void *)(uintptr_t)moe_y_f32,
+                                                        (const void *)(uintptr_t)sh_out, (const void *)(uintptr_t)sh_gate_raw,
+                                                        (int32_t)rm, (int32_t)w->hidden_size, (void *)(uintptr_t)stream);
+                } else {
+                    rc = g_glue.shared_expert_accum((void *)(uintptr_t)y_sl, (const void *)(uintptr_t)sh_out,
+                                                    (const void *)(uintptr_t)sh_gate_raw, (int32_t)rm, (int32_t)w->hidden_size, (void *)(uintptr_t)stream);
+                }
+                prof_end(PROF_MOE_SH, tsh0, stream, m);
+                if (rc != 0) return rc;
             }
-            prof_end(PROF_MOE_SH, tsh0, stream, m);
-            if (rc != 0) return rc;
         } else if (use_f32_moe_y) {
             rc = g_glue.shared_expert_accum_f32((void *)(uintptr_t)y_sl, (const void *)(uintptr_t)moe_y_f32,
                                                 NULL, NULL, (int32_t)rm, (int32_t)w->hidden_size, (void *)(uintptr_t)stream);

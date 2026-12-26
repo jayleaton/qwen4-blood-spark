@@ -1455,13 +1455,14 @@ k_moe_exl3_gate_up_swiglu_grouped(const __nv_bfloat16* __restrict__ x,
 
     // SMEM layout:
     //   TILE_CAP=8:  WORK=16 KiB (red[4][8][128], 1-pass epilogue!) + part_s[2][8][128]=8 KiB -> 24 KiB (4 CTAs/SM!)
+    //                COMP with 2-stage double-buffered xh[2] = 4/6 KiB + 8 KiB = 12/14 KiB <= 16 KiB -> ZERO extra SMEM, -12 CTA barriers!
     //   TILE_CAP=16: WORK=12/14 KiB + part_s[2][16][128]=16 KiB -> 28/30 KiB (3 CTAs/SM!)
+    constexpr int XH_STAGES = (TILE_CAP <= 8) ? 2 : 1;
     constexpr size_t RED_BYTES  = (TILE_CAP <= 8) ? (4 * 8 * 128 * sizeof(float)) : (4 * 4 * 128 * sizeof(float));
-    constexpr size_t COMP_BYTES = 4 * STEP_W * sizeof(uint32_t) + 2 * TILE_CAP * 128 * sizeof(half);
+    constexpr size_t COMP_BYTES = 4 * STEP_W * sizeof(uint32_t) + XH_STAGES * 2 * TILE_CAP * 128 * sizeof(half);
     constexpr size_t WORK_BYTES = (COMP_BYTES > RED_BYTES) ? COMP_BYTES : RED_BYTES;
     uint32_t* w_smem = reinterpret_cast<uint32_t*>(smem_raw);
-    half* xh_g = reinterpret_cast<half*>(smem_raw + 4 * STEP_W * sizeof(uint32_t));
-    half* xh_u = xh_g + TILE_CAP * 128;
+    half* xh_base = reinterpret_cast<half*>(smem_raw + 4 * STEP_W * sizeof(uint32_t));
     float* part_s = reinterpret_cast<float*>(smem_raw + WORK_BYTES);  // [2][TILE_CAP][128]
 
     const int64_t stride_k = static_cast<int64_t>(inter >> 4) * TW;
@@ -1470,7 +1471,6 @@ k_moe_exl3_gate_up_swiglu_grouped(const __nv_bfloat16* __restrict__ x,
     const uint32_t* t_ptr = (is_up ? up_t : gate_t) + static_cast<size_t>(e) * expert_stride_w + nb * stride_nb;
     const half* g_suh_e = gate_suh + static_cast<size_t>(e) * k;
     const half* u_suh_e = up_suh   + static_cast<size_t>(e) * k;
-    half* my_xh = is_up ? xh_u : xh_g;
     uint32_t* my_w = w_smem + warp * STEP_W;
 
     const uint64_t pol = (flags & Q4_FLAG_EVICT_FIRST) ? l2_evict_first_pol() : 0ull;
@@ -1504,6 +1504,10 @@ k_moe_exl3_gate_up_swiglu_grouped(const __nv_bfloat16* __restrict__ x,
                 for (int c = 0; c < ACC_C; ++c) acc[i][h][c] = 0.0f;
 
         for (int ks = ks0; ks < ks1; ++ks) {
+            const int st = (XH_STAGES == 2) ? ((ks - ks0) & 1) : 0;
+            half* xh_g = xh_base + st * (2 * TILE_CAP * 128);
+            half* xh_u = xh_g + TILE_CAP * 128;
+            half* my_xh = is_up ? xh_u : xh_g;
             const int k_base = ks * 128 + 4 * lane;
             float sg_in[4], su_in[4];
             load4_typed(g_suh_e, Q4_DTYPE_F16, k_base, sg_in);
@@ -1578,7 +1582,11 @@ k_moe_exl3_gate_up_swiglu_grouped(const __nv_bfloat16* __restrict__ x,
                 }
                 __syncwarp();
             }
-            __syncthreads();
+            if constexpr (XH_STAGES == 1) {
+                __syncthreads();
+            } else if (ks + 1 == ks1) {
+                __syncthreads();
+            }
         }
 
         // Accumulate chunk partial (g0+g1, u0+u1) into part_s[2][TILE_CAP][128]
@@ -3934,7 +3942,7 @@ int32_t q4_moe_route_topk(const Q4MoeRouteDesc* d, Q4Stream stream) {
     }
 
     if (d->k == 2048 && d->m <= 256) {
-        if (d->m <= 8) {
+        if (d->m <= 4) {
             const unsigned n_ctas = static_cast<unsigned>((d->num_experts + 1) / 2);
             return launch_kernel(k_moe_route_fused_batch_k2048<8, 2>, dim3(n_ctas, 1, 1), dim3(128), 0, stream, d->flags,
                                  static_cast<const __nv_bfloat16*>(d->x), static_cast<const half*>(d->gate_w),
@@ -3944,7 +3952,12 @@ int32_t q4_moe_route_topk(const Q4MoeRouteDesc* d, Q4Stream stream) {
         }
         int32_t rc = Q4_OK;
         const unsigned e_ctas = static_cast<unsigned>((d->num_experts + 3) / 4);
-        if (d->m <= 32) {
+        if (d->m <= 8) {
+            const dim3 grid_l(e_ctas, 1, 1);
+            rc = launch_kernel(k_moe_route_logits_k2048_sim4<8>, grid_l, dim3(128), 0, stream, d->flags,
+                               static_cast<const __nv_bfloat16*>(d->x), static_cast<const half*>(d->gate_w),
+                               static_cast<float*>(d->logits), d->m, d->num_experts, d->flags);
+        } else if (d->m <= 32) {
             const dim3 grid_l(e_ctas, static_cast<unsigned>((d->m + 15) / 16), 1);
             rc = launch_kernel(k_moe_route_logits_k2048_sim4<16>, grid_l, dim3(128), 0, stream, d->flags,
                                static_cast<const __nv_bfloat16*>(d->x), static_cast<const half*>(d->gate_w),
