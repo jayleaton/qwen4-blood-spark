@@ -27,7 +27,7 @@ WAVE8_BASELINE: Dict[str, float] = {
     "kl.16384.wave8": 0.021930,
 }
 
-# Exact 4-prompt single-stream / receipt benchmark pack (matches Wave 8 bench_prompts / receipt_prompts)
+# Exact 4-prompt single-stream / receipt benchmark pack (Blood default pack)
 BENCH_PROMPTS_X1: Dict[str, str] = {
     "code": (
         "Write a complete, well-structured Python implementation of an LRU cache using "
@@ -46,6 +46,24 @@ BENCH_PROMPTS_X1: Dict[str, str] = {
         "Compare paged KV caches, sliding-window attention, and linear recurrent state-space "
         "layers (like Gated DeltaNet) for long-context LLM serving on memory-bandwidth-limited GPUs."
     ),
+}
+
+# Wave 8 reference x1 prompt pack (for identical-prompt apples-to-apples paired ABBA on Wave 8's home prompts)
+WAVE8_PROMPTS_X1: Dict[str, str] = {
+    "code": (
+        "Write a Python function merge_sorted(a, b) that merges two sorted lists into one "
+        "sorted list without using sort(). Include a docstring and three doctest examples."
+    ),
+    "code2": (
+        "def is_palindrome(s: str) -> bool:\n"
+        "    \"\"\"Return True if s is a palindrome, ignoring case and non-alphanumeric chars.\n\n"
+        "    >>> is_palindrome('A man, a plan, a canal: Panama')\n"
+        "    True\n"
+        "    \"\"\"\n\n"
+        "Complete this function and then write a quicksort implementation in Python."
+    ),
+    "chat": "Explain in a few paragraphs why the sky is blue and why sunsets are red.",
+    "chat2": "Give me a short travel itinerary for three days in Kyoto, with one paragraph per day.",
 }
 
 # Exact sparkDash c=32 concurrent prompt suites (from sparkDash/src/shared/llmPrompts.js)

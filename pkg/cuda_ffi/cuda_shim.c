@@ -804,6 +804,7 @@ static uint64_t ensure_prefill_ws(uint64_t need) {
     }
     CUdeviceptr p = 0;
     if (g_drv.cuMemAlloc(&p, (size_t)alloc_sz) != CUDA_SUCCESS) return 0;
+    if (g_drv.cuMemsetD8Async) g_drv.cuMemsetD8Async(p, 0, (size_t)alloc_sz, NULL);
     g_prefill_ws = (uint64_t)p;
     g_prefill_ws_bytes = alloc_sz;
     return g_prefill_ws;
@@ -1979,6 +1980,34 @@ static inline int hc_up_mxfp8_enabled(void) {
     return cached;
 }
 
+static inline uint32_t hc_tc_min_m(void) {
+    static int32_t cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_HC_TC_MIN_M");
+        if (e && e[0]) {
+            long long v = atoll(e);
+            cached = (v >= 17 && v <= 256) ? (int32_t)v : 65;
+        } else {
+            cached = 65;
+        }
+    }
+    return (uint32_t)cached;
+}
+
+static inline uint32_t hc_m16_max_m(void) {
+    static int32_t cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char *e = getenv("Q4_HC_M16_MAX_M");
+        if (e && e[0]) {
+            long long v = atoll(e);
+            cached = (v >= 16 && v <= 64) ? (int32_t)v : 64;
+        } else {
+            cached = 64;
+        }
+    }
+    return (uint32_t)cached;
+}
+
 int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weights_t *w, uint64_t act_out, uint64_t inj_out, uint64_t split_part, uint64_t counters, uint32_t m, uint32_t flags) {
     g_last_hc_rinv_ptr = 0;
     g_last_hc_normed_h_ptr = 0;
@@ -2030,36 +2059,45 @@ int32_t q4_cuda_k_hc_down_act(uint64_t stream, uint64_t h_in, const q4_hc_weight
         return rc;
     }
 
-    // 1a. Fused M=2..16 single-pass RMSNorm + weight-reuse HC Down+Act (0-ULP [ROW0-INV], CUDA-Graph safe):
-    //     Eliminates 34x redundant H RMSNorm across CTAs at M=2..16 and exports rinv to split_part + 262144!
-    //     (M=1 stays on native 1-launch PDL kernel so single-token decode pays zero extra kernel-launch barrier.)
-    if (m >= 2u && m <= 16u && hc_m16_fused_enabled() && g_glue.hc_inject_down_act_m16 &&
+    // 1a. Fused M=2..64 single-pass RMSNorm + weight-reuse HC Down+Act (0-ULP [ROW0-INV]):
+    //     M=2..16 uses caller split_part (CUDA-Graph safe); M=17..64 uses prefill_ws (streams W_down ONCE!).
+    if (m >= 2u && m <= hc_m16_max_m() && (m <= 16u || !g_in_graph_capture) &&
+        hc_m16_fused_enabled() && g_glue.hc_inject_down_act_m16 &&
         w->down.k == 8192u && w->hc_lowrank == 256u && split_part != 0 && counters != 0) {
-        uint64_t t0 = prof_begin(stream);
-        g_last_hc_h_ptr = h_in;
-        g_last_hc_rinv_ptr = split_part + 262144ull;
-        g_last_hc_m = m;
-        int32_t rc = g_glue.hc_inject_down_act_m16(
-            (void *)(uintptr_t)h_in,
-            NULL,
-            NULL,
-            (const void *)(uintptr_t)w->hc_norm,
-            (const void *)(uintptr_t)w->down.codes,
-            (const void *)(uintptr_t)w->down.scales,
-            (void *)(uintptr_t)act_out,
-            w->has_inject ? (void *)(uintptr_t)inj_out : NULL,
-            (void *)(uintptr_t)split_part,
-            (void *)(uintptr_t)counters,
-            (int32_t)m, (int32_t)w->down.n, (int32_t)w->down.k, (int32_t)w->hc_lowrank,
-            w->eps, flags, (void *)(uintptr_t)stream
-        );
-        prof_end(PROF_HC_DOWN, t0, stream, m);
-        return rc;
+        uint64_t rinv_off = (m <= 16u) ? 262144ull : (((uint64_t)m * 8192ull * 2ull + 255ull) & ~255ull);
+        uint64_t sp_ptr = split_part;
+        if (m > 16u) {
+            uint64_t split_off = rinv_off + (((uint64_t)m * 16ull + 255ull) & ~255ull);
+            uint64_t need = split_off + 8ull * (uint64_t)m * (uint64_t)w->down.n * 4ull + 256ull;
+            sp_ptr = ensure_prefill_ws(need);
+        }
+        if (sp_ptr != 0) {
+            uint64_t t0 = prof_begin(stream);
+            g_last_hc_h_ptr = h_in;
+            g_last_hc_rinv_ptr = sp_ptr + rinv_off;
+            g_last_hc_m = m;
+            int32_t rc = g_glue.hc_inject_down_act_m16(
+                (void *)(uintptr_t)h_in,
+                NULL,
+                NULL,
+                (const void *)(uintptr_t)w->hc_norm,
+                (const void *)(uintptr_t)w->down.codes,
+                (const void *)(uintptr_t)w->down.scales,
+                (void *)(uintptr_t)act_out,
+                w->has_inject ? (void *)(uintptr_t)inj_out : NULL,
+                (void *)(uintptr_t)sp_ptr,
+                (void *)(uintptr_t)counters,
+                (int32_t)m, (int32_t)w->down.n, (int32_t)w->down.k, (int32_t)w->hc_lowrank,
+                w->eps, flags, (void *)(uintptr_t)stream
+            );
+            prof_end(PROF_HC_DOWN, t0, stream, m);
+            return rc;
+        }
     }
 
-    // 1b. Medium/High-M batched verify (M = 64..256) and deterministic distinct-batch prefill (FLAG_DET_PREFILL):
+    // 1b. Medium/High-M batched verify (M = 32..256) and deterministic distinct-batch prefill (FLAG_DET_PREFILL):
     //     BM=64/BN=64/SK=8 0-ULP FP16-TC HC Down+Act (0-ULP bit-exact with M=1, shares rinv with HC Up!).
-    if (m >= 64u && (m <= 256u || (flags & (1u << 18))) && !g_in_graph_capture && hc_up_tc_enabled() && w->down.k == 8192u && w->hc_lowrank == 256u &&
+    if (m >= hc_tc_min_m() && (m <= 256u || (flags & (1u << 18))) && !g_in_graph_capture && hc_up_tc_enabled() && w->down.k == 8192u && w->hc_lowrank == 256u &&
         g_glue.hc_down_act_prefill_tc && g_glue.hc_gated_up_prefill_tc) {
         const uint64_t rinv_bytes = ((uint64_t)m * 4u * 4u + 255u) & ~255ull;
         const uint64_t sp_bytes = (uint64_t)m * 8u * (uint64_t)w->down.n * 4u + 256u;
@@ -2273,32 +2311,43 @@ int32_t q4_cuda_k_hc_inject_down_act(uint64_t stream, uint64_t h_inout, uint64_t
         prof_end(PROF_HC_DOWN, t0, stream, m);
         return rc;
     }
-    // Fused 0-ULP bit-exact inject + single-pass RMSNorm + weight-reuse HC Down+Act for M = 2..16 (CUDA-Graph safe).
-    if (m >= 2u && m <= 16u && hc_m16_fused_enabled() && g_glue.hc_inject_down_act_m16 &&
+    // Fused 0-ULP bit-exact inject + single-pass RMSNorm + weight-reuse HC Down+Act for M = 2..64.
+    // M=2..16 uses caller split_part (CUDA-Graph safe); M=17..64 uses prefill_ws (streams W_down ONCE!).
+    if (m >= 2u && m <= hc_m16_max_m() && (m <= 16u || !g_in_graph_capture) &&
+        hc_m16_fused_enabled() && g_glue.hc_inject_down_act_m16 &&
         w->down.k == 8192u && w->hc_lowrank == 256u && split_part != 0 && counters != 0) {
-        uint64_t t0 = prof_begin(stream);
-        g_last_hc_h_ptr = h_inout;
-        g_last_hc_rinv_ptr = split_part + 262144ull;
-        g_last_hc_m = m;
-        int32_t rc = g_glue.hc_inject_down_act_m16(
-            (void *)(uintptr_t)h_inout,
-            (const void *)(uintptr_t)y_prev,
-            (const void *)(uintptr_t)inj_prev,
-            (const void *)(uintptr_t)w->hc_norm,
-            (const void *)(uintptr_t)w->down.codes,
-            (const void *)(uintptr_t)w->down.scales,
-            (void *)(uintptr_t)act_out,
-            w->has_inject ? (void *)(uintptr_t)inj_out : NULL,
-            (void *)(uintptr_t)split_part,
-            (void *)(uintptr_t)counters,
-            (int32_t)m, (int32_t)w->down.n, (int32_t)w->down.k, (int32_t)w->hc_lowrank,
-            w->eps, flags, (void *)(uintptr_t)stream
-        );
-        prof_end(PROF_HC_DOWN, t0, stream, m);
-        return rc;
+        uint64_t rinv_off = (m <= 16u) ? 262144ull : (((uint64_t)m * 8192ull * 2ull + 255ull) & ~255ull);
+        uint64_t sp_ptr = split_part;
+        if (m > 16u) {
+            uint64_t split_off = rinv_off + (((uint64_t)m * 16ull + 255ull) & ~255ull);
+            uint64_t need = split_off + 8ull * (uint64_t)m * (uint64_t)w->down.n * 4ull + 256ull;
+            sp_ptr = ensure_prefill_ws(need);
+        }
+        if (sp_ptr != 0) {
+            uint64_t t0 = prof_begin(stream);
+            g_last_hc_h_ptr = h_inout;
+            g_last_hc_rinv_ptr = sp_ptr + rinv_off;
+            g_last_hc_m = m;
+            int32_t rc = g_glue.hc_inject_down_act_m16(
+                (void *)(uintptr_t)h_inout,
+                (const void *)(uintptr_t)y_prev,
+                (const void *)(uintptr_t)inj_prev,
+                (const void *)(uintptr_t)w->hc_norm,
+                (const void *)(uintptr_t)w->down.codes,
+                (const void *)(uintptr_t)w->down.scales,
+                (void *)(uintptr_t)act_out,
+                w->has_inject ? (void *)(uintptr_t)inj_out : NULL,
+                (void *)(uintptr_t)sp_ptr,
+                (void *)(uintptr_t)counters,
+                (int32_t)m, (int32_t)w->down.n, (int32_t)w->down.k, (int32_t)w->hc_lowrank,
+                w->eps, flags, (void *)(uintptr_t)stream
+            );
+            prof_end(PROF_HC_DOWN, t0, stream, m);
+            return rc;
+        }
     }
-    // Fused 0-ULP bit-exact inject + rinv_det + BM=64/BN=64/SK=8 HC Down+Act for batched verify (M = 64..256).
-    if (m >= 64u && (m <= 256u || (flags & (1u << 18))) && !g_in_graph_capture && hc_up_tc_enabled() &&
+    // Fused 0-ULP bit-exact inject + rinv_det + BM=64/BN=64/SK=8 HC Down+Act for batched verify (M = 32..256).
+    if (m >= hc_tc_min_m() && (m <= 256u || (flags & (1u << 18))) && !g_in_graph_capture && hc_up_tc_enabled() &&
         w->down.k == 8192u && w->hc_lowrank == 256u && g_glue.hc_inject_down_act_prefill_tc &&
         g_glue.hc_gated_up_prefill_tc) {
         const uint64_t rinv_bytes = ((uint64_t)m * 4u * 4u + 255u) & ~255ull;
@@ -2391,9 +2440,9 @@ int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_
     }
 
     // 0a. Exact 0-ULP FP16-TC HC Up (k_hc_gated_up_tc_det, 1.0x W_up read per 64 rows):
-    //     Handles batched verify M = 64..256 (matching fused hc_inject_down_act_prefill_tc) and
+    //     Handles batched verify M = 32..256 (matching fused hc_inject_down_act_prefill_tc) and
     //     deterministic distinct-batch prefill (FLAG_DET_PREFILL), reusing cached rinv!
-    if (m >= 64u && (m > hc_up_mix_max_m() || (flags & (1u << 18)) || !hc_up_mxfp8_enabled()) &&
+    if (m >= hc_tc_min_m() && (m > hc_up_mix_max_m() || (flags & (1u << 18)) || !hc_up_mxfp8_enabled()) &&
         (m <= 256u || (flags & (1u << 18)) || !hc_up_mxfp8_enabled()) && !g_in_graph_capture &&
         hc_up_tc_enabled() && g_glue.hc_gated_up_prefill_tc &&
         w->hc_lowrank == 256u && w->down.k == 8192u && g_last_hc_rinv_ptr != 0 && g_last_hc_h_ptr == h_in && g_last_hc_m == m) {
@@ -2418,11 +2467,11 @@ int32_t q4_cuda_k_hc_up_mix(uint64_t stream, uint64_t h_in, const q4_hc_weights_
     }
 
     // 0. Lane 2 Phase 9 Native Qwen4 GatedResidual HC Up+Mix (Q4_FLAG_HC_GATED_RESIDUAL = 1u << 16):
-    //    Consumes either external rinv_ptr (written by fused M=1..16 hc_inject_down_act_m16)
+    //    Consumes either external rinv_ptr (written by fused M=1..16 hc_inject_down_act_m16 or M=32..96 prefill_tc)
     //    or static .bss g_hc_rinv written by q4_hc_mxfp8_down_act (zero extra H RMSNorm pass!).
     if (hc_native_enabled() && g_kern.hc_mxfp8_up_mix && m <= 8192u &&
         w->down.k == 8192u && w->hc_lowrank == 256u &&
-        (g_last_hc_rinv_ptr == 0 || (m <= 16u && g_last_hc_h_ptr == h_in && g_last_hc_m == m))) {
+        (g_last_hc_rinv_ptr == 0 || (m <= 256u && g_last_hc_h_ptr == h_in && g_last_hc_m == m))) {
         uint64_t t0 = prof_begin(stream);
         uint64_t rinv_ptr = (g_last_hc_rinv_ptr != 0 && g_last_hc_h_ptr == h_in && g_last_hc_m == m) ? g_last_hc_rinv_ptr : 0ull;
         g_last_hc_normed_h_ptr = 0;
@@ -4424,25 +4473,39 @@ static void warmup_cublaslt_plans(void) {
     for (size_t i = 0; i < sizeof(bf_shapes) / sizeof(bf_shapes[0]); ++i) {
         (void)get_bf16_plan(bf_shapes[i][0], bf_shapes[i][1], bf_shapes[i][2], bf_shapes[i][1]);
     }
-    // Execute small + large-M (4096) BF16 & MXFP8 GEMMs so cuBLASLt prefill cubins are loaded onto the GPU before request #1.
-    const uint64_t warm_bytes = 96ull * 1024ull * 1024ull;
+    // Pre-allocate prefill workspace (192 MiB) & pinned PLE double-buffers (2x32 MiB) before request #1
+    // so cold.8192 round 1 pays zero lazy cuMemAlloc/cuMemHostRegister or unified-memory page-fault overhead.
+    uint64_t pf_ws = ensure_prefill_ws(192ull * 1024ull * 1024ull);
+    (void)ensure_ple_pin_buf(0, 32ull * 1024ull * 1024ull);
+    (void)ensure_ple_pin_buf(1, 32ull * 1024ull * 1024ull);
+
+    // Execute small + large-M (4096 & 8192) BF16 & MXFP8 GEMMs so cuBLASLt prefill cubins are loaded onto the GPU before request #1.
+    const uint64_t warm_bytes = 112ull * 1024ull * 1024ull;
     uint64_t sc = ensure_lt_scratch(warm_bytes);
     if (sc != 0) {
         g_drv.cuMemsetD8Async((CUdeviceptr)sc, 0, warm_bytes, NULL);
         (void)run_cublaslt_bf16_gemm(0, sc, sc + 65536u, sc + 131072u, 128u, 128u, 128u);
         (void)run_cublaslt_bf16_gemm(0, sc, sc + 33554432ull, sc + 50331648ull, 4096u, 2048u, 4096u);
         (void)run_cublaslt_bf16_gemm(0, sc, sc + 16777216ull, sc + 20971520ull, 4096u, 640u, 2048u);
+        (void)run_cublaslt_bf16_gemm(0, sc, sc + 67108864ull, sc + 83886080ull, 8192u, 2048u, 4096u);
+        (void)run_cublaslt_bf16_gemm(0, sc, sc + 33554432ull, sc + 37748736ull, 8192u, 640u, 2048u);
         const uint32_t warm_mx[][3] = {
             {128u,  128u,  128u},
             {4096u, 8192u, 2048u},
             {4096u, 4096u, 2048u},
             {4096u, 512u,  2048u},
             {4096u, 2048u, 512u},
+            {8192u, 8192u, 2048u},
+            {8192u, 4096u, 2048u},
+            {8192u, 512u,  2048u},
+            {8192u, 2048u, 512u},
         };
-        const void *a_sc = (const void *)(uintptr_t)(sc + 88ull * 1024ull * 1024ull);
-        const void *b_sc = (const void *)(uintptr_t)(sc + 92ull * 1024ull * 1024ull);
-        g_drv.cuMemsetD8Async((CUdeviceptr)(sc + 88ull * 1024ull * 1024ull), 127, 8ull * 1024ull * 1024ull, NULL);
+        const void *a_sc = (const void *)(uintptr_t)(sc + 96ull * 1024ull * 1024ull);
+        const void *b_sc = (const void *)(uintptr_t)(sc + 104ull * 1024ull * 1024ull);
+        g_drv.cuMemsetD8Async((CUdeviceptr)(sc + 96ull * 1024ull * 1024ull), 127, 16ull * 1024ull * 1024ull, NULL);
         for (size_t wi = 0; wi < sizeof(warm_mx) / sizeof(warm_mx[0]); ++wi) {
+            uint64_t y_dst = (warm_mx[wi][0] > 4096u && pf_ws != 0) ? pf_ws : (sc + 32ull * 1024ull * 1024ull);
+            if (warm_mx[wi][0] > 4096u && pf_ws == 0) continue;
             q4_lt_plan_t *mp = get_mxfp8_plan(warm_mx[wi][0], warm_mx[wi][1], warm_mx[wi][2], warm_mx[wi][1]);
             if (mp && mp->ws_need <= g_lt.ws_bytes) {
                 if (g_lt.matmulDescSetAttr(mp->desc, Q4_LT_DESC_A_SCALE_PTR, &a_sc, sizeof(a_sc)) == 0 &&
@@ -4451,8 +4514,8 @@ static void warmup_cublaslt_plans(void) {
                     (void)g_lt.matmul(g_lt.handle, mp->desc, &one,
                         (const void *)(uintptr_t)sc, mp->a_lay,
                         (const void *)(uintptr_t)(sc + 16ull * 1024ull * 1024ull), mp->b_lay,
-                        &zero, (const void *)(uintptr_t)(sc + 32ull * 1024ull * 1024ull), mp->c_lay,
-                        (void *)(uintptr_t)(sc + 32ull * 1024ull * 1024ull), mp->c_lay,
+                        &zero, (const void *)(uintptr_t)y_dst, mp->c_lay,
+                        (void *)(uintptr_t)y_dst, mp->c_lay,
                         &mp->algo, (void *)(uintptr_t)g_lt.ws_ptr, g_lt.ws_bytes, NULL);
                 }
             }

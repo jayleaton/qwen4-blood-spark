@@ -45,6 +45,9 @@ class _MockQwen4Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length).decode("utf-8"))
 
         if self.path == "/v1/chat/completions":
+            if "enable_thinking" not in body or "chat_template_kwargs" not in body:
+                self._send_json(400, {"error": {"message": "missing enable_thinking fields"}})
+                return
             msg_text = body["messages"][-1]["content"]
             max_tokens = int(body.get("max_tokens", 16))
             draft = bool(body.get("draft", True))
@@ -128,25 +131,33 @@ class BenchHarnessTests(unittest.TestCase):
 
     def test_prompts_integrity(self) -> None:
         self.assertEqual(len(prompts.BENCH_PROMPTS_X1), 4)
+        self.assertEqual(len(prompts.WAVE8_PROMPTS_X1), 4)
         self.assertEqual(len(prompts.DISTINCT_32_PROMPTS), 32)
         self.assertEqual(set(prompts.SPARKDASH_C32_PROMPTS.keys()), {"code", "structured", "json", "prose"})
         p8k = prompts.make_real_text_prefill_prompt(8192)
         self.assertGreaterEqual(len(p8k), 32000)
+        self.assertNotEqual(
+            prompts.make_real_text_prefill_prompt(8192, 1),
+            prompts.make_real_text_prefill_prompt(8192, 10001),
+        )
 
     def test_abba_bench_end_to_end(self) -> None:
-        report = abba_bench.run_abba_suite(
-            url_a=self.base_url,
-            url_b=self.base_url,
-            model="Qwen4-35B-A3B-EXL3-408v2",
-            cells=["cold.8192", "plain.x1", "spec.x1.code", "copies.x4", "distinct.n8", "sparkdash.c32.code"],
-            rounds=1,
-            max_tokens=16,
-        )
-        for cell in ["cold.8192", "plain.x1", "spec.x1.code", "copies.x4", "distinct.n8", "sparkdash.c32.code"]:
-            self.assertIn(cell, report["cells"])
-            self.assertGreater(report["cells"][cell]["A"]["median_tok_s"], 0.0)
-            self.assertIn("B", report["cells"][cell])
-            self.assertIn("wave8_baseline_tok_s", report["cells"][cell])
+        for pack in ("blood", "wave8"):
+            report = abba_bench.run_abba_suite(
+                url_a=self.base_url,
+                url_b=self.base_url,
+                model="Qwen4-35B-A3B-EXL3-408v2",
+                cells=["cold.8192", "plain.x1", "spec.x1.code", "copies.x4", "distinct.n8", "sparkdash.c32.code"],
+                rounds=1,
+                max_tokens=16,
+                prompt_pack=pack,
+            )
+            self.assertEqual(report["prompt_pack"], pack)
+            for cell in ["cold.8192", "plain.x1", "spec.x1.code", "copies.x4", "distinct.n8", "sparkdash.c32.code"]:
+                self.assertIn(cell, report["cells"])
+                self.assertGreater(report["cells"][cell]["A"]["median_tok_s"], 0.0)
+                self.assertIn("B", report["cells"][cell])
+                self.assertIn("wave8_baseline_tok_s", report["cells"][cell])
 
     def test_parity_24_of_24(self) -> None:
         res = parity_check.run_parity_suite(self.base_url, "Qwen4-35B-A3B-EXL3-408v2", max_tokens=16)

@@ -184,10 +184,13 @@ pub fn parse_chat_request(body: str) -> ChatRequest fails { Error } {
     let effort_str: Option<str> = cur.opt_str("reasoning_effort") catch { std.json.Bad { .. } => fail .JsonError }
     let effort: Option<tokenizer.ReasoningEffort> = parse_effort_opt(effort_str)?
 
-    let enable_thinking: Option<bool> = .None
+    let enable_thinking: Option<bool> = cur.opt_bool("enable_thinking") catch { std.json.Bad { .. } => fail .JsonError }
     let kwargs_opt: Option<std.json.Cursor> = cur.opt_field("chat_template_kwargs") catch { std.json.Bad { .. } => fail .JsonError }
     if kwargs_opt is .Some(kc) {
-        enable_thinking = kc.opt_bool("enable_thinking") catch { std.json.Bad { .. } => fail .JsonError }
+        let kw_et: Option<bool> = kc.opt_bool("enable_thinking") catch { std.json.Bad { .. } => fail .JsonError }
+        if kw_et is .Some(_) {
+            enable_thinking = kw_et
+        }
     }
 
     let msgs_cur: std.json.Cursor = cur.field("messages") catch { std.json.Bad { .. } => fail .BadRequest }

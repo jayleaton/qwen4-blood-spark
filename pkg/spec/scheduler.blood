@@ -500,7 +500,7 @@ pub fn Scheduler.step_once(
     let plain_1r_ms: f64 = sched.live_window.verify_ms(1u32)
     let plain_batch_ms: f64 = if n_dec > 1u64 { sched.live_window.verify_ms(n_dec.to_u32()) } else { plain_1r_ms }
     let mtp_2r_ms: f64 = sched.live_window.verify_ms(2u32)
-    let draft_ms: f64 = DrafterModel.precision().default_draft_ms()
+    let draft_ms: f64 = if sched.draft_ms > 0.2 { sched.draft_ms } else { DrafterModel.precision().default_draft_ms() }
     let prefix_ms: [f64; 16] = [0.0; 16]
     sched.live_window.fill_prefix(mut prefix_ms)
 
@@ -751,7 +751,9 @@ pub fn Scheduler.step_once(
                 }
                 // Apply VL3 adaptive width narrowing on lone stream (n_dec == 1)
                 let after_vl3: u32 = if n_dec == 1u64 && sched.config.enable_vl3 && df2_k > 1u32 {
-                    choose_drafts(sched.slots[sidx].vl3, conf_buf, df2_k, prefix_ms, draft_ms)
+                    let ps_ms: f64 = sched.slots[sidx].pair.df2_ms_ema
+                    let s_rate: f64 = if ps_ms > 1.0 { (1.0 + sched.slots[sidx].pair.df2_acc_ema) / ps_ms } else { 0.0 }
+                    choose_drafts_with_rate(sched.slots[sidx].vl3, conf_buf, df2_k, prefix_ms, draft_ms, s_rate)
                 } else {
                     df2_k
                 }

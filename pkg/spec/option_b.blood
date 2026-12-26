@@ -112,6 +112,22 @@ pub fn LiveWindow.observe(mut lw: LiveWindow, rows: u32, observed_ms: f64) {
     lw.observations += 1u64
 }
 
+/// Seeds the lone-stream verify buckets (`M = 1, 2, 4, 6, 8`) directly from startup hardware replays
+/// so VL3 width narrowing sees exact host verify latency slopes from Round 1.
+pub fn LiveWindow.seed_measured_small(mut lw: LiveWindow, m1: f64, m2: f64, m4: f64, m6: f64, m8: f64) {
+    if lw.bucket_ms.len() < 5u64 { return }
+    if m1 > 1.0 && m1 < 100.0 { lw.bucket_ms[0] = m1 }
+    if m2 > 1.0 && m2 < 100.0 { lw.bucket_ms[1] = if m2 < lw.bucket_ms[0] { lw.bucket_ms[0] } else { m2 } }
+    if m4 > 1.0 && m4 < 100.0 { lw.bucket_ms[2] = if m4 < lw.bucket_ms[1] { lw.bucket_ms[1] } else { m4 } }
+    if m6 > 1.0 && m6 < 100.0 { lw.bucket_ms[3] = if m6 < lw.bucket_ms[2] { lw.bucket_ms[2] } else { m6 } }
+    if m8 > 1.0 && m8 < 100.0 { lw.bucket_ms[4] = if m8 < lw.bucket_ms[3] { lw.bucket_ms[3] } else { m8 } }
+    for i in 5u64..lw.bucket_ms.len() {
+        if lw.bucket_ms[i] < lw.bucket_ms[i - 1u64] {
+            lw.bucket_ms[i] = lw.bucket_ms[i - 1u64]
+        }
+    }
+}
+
 /// Fills a caller-provided slice with `verify_ms(1..=out.len())` for VL3 `choose_drafts`. Zero-alloc.
 pub fn LiveWindow.fill_prefix(lw: LiveWindow, mut out: [f64]) {
     for i in 0u64..out.len() {

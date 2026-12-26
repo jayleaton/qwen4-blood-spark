@@ -362,13 +362,20 @@ pub fn Dflash2Drafter.absorb_pending_taps(
             cuda_ffi.Cuda.memcpy_htod_async(drafter.meta_dev, meta_buf[0u64..4u64], s)?
             if drafter.absorb_graph_exec[idx] == 0u64 {
                 cuda_ffi.Cuda.graph_begin_capture(s)?
-                cuda_ffi.Cuda.g_dflash2_concat_taps(s, t0, t1, t2, t3, t4, drafter.taps_cat, count, d)?
-                cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.taps_cat, drafter.drafter_weights.fc_w, drafter.absorb_h, count, flags)?
-                cuda_ffi.Cuda.k_rmsnorm(s, drafter.absorb_h, drafter.drafter_weights.hidden_norm, drafter.absorb_h, count, d, cuda_ffi.DTYPE_BF16, eps, flags)?
-                for l in 0u64..drafter.drafter_weights.layers.len() {
-                    let dlw = drafter.drafter_weights.layers[l]
-                    cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.absorb_h, dlw.kv_proj, drafter.taps_cat, count, flags)?
-                    cuda_ffi.Cuda.g_dflash2_kv_absorb_dev(s, drafter.taps_cat, dlw.k_norm, drafter.meta_dev, drafter.ring_k_ptr(slot, l.to_u32()), drafter.ring_v_ptr(slot, l.to_u32()), count, nkv, hd, drafter.ring_rows, DFLASH_ROPE_THETA, eps)?
+                try {
+                    cuda_ffi.Cuda.g_dflash2_concat_taps(s, t0, t1, t2, t3, t4, drafter.taps_cat, count, d)?
+                    cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.taps_cat, drafter.drafter_weights.fc_w, drafter.absorb_h, count, flags)?
+                    cuda_ffi.Cuda.k_rmsnorm(s, drafter.absorb_h, drafter.drafter_weights.hidden_norm, drafter.absorb_h, count, d, cuda_ffi.DTYPE_BF16, eps, flags)?
+                    for l in 0u64..drafter.drafter_weights.layers.len() {
+                        let dlw = drafter.drafter_weights.layers[l]
+                        cuda_ffi.Cuda.g_mxfp8_gemm(s, drafter.absorb_h, dlw.kv_proj, drafter.taps_cat, count, flags)?
+                        cuda_ffi.Cuda.g_dflash2_kv_absorb_dev(s, drafter.taps_cat, dlw.k_norm, drafter.meta_dev, drafter.ring_k_ptr(slot, l.to_u32()), drafter.ring_v_ptr(slot, l.to_u32()), count, nkv, hd, drafter.ring_rows, DFLASH_ROPE_THETA, eps)?
+                    }
+                } catch {
+                    e => {
+                        let _ = (try cuda_ffi.Cuda.graph_end_capture(s)).ok()
+                        fail e
+                    }
                 }
                 let gh = cuda_ffi.Cuda.graph_end_capture(s)?
                 let ex = cuda_ffi.Cuda.graph_instantiate(gh)?

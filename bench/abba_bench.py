@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import statistics
 import sys
 import time
@@ -22,8 +23,29 @@ from prompts import (
     DISTINCT_32_PROMPTS,
     SPARKDASH_C32_PROMPTS,
     WAVE8_BASELINE,
+    WAVE8_PROMPTS_X1,
     make_real_text_prefill_prompt,
 )
+
+
+def drop_page_cache(model_dir: Optional[str]) -> int:
+    """Advise the OS page cache to drop model files between paired ABBA arms (no sudo required)."""
+    if not model_dir or not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return 0
+    dropped = 0
+    for root, _, files in os.walk(model_dir):
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            try:
+                fd = os.open(fpath, os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    dropped += 1
+                finally:
+                    os.close(fd)
+            except OSError:
+                continue
+    return dropped
 
 
 def post_json(base_url: str, path: str, payload: Dict[str, Any], timeout_s: float = 300.0) -> Tuple[Dict[str, Any], float]:
@@ -58,18 +80,29 @@ def run_single_chat(
         "seed": 0,
         "draft": draft,
         "ignore_eos": True,
+        "enable_thinking": enable_thinking,
         "chat_template_kwargs": {"enable_thinking": enable_thinking},
     }
     resp, wall_s = post_json(base_url, "/v1/chat/completions", payload)
     usage = resp.get("usage", {})
     tf = resp.get("tensorfold", {})
+    spec = resp.get("speculative", {})
+    prefill_ms = float(tf.get("prefill_ms", 0.0))
+    if prefill_ms <= 0.0 and float(tf.get("prefill_seconds", 0.0)) > 0.0:
+        prefill_ms = float(tf["prefill_seconds"]) * 1000.0
+    decode_ms = float(tf.get("decode_ms", 0.0))
+    if decode_ms <= 0.0 and float(tf.get("seconds", 0.0)) > 0.0:
+        decode_ms = float(tf["seconds"]) * 1000.0
+    mean_accept = float(tf.get("mean_accept_len", 0.0))
+    if mean_accept <= 0.0:
+        mean_accept = float(spec.get("tokens_per_round", 1.0)) if isinstance(spec, dict) else 1.0
     return {
         "wall_s": wall_s,
         "prompt_tokens": int(usage.get("prompt_tokens", 0)),
         "completion_tokens": int(usage.get("completion_tokens", 0)),
-        "prefill_ms": float(tf.get("prefill_ms", 0.0)),
-        "decode_ms": float(tf.get("decode_ms", 0.0)),
-        "mean_accept_len": float(tf.get("mean_accept_len", 1.0)),
+        "prefill_ms": prefill_ms,
+        "decode_ms": decode_ms,
+        "mean_accept_len": mean_accept if mean_accept > 0.0 else 1.0,
     }
 
 
@@ -101,28 +134,48 @@ def run_concurrent_batch(
     }
 
 
-def measure_cell(base_url: str, model: str, cell: str, max_tokens: int) -> Dict[str, Any]:
+def measure_cell(
+    base_url: str,
+    model: str,
+    cell: str,
+    max_tokens: int,
+    prompt_pack: str = "blood",
+    round_idx: int = 0,
+    plain_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    x1_prompts = WAVE8_PROMPTS_X1 if prompt_pack == "wave8" else BENCH_PROMPTS_X1
     if cell == "cold.8192":
-        r = run_single_chat(base_url, model, make_real_text_prefill_prompt(8192, 1), max_tokens=1, draft=False)
+        seed_off = 1 + round_idx * 10000
+        r = run_single_chat(base_url, model, make_real_text_prefill_prompt(8192, seed_off), max_tokens=1, draft=False)
         denom_s = (r["prefill_ms"] / 1000.0) if r["prefill_ms"] > 0 else r["wall_s"]
         return {"tok_s": r["prompt_tokens"] / denom_s if denom_s > 0 else 0.0, **r}
     if cell == "cold.32768":
-        r = run_single_chat(base_url, model, make_real_text_prefill_prompt(32768, 1000), max_tokens=1, draft=False)
+        seed_off = 100000 + round_idx * 10000
+        r = run_single_chat(base_url, model, make_real_text_prefill_prompt(32768, seed_off), max_tokens=1, draft=False)
         denom_s = (r["prefill_ms"] / 1000.0) if r["prefill_ms"] > 0 else r["wall_s"]
         return {"tok_s": r["prompt_tokens"] / denom_s if denom_s > 0 else 0.0, **r}
     if cell == "plain.x1":
-        r = run_single_chat(base_url, model, BENCH_PROMPTS_X1["code"], max_tokens=max_tokens, draft=False)
-        denom_s = (r["decode_ms"] / 1000.0) if r["decode_ms"] > 0 else r["wall_s"]
-        return {"tok_s": r["completion_tokens"] / denom_s if denom_s > 0 else 0.0, **r}
+        target_url = plain_url or base_url
+        r = run_single_chat(target_url, model, x1_prompts["code"], max_tokens=max_tokens, draft=False)
+        if r["decode_ms"] > 0:
+            decode_toks = max(r["completion_tokens"] - 1, 1)
+            tok_s = decode_toks / (r["decode_ms"] / 1000.0)
+        else:
+            tok_s = r["completion_tokens"] / r["wall_s"] if r["wall_s"] > 0 else 0.0
+        return {"tok_s": tok_s, **r}
     if cell.startswith("spec.x1."):
         key = cell.split(".", 2)[2]
-        r = run_single_chat(base_url, model, BENCH_PROMPTS_X1[key], max_tokens=max_tokens, draft=True)
-        denom_s = (r["decode_ms"] / 1000.0) if r["decode_ms"] > 0 else r["wall_s"]
-        return {"tok_s": r["completion_tokens"] / denom_s if denom_s > 0 else 0.0, **r}
+        r = run_single_chat(base_url, model, x1_prompts[key], max_tokens=max_tokens, draft=True)
+        if r["decode_ms"] > 0:
+            decode_toks = max(r["completion_tokens"] - 1, 1)
+            tok_s = decode_toks / (r["decode_ms"] / 1000.0)
+        else:
+            tok_s = r["completion_tokens"] / r["wall_s"] if r["wall_s"] > 0 else 0.0
+        return {"tok_s": tok_s, **r}
     if cell == "copies.x4":
-        return run_concurrent_batch(base_url, model, [BENCH_PROMPTS_X1["code"]] * 4, max_tokens=max_tokens, draft=True)
+        return run_concurrent_batch(base_url, model, [x1_prompts["code"]] * 4, max_tokens=max_tokens, draft=True)
     if cell == "copies.x16":
-        return run_concurrent_batch(base_url, model, [BENCH_PROMPTS_X1["code"]] * 16, max_tokens=max_tokens, draft=True)
+        return run_concurrent_batch(base_url, model, [x1_prompts["code"]] * 16, max_tokens=max_tokens, draft=True)
     if cell.startswith("distinct.n"):
         n = int(cell.split("distinct.n", 1)[1])
         return run_concurrent_batch(base_url, model, DISTINCT_32_PROMPTS[:n], max_tokens=max_tokens, draft=True)
@@ -153,18 +206,43 @@ def run_abba_suite(
     cells: List[str],
     rounds: int,
     max_tokens: int,
+    prompt_pack: str = "blood",
+    drop_cache_dir: Optional[str] = None,
+    plain_url_a: Optional[str] = None,
+    plain_url_b: Optional[str] = None,
 ) -> Dict[str, Any]:
-    report: Dict[str, Any] = {"model": model, "rounds": rounds, "max_tokens": max_tokens, "cells": {}}
+    report: Dict[str, Any] = {
+        "model": model,
+        "prompt_pack": prompt_pack,
+        "rounds": rounds,
+        "max_tokens": max_tokens,
+        "cells": {},
+    }
     for cell in cells:
         a_vals: List[float] = []
         b_vals: List[float] = []
         a_acc: List[float] = []
         b_acc: List[float] = []
         order = ["A", "B", "B", "A"] if url_b else ["A"]
+        sample_idx = 0
         for _ in range(rounds):
+            prev_side: Optional[str] = None
             for side in order:
+                if drop_cache_dir and prev_side is not None and prev_side != side:
+                    drop_page_cache(drop_cache_dir)
                 url = url_a if side == "A" else str(url_b)
-                res = measure_cell(url, model, cell, max_tokens)
+                p_url = plain_url_a if side == "A" else plain_url_b
+                res = measure_cell(
+                    url,
+                    model,
+                    cell,
+                    max_tokens,
+                    prompt_pack=prompt_pack,
+                    round_idx=sample_idx,
+                    plain_url=p_url,
+                )
+                sample_idx += 1
+                prev_side = side
                 if side == "A":
                     a_vals.append(res["tok_s"])
                     a_acc.append(res.get("mean_accept_len", 1.0))
@@ -194,7 +272,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Wave-8 comparable paired ABBA speed harness")
     parser.add_argument("--url-a", required=True, help="Candidate server base URL (e.g. http://127.0.0.1:8000)")
     parser.add_argument("--url-b", default=None, help="Optional baseline server base URL for paired ABBA")
+    parser.add_argument("--plain-url-a", default=None, help="Optional separate no-drafts URL for arm A plain.x1")
+    parser.add_argument("--plain-url-b", default=None, help="Optional separate no-drafts URL for arm B plain.x1")
     parser.add_argument("--model", default="Qwen4-35B-A3B-EXL3-408v2")
+    parser.add_argument(
+        "--prompt-pack",
+        choices=["blood", "wave8"],
+        default="blood",
+        help="Prompt pack for x1/copies cells (both arms always run identical prompts)",
+    )
+    parser.add_argument(
+        "--drop-cache-dir",
+        default=None,
+        help="Optional model directory to posix_fadvise(DONTNEED) between A and B arms",
+    )
     parser.add_argument(
         "--cells",
         default="plain.x1,spec.x1.code,spec.x1.chat,copies.x4,distinct.n8",
@@ -206,7 +297,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     cells = [c.strip() for c in args.cells.split(",") if c.strip()]
-    report = run_abba_suite(args.url_a, args.url_b, args.model, cells, args.rounds, args.max_tokens)
+    report = run_abba_suite(
+        args.url_a,
+        args.url_b,
+        args.model,
+        cells,
+        args.rounds,
+        args.max_tokens,
+        prompt_pack=args.prompt_pack,
+        drop_cache_dir=args.drop_cache_dir,
+        plain_url_a=args.plain_url_a,
+        plain_url_b=args.plain_url_b,
+    )
     rendered = json.dumps(report, indent=2)
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:

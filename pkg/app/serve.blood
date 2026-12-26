@@ -755,6 +755,8 @@ priv fn run_serve_batched(
     tok: tokenizer.Tokenizer,
     bundle: std.sync.Shared<std.sync.Mutex<EngineBundle>>,
     prec: spec.DrafterPrecision,
+    warm_verify_ms: [f64; 5],
+    warm_draft_ms: f64,
 ) -> u8 needs { cuda_ffi.Cuda, std.sys.Stdio } {
     let listen_fd: i32 = try {
         cuda_ffi.Cuda.net_listen(options.host, options.port)?
@@ -772,6 +774,16 @@ priv fn run_serve_batched(
         enable_lone_chain: options.enable_lone_chain,
     }
     let sched: spec.Scheduler = spec.Scheduler.new(sched_cfg, prec)
+    sched.live_window.seed_measured_small(
+        warm_verify_ms[0],
+        warm_verify_ms[1],
+        warm_verify_ms[2],
+        warm_verify_ms[3],
+        warm_verify_ms[4],
+    )
+    if warm_draft_ms > 0.2 && warm_draft_ms < 50.0 {
+        sched.draft_ms = warm_draft_ms
+    }
     let conns: Vec<ClientConn> = Vec.with_capacity<ClientConn>(64u64)
     let recv_buf: Vec<u8> = Vec.filled(16384u64, 0u8)
     let poll_fds: Vec<i32> = Vec.with_capacity<i32>(128u64)
@@ -1122,11 +1134,19 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
         }
     }
 
+    let warm_verify_ms: [f64; 5] = [0.0; 5]
+    let warm_draft_ms: f64 = 0.0
     if !options.mock_mode {
         // Warm up M=1, the Wave-8 VL3 verify ladder (M=2,4,6,8, plus M=11,15 when lone Step-2 chain is on),
         // and the 78-kernel DFlash2 k=7 draft CUDA Graph on slot 0 before announcing ready so lone-stream
-        // requests pay zero mid-request capture stalls.
+        // requests pay zero mid-request capture stalls, then time 1 steady-state graph replay of each
+        // width to seed LiveWindow & draft_ms with exact hardware latencies.
         let _ = (try engine.decode_step(0u32, 1u32)).ok()
+        let _ = (try engine.reset_slot(0u32)).ok()
+        let t_m1: u64 = std.perf.now_ns()
+        if (try engine.decode_step(0u32, 1u32)).is_ok() {
+            warm_verify_ms[0] = (std.perf.now_ns() - t_m1).to_f64() / 1_000_000.0
+        }
         let _ = (try engine.reset_slot(0u32)).ok()
         let warm_drafts: [u32; 14] = [1u32; 14]
         let warm_confs: [f32; 14] = [0.0f32; 14]
@@ -1137,12 +1157,42 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
             let dk = warm_k[wi]
             let _ = (try engine.verify_drafts(0u32, 1u32, warm_drafts[0u64..dk], mut warm_out[0u64..(dk + 1u64)])).ok()
             let _ = (try engine.reset_slot(0u32)).ok()
+            if wi < 4u64 {
+                let t_v: u64 = std.perf.now_ns()
+                if (try engine.verify_drafts(0u32, 1u32, warm_drafts[0u64..dk], mut warm_out[0u64..(dk + 1u64)])).is_ok() {
+                    warm_verify_ms[wi + 1u64] = (std.perf.now_ns() - t_v).to_f64() / 1_000_000.0
+                }
+                let _ = (try engine.reset_slot(0u32)).ok()
+            }
         }
         if !drafter.mock_mode {
             let _ = (try drafter.draft_dflash2(mut engine, 0u32, 0u64, 1u32, 7u32, mut warm_drafts[0u64..7u64], mut warm_confs[0u64..7u64])).ok()
             let _ = (try engine.reset_slot(0u32)).ok()
             drafter.ring_begin[0] = 0u32
             drafter.ring_end[0] = 0u32
+            let t_df: u64 = std.perf.now_ns()
+            if (try drafter.draft_dflash2(mut engine, 0u32, 0u64, 1u32, 7u32, mut warm_drafts[0u64..7u64], mut warm_confs[0u64..7u64])).is_ok() {
+                warm_draft_ms = (std.perf.now_ns() - t_df).to_f64() / 1_000_000.0
+            }
+            let _ = (try engine.reset_slot(0u32)).ok()
+            drafter.ring_begin[0] = 0u32
+            drafter.ring_end[0] = 0u32
+        }
+        // Warm up the full 8K prefill pipeline (cuBLASLt MXFP8/BF16, GDN WY, QSA, union4, MoE prefill,
+        // PLE bulk gather, and unified-memory arena/KV page faults) before announcing ready so cold.8192
+        // round 1 hits steady-state speed with zero cold JIT/allocation outlier.
+        let warm_pf_len: u64 = engine.config.max_prefill_chunk.to_u64()
+        if warm_pf_len >= 512u64 {
+            let warm_pf: Vec<u32> = Vec.with_capacity<u32>(warm_pf_len)
+            for wi in 0u64..warm_pf_len {
+                warm_pf.push(1u32 + (wi % 1024u64).to_u32())
+            }
+            let _ = (try engine.prefill_range(0u32, warm_pf.view_of(), 0u64)).ok()
+            let _ = (try engine.reset_slot(0u32)).ok()
+            if !drafter.mock_mode {
+                drafter.ring_begin[0] = 0u32
+                drafter.ring_end[0] = 0u32
+            }
         }
     }
 
@@ -1153,7 +1203,7 @@ pub fn run_serve(options: ServeOptions) -> u8 needs { cuda_ffi.Cuda, std.sys.Fs,
     let bundle = std.sync.Shared.new_mutex<EngineBundle>(EngineBundle { engine, drafter, precision: prec })
 
     if !options.mock_mode {
-        let rc = run_serve_batched(options, model_name, tok, bundle, prec)
+        let rc = run_serve_batched(options, model_name, tok, bundle, prec, warm_verify_ms, warm_draft_ms)
         std.sync.Shared.release_mutex_with<EngineBundle>(move bundle, |move b: EngineBundle| {
             let _ = (try model.Dflash2Drafter.free_all(move b.drafter)).ok()
             let _ = (try model.Qwen4Engine.free_all(move b.engine)).ok()

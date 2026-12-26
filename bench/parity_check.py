@@ -45,6 +45,7 @@ def fetch_receipt(
             "draft": draft,
             "ignore_eos": True,
             "return_token_ids": True,
+            "enable_thinking": False,
             "chat_template_kwargs": {"enable_thinking": False},
         }
     ).encode("utf-8")
