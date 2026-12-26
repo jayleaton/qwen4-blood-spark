@@ -1377,16 +1377,17 @@ k_f16_matvec_bf16_4w(const __nv_bfloat16* __restrict__ x,
     }
 }
 
-// 0-ULP bit-identical 4x8 tiled 4-warp BF16 x F16^T -> BF16 matmul for medium M (17..256, N <= 64, K % 32 == 0).
+// 0-ULP bit-identical TM x TN tiled 4-warp BF16 x F16^T -> BF16 matmul for decode/verify (N <= 64, K % 32 == 0).
 // Every (row, col) accumulates in the EXACT same 4-warp quarter split and (ws[0]+ws[1])+(ws[2]+ws[3]) tree order
-// as k_f16_matvec_bf16_4w (100% 0-ULP bit-identical to M=1), while cutting X DRAM reads by 8x and W reads by 4x.
+// as k_f16_matvec_bf16_4w (100% 0-ULP bit-identical to M=1), while cutting X DRAM reads by TNx and W reads by TMx.
+template <int TM, int TN>
 __global__ void __launch_bounds__(128, 4)
 k_f16_matvec_bf16_4w_tile(const __nv_bfloat16* __restrict__ x,
                           const half* __restrict__ w,
                           __nv_bfloat16* __restrict__ y,
                           int m, int n, int k) {
-    const int c0 = static_cast<int>(blockIdx.x) * 8;
-    const int r0 = static_cast<int>(blockIdx.y) * 4;
+    const int c0 = static_cast<int>(blockIdx.x) * TN;
+    const int r0 = static_cast<int>(blockIdx.y) * TM;
     if (c0 >= n || r0 >= m) return;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1395,22 +1396,22 @@ k_f16_matvec_bf16_4w_tile(const __nv_bfloat16* __restrict__ x,
     const int k0 = warp * k_q;
     const int k1 = k0 + k_q;
 
-    float d[4][8];
+    float d[TM][TN];
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < TM; ++i)
 #pragma unroll
-        for (int j = 0; j < 8; ++j) d[i][j] = 0.0f;
+        for (int j = 0; j < TN; ++j) d[i][j] = 0.0f;
 
     for (int kk = k0 + lane * 8; kk < k1; kk += 256) {
-        uint4 xu[4];
+        uint4 xu[TM];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < TM; ++i) {
             const int rr = r0 + i;
             xu[i] = (rr < m) ? __ldg(reinterpret_cast<const uint4*>(x + static_cast<size_t>(rr) * k + kk))
                              : make_uint4(0u, 0u, 0u, 0u);
         }
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < TN; ++j) {
             const int cc = c0 + j;
             if (cc >= n) continue;
             const uint4 wu = __ldg(reinterpret_cast<const uint4*>(w + static_cast<size_t>(cc) * k + kk));
@@ -1419,7 +1420,7 @@ k_f16_matvec_bf16_4w_tile(const __nv_bfloat16* __restrict__ x,
             for (int q = 0; q < 4; ++q) {
                 const float2 wf = __half22float2(*reinterpret_cast<const half2*>(&wraw[q]));
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
+                for (int i = 0; i < TM; ++i) {
                     const uint32_t xr = (q == 0) ? xu[i].x : (q == 1) ? xu[i].y : (q == 2) ? xu[i].z : xu[i].w;
                     const float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xr));
                     d[i][j] = __fmaf_rn(xf.x, wf.x, __fmaf_rn(xf.y, wf.y, d[i][j]));
@@ -1428,21 +1429,21 @@ k_f16_matvec_bf16_4w_tile(const __nv_bfloat16* __restrict__ x,
         }
     }
 
-    __shared__ float ws[4][32];
+    __shared__ float ws[4][TM * TN];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < TM; ++i) {
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < TN; ++j) {
             float v = d[i][j];
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-            if (lane == 0) ws[warp][i * 8 + j] = v;
+            if (lane == 0) ws[warp][i * TN + j] = v;
         }
     }
     __syncthreads();
-    if (tid < 32) {
-        const int i = tid >> 3;
-        const int j = tid & 7;
+    if (tid < TM * TN) {
+        const int i = tid / TN;
+        const int j = tid % TN;
         const int rr = r0 + i;
         const int cc = c0 + j;
         if (rr < m && cc < n) {
@@ -3486,8 +3487,8 @@ int32_t q4g_f16_matvec_bf16(const void* x_bf16, const void* w_f16, void* y_bf16,
             static_cast<const __nv_bfloat16*>(x_bf16), static_cast<const half*>(w_f16),
             static_cast<__nv_bfloat16*>(y_bf16), m, n, k);
     } else if (m > 16 && m <= 256 && n <= 64 && (k & 31) == 0) {
-        dim3 grid(static_cast<unsigned>((n + 7) / 8), static_cast<unsigned>((m + 3) / 4));
-        k_f16_matvec_bf16_4w_tile<<<grid, dim3(128), 0, st>>>(
+        dim3 grid(static_cast<unsigned>((n + 3) / 4), static_cast<unsigned>((m + 7) / 8));
+        k_f16_matvec_bf16_4w_tile<8, 4><<<grid, dim3(128), 0, st>>>(
             static_cast<const __nv_bfloat16*>(x_bf16), static_cast<const half*>(w_f16),
             static_cast<__nv_bfloat16*>(y_bf16), m, n, k);
     } else if (m <= 16 && n <= 64 && (k & 31) == 0) {
@@ -3497,6 +3498,11 @@ int32_t q4g_f16_matvec_bf16(const void* x_bf16, const void* w_f16, void* y_bf16,
             static_cast<__nv_bfloat16*>(y_bf16), m, n, k);
     } else if (m == 1) {
         k_f16_matvec_bf16<1><<<dim3(static_cast<unsigned>(n), 1), dim3(32), 0, st>>>(
+            static_cast<const __nv_bfloat16*>(x_bf16), static_cast<const half*>(w_f16),
+            static_cast<__nv_bfloat16*>(y_bf16), m, n, k);
+    } else if (m >= 17 && m <= 256) {
+        dim3 grid(static_cast<unsigned>(n), static_cast<unsigned>((m + 31) / 32));
+        k_f16_matvec_bf16<32><<<grid, dim3(32), 0, st>>>(
             static_cast<const __nv_bfloat16*>(x_bf16), static_cast<const half*>(w_f16),
             static_cast<__nv_bfloat16*>(y_bf16), m, n, k);
     } else {

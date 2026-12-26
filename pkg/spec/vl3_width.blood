@@ -6,7 +6,7 @@ namespace spec
 pub const VL3_NUM_BINS: u64 = 16u64
 pub const VL3_MAX_DRAFTS: u64 = 14u64
 pub const VL3_LONE_WARMUP_ROUNDS: u64 = 4u64
-pub const VL3_NARROW_MARGIN_TOK: f64 = 0.03
+pub const VL3_NARROW_MARGIN_TOK: f64 = 0.20
 
 /// Online 16-bin confidence -> acceptance probability calibrator (EMA per bin).
 pub struct Vl3Calibrator {

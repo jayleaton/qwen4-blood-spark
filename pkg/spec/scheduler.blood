@@ -751,9 +751,7 @@ pub fn Scheduler.step_once(
                 }
                 // Apply VL3 adaptive width narrowing on lone stream (n_dec == 1)
                 let after_vl3: u32 = if n_dec == 1u64 && sched.config.enable_vl3 && df2_k > 1u32 {
-                    let ps_ms: f64 = sched.slots[sidx].pair.df2_ms_ema
-                    let s_rate: f64 = if ps_ms > 1.0 { (1.0 + sched.slots[sidx].pair.df2_acc_ema) / ps_ms } else { 0.0 }
-                    choose_drafts_with_rate(sched.slots[sidx].vl3, conf_buf, df2_k, prefix_ms, draft_ms, s_rate)
+                    choose_drafts(sched.slots[sidx].vl3, conf_buf, df2_k, prefix_ms, draft_ms)
                 } else {
                     df2_k
                 }
