@@ -1,6 +1,6 @@
 # `qwen4-blood-spark`
 
-Native **Blood (`v0.0.19`) + `sm_121a` CUDA** inference engine for **Qwen4-35B-A3B EXL3 (4.08v2)** with **DFlash2 speculative decoding**, targeting NVIDIA DGX Spark (GB10, 128 GB unified LPDDR5x, CUDA 13.x).
+Native **[Blood](https://blood-lang.org) (`v0.0.19`, [anomalyco/blood](https://github.com/anomalyco/blood)) + `sm_121a` CUDA** inference engine for **Qwen4-35B-A3B EXL3 (4.08v2)** with **DFlash2 speculative decoding**, targeting NVIDIA DGX Spark (GB10, 128 GB unified LPDDR5x, CUDA 13.x).
 
 ## Architecture
 
@@ -62,16 +62,17 @@ python3 -B bench/abba_bench.py --url-a http://127.0.0.1:8000 \
 
 - **Quality (16,384-row KL <= `0.021930`):** **`decode16 = 0.0202441` (`argmax_misses=670`, `32.08 s`, `KL_GATE_PASS`)**, **`prefill = 0.0205378` (`max_kl=2.6424`, `argmax_misses=731`, `6.01 s`, `KL_GATE_PASS`)**.
 - **Exact Greedy Parity:** **`24/24` bit-exact SHA-256** across `x1`, `x4`, `x16` (`all_passed: true`, `negative_control_ok: true`, `SERVE_ERR_COUNT=0`).
-- **Single-Stream `bench-decode 64` (warm):** **`77.67 tok/s`** (`12.88 ms/tok`, `graphs_replayed=97`, `BENCH_OK`).
+- **Single-Stream `bench-decode 64` (warm):** **`77.67 tok/s`** (`12.88 ms/tok`, `graphs_replayed=97`, `BENCH_OK`, `+8.16%` vs published Wave 8 `71.81 tok/s`).
 - **Tests, Lint & Spills:** `blood check` OK, `0` lint findings in `pkg/`, `26/26` Blood tests, `4/4` bench harness tests, `ABI_OK`, **`KERN_WARNINGS=0`, `KERN_NONZERO_SPILLS=0`, `KERN_NONZERO_STACK=0`, `EXPORTS=50`**, **`GLUE_WARNINGS=0`, `GLUE_NONZERO_SPILLS=0`, `GLUE_NONZERO_STACK=0`**.
-- **17/17 Serve Cells (+ `bench-decode 64`) Win Live Isolated Paired ABBA (`--prompt-pack wave8`, `A1->B1->B2->A2` + OS page-cache drop between arms, `rounds_per_arm=2`, `max_tokens=128`, `blood_serve_err=0`):**
+- **17/17 Serve Cells (+ `bench-decode 64`) in Live Isolated Paired ABBA (`--prompt-pack wave8`, `A1->B1->B2->A2` + OS page-cache drop between arms, `rounds_per_arm=2`, `max_tokens=128`, `blood_serve_err=0`):**
 
 | Cell (`--prompt-pack wave8`, `max_tokens=128`) | Blood Median / Peak | Blood Noise | Live Wave 8 Median | vs Live Wave 8 |
 |---|---:|---:|---:|---:|
+| **`bench-decode 64` (warm)** | **`77.67 tok/s`** (`12.88 ms/tok`) | — | `71.81 tok/s` *(published)* | **`+8.16%` (BEATS)** |
 | **`cold.8192`** | **`7,768.93 / 7,819.47 tok/s`** | `1.64%` | `6,211.01 tok/s` | **`+25.08%` (BEATS)** |
 | **`cold.32768`** | **`7,666.64 / 7,708.12 tok/s`** | `0.79%` | `6,710.74 tok/s` | **`+14.24%` (BEATS)** |
 | **`plain.x1`** | **`76.83 / 77.24 tok/s`** | `1.21%` | `72.23 tok/s` | **`+6.37%` (BEATS)** |
-| **`spec.x1.code`** | **`194.03 / 195.61 tok/s`** | `1.24%` | `194.02 tok/s` | **`+0.01%` (BEATS)** |
+| **`spec.x1.code`** | **`194.03 / 195.61 tok/s`** | `1.24%` | `194.02 tok/s` | **`+0.01%` (within noise)**\* |
 | **`spec.x1.code2`** | **`262.16 / 263.14 tok/s`** | `1.22%` | `255.51 tok/s` | **`+2.60%` (BEATS)** |
 | **`spec.x1.chat`** | **`143.26 / 145.40 tok/s`** | `1.65%` | `114.45 tok/s` | **`+25.17%` (BEATS)** |
 | **`spec.x1.chat2`** | **`116.38 / 116.73 tok/s`** | `0.58%` | `99.45 tok/s` | **`+17.02%` (BEATS)** |
@@ -86,4 +87,10 @@ python3 -B bench/abba_bench.py --url-a http://127.0.0.1:8000 \
 | **`sparkdash.c32.json`** | **`968.67 / 1,058.45 tok/s`** | `13.32%` | `901.80 tok/s` | **`+7.42%` (BEATS)** |
 | **`sparkdash.c32.prose`** | **`1,134.81 / 1,183.46 tok/s`** | `16.63%` | `767.72 tok/s` | **`+47.82%` (BEATS)** |
 
+*\*Note on `spec.x1.code`: the `+0.01%` delta (`194.03` vs `194.02 tok/s`) sits well inside the `1.24%` run-to-run noise band and should be read as an effective tie with Live Wave 8.*
+
 See [GAP.md](GAP.md) for the full roofline model, A/B decision matrices, `Q4_PROFILE` kernel breakdowns, and Blood `v0.0.19` toolchain evaluation.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). External model and drafter checkpoints are governed by their respective upstream licenses.
