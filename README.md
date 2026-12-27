@@ -1,6 +1,66 @@
+<p align="center">
+  <a href="https://x.com/jayleaton"><img src="https://img.shields.io/badge/Follow-%40jayleaton-000000?logo=x&logoColor=white" alt="Follow @jayleaton"></a>
+  <a href="https://buymeacoffee.com/jayleaton"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-Support-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee: Support"></a>
+</p>
+
+Follow me on X for more updates: https://x.com/jayleaton  
+Support my work here: https://buymeacoffee.com/jayleaton
+
 # `qwen4-blood-spark`
 
-Native **[Blood](https://blood-lang.org) (`v0.0.19`, [anomalyco/blood](https://github.com/anomalyco/blood)) + `sm_121a` CUDA** inference engine for **Qwen4-35B-A3B EXL3 (4.08v2)** with **DFlash2 speculative decoding**, targeting NVIDIA DGX Spark (GB10, 128 GB unified LPDDR5x, CUDA 13.x).
+Native **[Blood](https://blood-lang.org) (`v0.0.19`, [anomalyco/blood](https://github.com/anomalyco/blood)) + `sm_121a` CUDA** inference engine for **[Qwen4-35B-A3B EXL3 (4.08v2)](https://huggingface.co/jayleaton/Qwen4-35B-A3B-EXL3)** with **[DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) speculative decoding**, targeting NVIDIA DGX Spark (GB10, 128 GB unified LPDDR5x, CUDA 13.x).
+
+## Quick Start (One Command)
+
+```bash
+git clone https://github.com/jayleaton/qwen4-blood-spark.git
+cd qwen4-blood-spark
+./run.sh start
+```
+
+`./run.sh start` downloads both checkpoints from Hugging Face into `$HOME/models` (`jayleaton/Qwen4-35B-A3B-EXL3` and `RadixArk/Qwen4-35B-A3B-Dflash2`, skipping optional unused files), compiles the `sm_121a` CUDA libraries and release `./qwen4-blood` binary (automatically handling ARM64 Linux `clang` builtin header detection), starts the OpenAI-compatible server on `http://127.0.0.1:8000/v1`, and waits until `/health` is ready.
+
+> **Prerequisites (NVIDIA DGX Spark / Linux ARM64):** CUDA 13.x Toolkit (`nvcc`), `clang`, `make`, Blood `v0.0.19` (`./setup.sh` prints the exact install snippet if missing), Hugging Face CLI (`pip install -U 'huggingface_hub[cli]'`, optional if weights are pre-staged), `curl`, and `python3`.
+
+### Managing the Server & Manual Steps
+
+```bash
+./run.sh check                     # verify GPU, nvcc, clang, Blood v0.0.19, hf CLI, weights, and build
+./run.sh status                    # check PID, /health, /v1/models, and log path
+./run.sh logs -f                   # stream server logs
+./run.sh restart                   # cleanly restart the server
+./run.sh stop                      # cleanly stop the server and release GPU memory
+
+# Use pre-staged local checkpoints, bind externally, or run in the foreground
+./run.sh start --model /path/to/Qwen4-35B-A3B-EXL3 --drafter /path/to/Qwen4-35B-A3B-Dflash2
+./run.sh start --host 0.0.0.0 --port 8000
+./run.sh start --foreground
+./run.sh start --no-drafter
+
+# Or run the individual stages manually
+./fetch.sh "$HOME/models"          # download weights + DFlash2 drafter from Hugging Face
+./setup.sh                         # build sm_121a CUDA libraries + release ./qwen4-blood binary
+```
+
+Override `HOST`, `PORT`, `MODELS_DIR`, `MODEL_DIR`, `DRAFTER_DIR`, `NVCC`, or `BLOOD` via environment variables (run `./run.sh --help`, `./setup.sh --help`, or `./fetch.sh --help` for all options).
+
+### Smoke Test
+
+```bash
+# Check loaded model
+curl -s http://127.0.0.1:8000/v1/models
+
+# Chat completion (OpenAI-compatible)
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "Qwen4-35B-A3B-EXL3-408v2",
+    "messages": [{"role": "user", "content": "Explain GPU matrix multiplication in two sentences."}],
+    "chat_template_kwargs": {"enable_thinking": false},
+    "max_tokens": 128,
+    "temperature": 0
+  }'
+```
 
 ## Architecture
 
@@ -14,30 +74,36 @@ Native **[Blood](https://blood-lang.org) (`v0.0.19`, [anomalyco/blood](https://g
 - **`kernels/`** — Hand-tuned `sm_121a` CUDA kernel library (`libq4_kernels.so`, ABI v1, 50 exported C entry points).
 - **`bench/`** — Paired ABBA Wave-8 benchmark harness (`abba_bench.py`), 24/24 exact SHA-256 parity verifier (`parity_check.py`), and harness unit tests (`test_harness.py`).
 
-## Build & Verify
+## Manual Build, Benchmarks & Verification
 
-### 1. Build `sm_121a` CUDA Kernels & Companion Glue (on GB10 / CUDA 13.x)
+### 1. Build (automated via `./setup.sh` or manual)
+```bash
+./setup.sh
+```
+Or step by step:
 ```bash
 cd kernels
 make -j"$(nproc)" build/libq4_kernels.so
 nvcc -O3 -std=c++17 -gencode arch=compute_121a,code=sm_121a -gencode arch=compute_121a,code=compute_121a \
   --expt-relaxed-constexpr -Xcompiler -fPIC -Xptxas -v -lineinfo -shared \
   ../pkg/cuda_ffi/q4_glue.cu -o build/libq4_glue.so -lcudart
+cd ..
+blood pkg lock
+blood build --release app.main -o qwen4-blood
+rm -f package.lock
 ```
 
-### 2. Local Checks & Release Build (Blood `v0.0.19`)
+### 2. Local Checks & Unit Tests (Blood `v0.0.19`)
 ```bash
 blood pkg lock
 blood check
 blood lint pkg/cuda_ffi pkg/weights pkg/model pkg/tokenizer pkg/spec pkg/server pkg/app
 BLOOD_NO_VERDICT_CACHE=1 blood test
-python3 -B bench/test_harness.py
-blood build --release app.main -o qwen4-blood
 rm -f package.lock
+python3 -B bench/test_harness.py
 ```
-*(On ARM64 Linux hosts without `libclang-common-18-dev`, prepend a `clang` wrapper passing `-isystem /usr/lib/gcc/aarch64-linux-gnu/13/include` to `PATH` during `blood build`.)*
 
-### 3. Run
+### 3. Benchmarks, Parity & Quality Gates
 ```bash
 export LD_LIBRARY_PATH=$PWD/kernels/build:${LD_LIBRARY_PATH:-}
 
@@ -48,10 +114,7 @@ export LD_LIBRARY_PATH=$PWD/kernels/build:${LD_LIBRARY_PATH:-}
 ./qwen4-blood kl-eval <model_dir> kernels/build/libq4_kernels.so <ref_top128.safetensors>
 ./qwen4-blood kl-eval <model_dir> kernels/build/libq4_kernels.so <ref_top128.safetensors> prefill
 
-# Live OpenAI-compatible server with DFlash2 speculative decoding (zero tuning env vars)
-./qwen4-blood serve --model <model_dir> --drafter <dflash2_dir> --kernels kernels/build/libq4_kernels.so --host 127.0.0.1 --port 8000
-
-# 24/24 exact SHA-256 greedy parity & 12-cell Wave-8 benchmark
+# 24/24 exact SHA-256 greedy parity & 12-cell Wave-8 benchmark (with ./run.sh start running)
 python3 -B bench/parity_check.py --url http://127.0.0.1:8000 --max-tokens 64
 python3 -B bench/abba_bench.py --url-a http://127.0.0.1:8000 \
   --cells "cold.8192,cold.32768,plain.x1,spec.x1.code,spec.x1.code2,spec.x1.chat,spec.x1.chat2,copies.x4,copies.x16,distinct.n8,distinct.n32,sparkdash.c32.code" \
