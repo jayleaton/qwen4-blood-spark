@@ -1,7 +1,10 @@
 .blood/
+.run/
 target/
 build/
 kernels/build/
+qwen4-blood
+package.lock
 *.o
 *.so
 *.a
