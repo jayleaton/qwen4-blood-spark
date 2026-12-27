@@ -53,7 +53,7 @@ All numbers below are **live GB10 isolated paired ABBA measurements** (`A1 -> B1
 | **`cold.8192`** | **`7,768.93 / 7,819.47 tok/s`** | `1.64%` | `1.000` | `6,211.01 tok/s` | `1.000` | **`+25.08%` (BEATS)** |
 | **`cold.32768`** | **`7,666.64 / 7,708.12 tok/s`** | `0.79%` | `1.000` | `6,710.74 tok/s` | `1.000` | **`+14.24%` (BEATS)** |
 | **`plain.x1`** | **`76.83 / 77.24 tok/s`** | `1.21%` | `1.008` | `72.23 tok/s` | `1.008` | **`+6.37%` (BEATS)** |
-| **`spec.x1.code`** | **`194.03 / 195.61 tok/s`** | `1.24%` | `4.414` | `194.02 tok/s` | `4.741` | **`+0.01%` (BEATS)** |
+| **`spec.x1.code`** | **`194.03 / 195.61 tok/s`** | `1.24%` | `4.414` | `194.02 tok/s` | `4.741` | **`+0.01%` (within noise)** |
 | **`spec.x1.code2`** | **`262.16 / 263.14 tok/s`** | `1.22%` | `6.400` | `255.51 tok/s` | `6.400` | **`+2.60%` (BEATS)** |
 | **`spec.x1.chat`** | **`143.26 / 145.40 tok/s`** | `1.65%` | `2.860` | `114.45 tok/s` | `2.246` | **`+25.17%` (BEATS)** |
 | **`spec.x1.chat2`** | **`116.38 / 116.73 tok/s`** | `0.58%` | `2.207` | `99.45 tok/s` | `1.890` | **`+17.02%` (BEATS)** |
@@ -202,14 +202,15 @@ PROF[sync=11 M=1 tot=3562.57ms]: hc_down=466.76(321) hc_up=230.15(321) hc_inj=4.
 
 ---
 
-## 5. Remaining Headroom & Future Opportunities
+## 5. Remaining Headroom & Future Opportunities (Post-`8348db0`)
 
-1. **Closing the Final `spec.x1.code` (`203.81–210.86` vs `227.5`) Gap:**
-   - `A7+B8` cut ungraphed `M=8` verify from `25.15 ms` down to `22.38 ms` (`-2.77 ms / -11.0%`), bringing `spec.x1.code` within `-7.3%..-10.4%` of Wave 8 (`accept=5.120`). Remaining headroom sits in `M=8` `moe_gu+moe_down` (`6.77 ms`), `exl3_dense` (`5.97 ms`), and `hc_down+hc_up` (`3.66 ms`), plus evaluating lone-stream DFlash2 draft-width/chaining vs Wave 8's `TF_FLASHNEXT_DFLASH_CHAIN=0` config.
-2. **Closing the Final `distinct.n16` (`452.72` vs `469.2`, `-3.51%`) Gap:**
-   - Only `16.5 tok/s` (`-3.51%`) remains on `distinct.n16`; primary buckets are `M=48..64` `moe_gu+moe_down` and `exl3_dense` under mixed decode batches.
-3. **Prefill Push Beyond `7,700 -> 8,000+ tok/s`:**
-   - Top remaining 32K prefill buckets (`3,562.57 ms` total): `moe_gu+moe_down` (`1,249.94 ms`, `35.1%`), `exl3_prefill+exl3_dense+moe_sh` (`1,034.61 ms`, `29.0%`), `hc_down+hc_up` (`696.91 ms`, `19.6%`), and `gdn+attn_prefill+qsa` (`397.94 ms`, `11.2%`).
+1. **Breaking Clear of Noise on `spec.x1.code` (`194.03` vs `194.02 tok/s`, `+0.01%` inside `1.24%` noise):**
+   - `8348db0` brought all 17 paired ABBA serve cells to parity or ahead of live Wave 8, with `spec.x1.code` (`acc=4.414` vs live Wave 8 `4.741`) effectively tied inside the `1.24%` run-to-run noise band. Remaining headroom sits in `M=8..15` verify (`moe_gu+moe_down`, `exl3_dense`, `hc_down+hc_up`), further reducing DFlash2 draft/shortlist overhead, and closing the small acceptance gap (`4.414` vs `4.741`) on long code completions.
+2. **Widening the Margin on `distinct.n16` (`486.65` vs `468.74 tok/s`, `+3.82%`) & Mid-Batch Decode (`M=32..64`):**
+   - `8348db0` lifted `distinct.n16` to `486.65 tok/s` (`+3.82%` over live Wave 8, `2.63%` noise); remaining headroom in mixed decode batches (`M=33..64`) is concentrated in `moe_gu+moe_down` and `exl3_dense`.
+3. **Pushing Plain Decode (`77.67 tok/s`) & Prefill (`7,768.93 / 7,666.64 tok/s`) Closer to the GB10 Silicon Roof:**
+   - Single-stream `bench-decode 64` reaches `77.67 tok/s` (`12.88 ms/tok`, `79.9%` of the `97.2 tok/s` raw `235.8 GB/s` DRAM floor); the remaining `~2.6 ms` sits across EXL3 dense, routed/shared MoE, and Hyper-Connections.
+   - On 32K prefill (`7,666.64 tok/s`, `+14.24%` vs live Wave 8), top remaining buckets in `Q4_PROFILE=2` (`3,562.57 ms` ungraphed) are `moe_gu+moe_down` (`1,249.94 ms`, `35.1%`), `exl3_prefill+exl3_dense+moe_sh` (`1,034.61 ms`, `29.0%`), `hc_down+hc_up` (`696.91 ms`, `19.6%`), and `gdn+attn_prefill+qsa` (`397.94 ms`, `11.2%`) for pushing beyond `8,000+ tok/s`.
 
 ---
 
