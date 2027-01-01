@@ -325,8 +325,8 @@ pub fn Dflash2Drafter.absorb_pending_taps(
     let from_prefill = engine.tap_pending_from_prefill[si]
     let base_row_off = engine.tap_pending_row_off[si]
 
-    // Reset ring on fresh prompt / slot reuse
-    if base_pos == 0u32 || base_pos < drafter.ring_end[rsi] {
+    // Restart the ring on a fresh prompt, or when skipped positions would leave a hole in it
+    if base_pos == 0u32 || base_pos != drafter.ring_end[rsi] {
         drafter.ring_begin[rsi] = base_pos
         drafter.ring_end[rsi] = base_pos
     }
@@ -1029,7 +1029,7 @@ pub fn Dflash2Drafter.absorb_pending_taps_batch(
             let rsi = (slot % drafter.ring_slots).to_u64()
             let base_pos = engine.tap_pending_pos[si]
             let roff = engine.tap_pending_row_off[si]
-            if base_pos == 0u32 || base_pos < drafter.ring_end[rsi] {
+            if base_pos == 0u32 || base_pos != drafter.ring_end[rsi] {
                 drafter.ring_begin[rsi] = base_pos
                 drafter.ring_end[rsi] = base_pos
             }
@@ -1123,7 +1123,7 @@ pub fn Dflash2Drafter.absorb_pending_taps_batch(
         if cnt == 0u32 || engine.tap_pending_from_prefill[si] { continue }
         let base_pos = engine.tap_pending_pos[si]
         let row_off = engine.tap_pending_row_off[si]
-        if base_pos == 0u32 || base_pos < drafter.ring_end[rsi] {
+        if base_pos == 0u32 || base_pos != drafter.ring_end[rsi] {
             drafter.ring_begin[rsi] = base_pos
             drafter.ring_end[rsi] = base_pos
         }

@@ -1,6 +1,6 @@
 /// Continuous-batch speculative scheduler (up to 32 concurrent slots) with:
 /// - Chunked prefill (8192 solo / 1536 interleaved so incoming prefills never starve decode)
-/// - Prefix KV cache matching across requests
+/// - Prompt prefix reuse across requests (`TargetModel.begin_prompt`)
 /// - Option B (Copy-first bypass + DFlash2 + copy-graft tail + VL3 narrowing + MTP + Plain)
 /// - Dynamic marginal-dE/dT water-filling batch widths up to `max_batch_rows`
 /// - ReplaySSM deferred GDN commit/rollback via `TargetModel` service
@@ -88,57 +88,6 @@ priv fn RequestSlot.empty(slot_id: u32, lw: LiveWindow, draft_ms: f64) -> Reques
     }
 }
 
-pub struct PrefixEntry {
-    pub tokens: Vec<u32>,
-}
-
-/// Simple longest-prefix KV cache tracker (stores recently prefilled prompt prefixes).
-pub struct PrefixCache {
-    pub entries: Vec<PrefixEntry>,
-    pub max_entries: u64,
-}
-
-pub fn PrefixCache.new(max_entries: u64) -> PrefixCache {
-    PrefixCache {
-        entries: [],
-        max_entries,
-    }
-}
-
-/// Returns longest shared prefix length (at least 1 token left to prefill so anchor logits are produced).
-pub fn PrefixCache.match_len(pc: PrefixCache, prompt: [u32]) -> u64 {
-    if prompt.len() <= 1u64 { return 0u64 }
-    let best: u64 = 0u64
-    let max_hit: u64 = prompt.len() - 1u64
-    for e in 0u64..pc.entries.len() {
-        let cached: [u32] = pc.entries[e].tokens.view_of()
-        let limit: u64 = if cached.len() < max_hit { cached.len() } else { max_hit }
-        let matched: u64 = loop (k: u64 = 0u64) {
-            if k >= limit || cached[k] != prompt[k] { break k }
-            continue(k + 1u64)
-        }
-        if matched > best { best = matched }
-    }
-    best
-}
-
-pub fn PrefixCache.insert(mut pc: PrefixCache, prompt: [u32]) {
-    if prompt.len() < 8u64 { return }
-    let copy: Vec<u32> = Vec.with_capacity<u32>(prompt.len())
-    for i in 0u64..prompt.len() {
-        copy.push(prompt[i])
-    }
-    if pc.entries.len() >= pc.max_entries && pc.max_entries > 0u64 {
-        // Evict oldest entry (slot 0)
-        let n: u64 = pc.entries.len()
-        for i in 0u64..(n - 1u64) {
-            pc.entries[i] = pc.entries[i + 1u64].clone()
-        }
-        let _ = pc.entries.pop() ?? PrefixEntry { tokens: [] }
-    }
-    pc.entries.push(PrefixEntry { tokens: move copy })
-}
-
 @derive(Copy, std.Eq, std.Show)
 pub struct SchedulerConfig {
     pub max_slots: u64 = MAX_SLOTS,
@@ -167,7 +116,6 @@ pub struct Scheduler {
     pub config: SchedulerConfig,
     pub live_window: LiveWindow,
     pub draft_ms: f64,
-    pub prefix_cache: PrefixCache,
     pub slots: Vec<RequestSlot>,
     pub next_req_id: u64,
     pub global_stats: Stats,
@@ -189,7 +137,6 @@ pub fn Scheduler.new(config: SchedulerConfig, draft_precision: DrafterPrecision)
         config,
         live_window: lw,
         draft_ms,
-        prefix_cache: PrefixCache.new(32u64),
         slots,
         next_req_id: 1u64,
         global_stats: Stats {},
@@ -211,6 +158,46 @@ pub fn Scheduler.active_count(sched: Scheduler) -> u64 {
     c
 }
 
+/// Upper estimate of the KV positions live slots occupy, with room for one more round each.
+pub fn Scheduler.live_tokens(sched: Scheduler) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..sched.slots.len() {
+        if sched.slots[i].state is .Queued | .Prefilling | .Decoding {
+            n += sched.slots[i].full_history.len() + 2u64 * MAX_DRAFTS_PER_SLOT
+        }
+    }
+    n
+}
+
+/// The live slot whose request arrived last.
+pub fn Scheduler.newest_slot(sched: Scheduler) -> Option<u32> {
+    let best: Option<u32> = .None
+    let best_req: u64 = 0u64
+    for i in 0u64..sched.slots.len() {
+        if sched.slots[i].state is .Queued | .Prefilling | .Decoding {
+            if sched.slots[i].req_id > best_req {
+                best_req = sched.slots[i].req_id
+                best = .Some(i.to_u32())
+            }
+        }
+    }
+    best
+}
+
+/// Ends a live slot where it stands, as if it had reached `max_tokens`.
+pub fn Scheduler.finish_early(mut sched: Scheduler, slot_id: u32) -> () {
+    sched.slots[slot_id.to_u64()].state = .Finished
+    sched.slots[slot_id.to_u64()].finish_reason = .Length
+}
+
+/// Some slot has finished but hasn't been reclaimed yet.
+pub fn Scheduler.has_finished(sched: Scheduler) -> bool {
+    for i in 0u64..sched.slots.len() {
+        if sched.slots[i].state == .Finished { return true }
+    }
+    false
+}
+
 /// Enqueues a new request into the first free slot and returns `(slot_id, req_id)`.
 pub fn Scheduler.enqueue(
     mut sched: Scheduler,
@@ -229,20 +216,20 @@ pub fn Scheduler.enqueue(
 
     let req_id: u64 = sched.next_req_id
     sched.next_req_id += 1u64
-    let hit: u64 = sched.prefix_cache.match_len(prompt_tokens)
+    let room: u64 = if params.max_tokens < 4096u64 { params.max_tokens } else { 4096u64 }
     sched.slots[free_idx].req_id = req_id
     sched.slots[free_idx].state = .Queued
     sched.slots[free_idx].finish_reason = .None
     sched.slots[free_idx].params = params
     sched.slots[free_idx].prompt_tokens = Vec.with_capacity<u32>(prompt_tokens.len())
-    sched.slots[free_idx].full_history = Vec.with_capacity<u32>(prompt_tokens.len() + params.max_tokens)
+    sched.slots[free_idx].full_history = Vec.with_capacity<u32>(prompt_tokens.len() + room)
     for i in 0u64..prompt_tokens.len() {
         let t: u32 = prompt_tokens[i]
         sched.slots[free_idx].prompt_tokens.push(t)
         sched.slots[free_idx].full_history.push(t)
     }
     sched.slots[free_idx].prefill_pos = 0u64
-    sched.slots[free_idx].generated = Vec.with_capacity<u32>(params.max_tokens)
+    sched.slots[free_idx].generated = Vec.with_capacity<u32>(room)
     sched.slots[free_idx].anchor_token = 0u32
     sched.slots[free_idx].has_anchor = false
     sched.slots[free_idx].gdn_committed_len = 0u64
@@ -254,8 +241,7 @@ pub fn Scheduler.enqueue(
         sched.live_window.verify_ms(2u32),
     )
     sched.slots[free_idx].vl3 = Vl3Calibrator.new()
-    sched.slots[free_idx].stats = Stats { prefix_cache_hits: hit }
-    sched.global_stats.prefix_cache_hits += hit
+    sched.slots[free_idx].stats = Stats {}
     (free_idx.to_u32(), req_id)
 }
 
@@ -323,6 +309,52 @@ priv fn prompts_equal(a: [u32], b: [u32]) -> bool {
     true
 }
 
+/// Records the first reply token once a slot's whole prompt is in place. Returns tokens emitted (0 or 1).
+priv fn Scheduler.finish_prefill(mut sched: Scheduler, sidx: u64, next_tok: u32) -> u32 {
+    if sched.slots[sidx].params.max_tokens == 0u64 {
+        sched.slots[sidx].state = .Finished
+        sched.slots[sidx].finish_reason = .Length
+        return 0u32
+    }
+    sched.slots[sidx].generated.push(next_tok)
+    sched.slots[sidx].full_history.push(next_tok)
+    let new_end: u64 = sched.slots[sidx].full_history.len() - 1u64
+    let hist_view: [u32] = sched.slots[sidx].full_history.view_of()
+    sched.slots[sidx].copy_index.ingest_at(hist_view, new_end)
+    sched.slots[sidx].anchor_token = next_tok
+    sched.slots[sidx].has_anchor = true
+    sched.slots[sidx].stats.emitted_tokens += 1u64
+    sched.global_stats.emitted_tokens += 1u64
+    if is_stop_token(sched.config, sched.slots[sidx].params, next_tok) {
+        sched.slots[sidx].state = .Finished
+        sched.slots[sidx].finish_reason = .Stop
+    } else if sched.slots[sidx].generated.len() >= sched.slots[sidx].params.max_tokens {
+        sched.slots[sidx].state = .Finished
+        sched.slots[sidx].finish_reason = .Length
+    } else {
+        sched.slots[sidx].state = .Decoding
+    }
+    1u32
+}
+
+/// Loads any cached prefix of a fresh slot's prompt and advances `prefill_pos` past it.
+/// Returns the first reply token when the whole prompt was cached.
+priv fn Scheduler.begin_slot(mut sched: Scheduler, sidx: u64) -> Option<u32> needs { TargetModel } fails { Error } {
+    let hit: PromptHit = TargetModel.begin_prompt(
+        sched.slots[sidx].slot_id,
+        sched.slots[sidx].prompt_tokens.view_of(),
+        sched.slots[sidx].params,
+    )?
+    let total: u64 = sched.slots[sidx].prompt_tokens.len()
+    if hit.cached_tokens > total || (hit.cached_tokens == total && hit.first_token.is_none()) { fail .BackendFailure }
+    sched.slots[sidx].prefill_pos = hit.cached_tokens
+    sched.slots[sidx].gdn_committed_len = hit.cached_tokens
+    sched.slots[sidx].stats.prefix_cache_hits = hit.cached_tokens
+    sched.global_stats.prefix_cache_hits += hit.cached_tokens
+    if hit.cached_tokens < total { return .None }
+    hit.first_token
+}
+
 /// Advances one scheduler tick:
 /// - Prefills a batch of distinct Queued prompts together (eliminating serial prefill stalls), OR
 /// - Prefills one chunk of a Queued/Prefilling request (using `chunk_interleaved` if decode slots exist), OR
@@ -366,10 +398,20 @@ pub fn Scheduler.step_once(
             let b_cnts: Vec<u32> = Vec.with_capacity<u32>(MAX_SLOTS)
             let b_toks: Vec<u32> = Vec.with_capacity<u32>(batch_cap)
             let tot_toks: u64 = 0u64
+            let cached_emitted: u32 = 0u32
             for qi in 0u64..queued_fresh.len() {
                 let sidx = queued_fresh[qi]
+                if tot_toks + sched.slots[sidx].prompt_tokens.len() > batch_cap { continue }
+                // Prompts with a cached prefix leave the batch: only their new tokens need to run.
+                sched.slots[sidx].state = .Prefilling
+                if sched.begin_slot(sidx)? is .Some(tok) {
+                    sched.slots[sidx].stats.prefill_chunks += 1u64
+                    cached_emitted += sched.finish_prefill(sidx, tok)
+                    continue
+                }
+                if sched.slots[sidx].prefill_pos > 0u64 { continue }
                 let p = sched.slots[sidx].prompt_tokens.view_of()
-                if p.len() > 0u64 && tot_toks + p.len() <= batch_cap {
+                if p.len() > 0u64 {
                     b_indices.push(sidx)
                     b_sids.push(sched.slots[sidx].slot_id)
                     b_offs.push(tot_toks)
@@ -381,9 +423,6 @@ pub fn Scheduler.step_once(
             if b_indices.len() >= 2u64 {
                 let n_b = b_indices.len()
                 let first_toks: [u32; 32] = [0u32; 32]
-                for bi in 0u64..n_b {
-                    sched.slots[b_indices[bi]].state = .Prefilling
-                }
                 TargetModel.prefill_batch_slots(
                     b_sids.view_of(),
                     b_offs.view_of(),
@@ -391,39 +430,15 @@ pub fn Scheduler.step_once(
                     b_toks.view_of(),
                     mut first_toks[0u64..n_b],
                 )?
-                let emitted: u32 = 0u32
+                let emitted: u32 = cached_emitted
                 for bi in 0u64..n_b {
                     let sidx = b_indices[bi]
                     let total = sched.slots[sidx].prompt_tokens.len()
-                    let next_tok = first_toks[bi]
                     sched.slots[sidx].prefill_pos = total
                     sched.slots[sidx].gdn_committed_len = total
                     sched.slots[sidx].stats.prefill_chunks += 1u64
                     sched.global_stats.prefill_chunks += 1u64
-                    if sched.slots[sidx].params.max_tokens == 0u64 {
-                        sched.slots[sidx].state = .Finished
-                        sched.slots[sidx].finish_reason = .Length
-                    } else {
-                        sched.slots[sidx].generated.push(next_tok)
-                        sched.slots[sidx].full_history.push(next_tok)
-                        let new_end: u64 = sched.slots[sidx].full_history.len() - 1u64
-                        let hist_view: [u32] = sched.slots[sidx].full_history.view_of()
-                        sched.slots[sidx].copy_index.ingest_at(hist_view, new_end)
-                        sched.slots[sidx].anchor_token = next_tok
-                        sched.slots[sidx].has_anchor = true
-                        sched.slots[sidx].stats.emitted_tokens += 1u64
-                        sched.global_stats.emitted_tokens += 1u64
-                        emitted += 1u32
-                        if is_stop_token(sched.config, sched.slots[sidx].params, next_tok) {
-                            sched.slots[sidx].state = .Finished
-                            sched.slots[sidx].finish_reason = .Stop
-                        } else if sched.slots[sidx].generated.len() >= sched.slots[sidx].params.max_tokens {
-                            sched.slots[sidx].state = .Finished
-                            sched.slots[sidx].finish_reason = .Length
-                        } else {
-                            sched.slots[sidx].state = .Decoding
-                        }
-                    }
+                    emitted += sched.finish_prefill(sidx, first_toks[bi])
                 }
                 return StepSummary {
                     did_prefill: true,
@@ -435,11 +450,34 @@ pub fn Scheduler.step_once(
         }
     }
 
+    // The batch check above may already have answered a fully cached prompt: pick again.
+    if prefill_idx < sched.slots.len() && (sched.slots[prefill_idx].state is .Decoding | .Finished) {
+        return StepSummary {
+            did_prefill: true,
+            decode_slots: decode_indices.len().to_u32(),
+            total_verify_rows: 0u32,
+            tokens_emitted: 1u32,
+        }
+    }
+
     // 1. Chunked prefill pass (interleaved chunk size when decode slots are waiting;
     //    when solo with no waiting decode slots, pass full remaining prompt to `prefill_range`
     //    so intermediate 8K chunks skip final HC, LM head, tap copies, and host syncs).
     if prefill_idx < sched.slots.len() {
         let slot_id: u32 = sched.slots[prefill_idx].slot_id
+        if sched.slots[prefill_idx].state == .Queued {
+            sched.slots[prefill_idx].state = .Prefilling
+            if sched.begin_slot(prefill_idx)? is .Some(tok) {
+                sched.slots[prefill_idx].stats.prefill_chunks += 1u64
+                let emitted: u32 = sched.finish_prefill(prefill_idx, tok)
+                return StepSummary {
+                    did_prefill: true,
+                    decode_slots: decode_indices.len().to_u32(),
+                    total_verify_rows: 0u32,
+                    tokens_emitted: emitted,
+                }
+            }
+        }
         let pos: u64 = sched.slots[prefill_idx].prefill_pos
         let total: u64 = sched.slots[prefill_idx].prompt_tokens.len()
         let rem: u64 = total - pos
@@ -450,7 +488,6 @@ pub fn Scheduler.step_once(
             rem
         }
         let chunk_slice: [u32] = sched.slots[prefill_idx].prompt_tokens.view_of()[pos..(pos + take)]
-        sched.slots[prefill_idx].state = .Prefilling
         let next_tok: u32 = TargetModel.prefill_chunk(slot_id, chunk_slice, pos)?
         sched.slots[prefill_idx].prefill_pos = pos + take
         sched.slots[prefill_idx].gdn_committed_len = pos + take
@@ -458,33 +495,8 @@ pub fn Scheduler.step_once(
         sched.global_stats.prefill_chunks += 1u64
 
         if sched.slots[prefill_idx].prefill_pos >= total {
-            sched.prefix_cache.insert(sched.slots[prefill_idx].prompt_tokens.view_of())
             // First generated token arrives directly from prefill logits!
-            let emitted: u32 = 0u32
-            if sched.slots[prefill_idx].params.max_tokens == 0u64 {
-                sched.slots[prefill_idx].state = .Finished
-                sched.slots[prefill_idx].finish_reason = .Length
-            } else {
-                sched.slots[prefill_idx].generated.push(next_tok)
-                sched.slots[prefill_idx].full_history.push(next_tok)
-                let new_end: u64 = sched.slots[prefill_idx].full_history.len() - 1u64
-                let hist_view: [u32] = sched.slots[prefill_idx].full_history.view_of()
-                sched.slots[prefill_idx].copy_index.ingest_at(hist_view, new_end)
-                sched.slots[prefill_idx].anchor_token = next_tok
-                sched.slots[prefill_idx].has_anchor = true
-                sched.slots[prefill_idx].stats.emitted_tokens += 1u64
-                sched.global_stats.emitted_tokens += 1u64
-                emitted = 1u32
-                if is_stop_token(sched.config, sched.slots[prefill_idx].params, next_tok) {
-                    sched.slots[prefill_idx].state = .Finished
-                    sched.slots[prefill_idx].finish_reason = .Stop
-                } else if sched.slots[prefill_idx].generated.len() >= sched.slots[prefill_idx].params.max_tokens {
-                    sched.slots[prefill_idx].state = .Finished
-                    sched.slots[prefill_idx].finish_reason = .Length
-                } else {
-                    sched.slots[prefill_idx].state = .Decoding
-                }
-            }
+            let emitted: u32 = sched.finish_prefill(prefill_idx, next_tok)
             return StepSummary {
                 did_prefill: true,
                 decode_slots: decode_indices.len().to_u32(),

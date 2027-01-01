@@ -11,6 +11,7 @@
 #   HOST=127.0.0.1                          HTTP bind address (default: 127.0.0.1)
 #   PORT=8000                               HTTP listen port (default: 8000)
 #   DRAFTER_BITS=...                        Optional drafter precision override (engine default: 4)
+#   QWEN4_API_KEY=...                       Require this bearer token on /v1 requests (default: none)
 #   STATE_DIR=./.run                        PID, metadata, and log directory (default: ./.run)
 #   STARTUP_TIMEOUT=300                     Seconds to wait for /health readiness
 #   SKIP_FETCH=0                            Set to 1 to skip automatic ./fetch.sh
@@ -70,6 +71,9 @@ Options (start / restart / check):
   --drafter-bits N    Optional drafter quantization bits (0, 4, or 8; engine default: 4)
   --no-drafter        Start without DFlash2 speculative decoding
   --foreground        Run server in the foreground instead of backgrounding
+
+Environment:
+  QWEN4_API_KEY       Require "Authorization: Bearer <key>" on /v1 requests (default: no key)
 
 Examples:
   ./run.sh start

@@ -392,13 +392,6 @@ pub struct Qwen4Engine {
     pub pending_commit_slots: Vec<u32>
     pub pending_commit_row_off: Vec<u32>
     pub pending_commit_acc_len: Vec<u32>
-    pub cache_slot: u32
-    pub cached_prompt_valid: bool
-    pub cached_prompt_tokens: Vec<u32>
-    pub cached_first_tok: u32
-    pub cached_ple_hist: [u32; 2]
-    pub cached_tap_pos: u32
-    pub cached_tap_count: u32
     pub prefill_taps_owner: u32
     pub qsa_k_owner: u32
     pub qsa_k_valid_len: u32
@@ -461,7 +454,7 @@ pub fn Qwen4Engine.load_from_dir(
     let model_config = try { weights.Qwen4Config.load(model_dir)? } catch { e => fail from_weights(move e) }
     let model_weights = try { weights.Qwen4Weights.load_from_dir(model_dir, model_config, stream, load_options)? } catch { e => fail from_weights(move e) }
     let kv_pool = PagedKvPool.alloc(model_config, engine_config.kv_tier)?
-    let gdn_pool = GdnStatePool.alloc(model_config, engine_config.kv_tier.max_slots + 1u32)?
+    let gdn_pool = GdnStatePool.alloc(model_config, engine_config.kv_tier.max_slots, engine_config.kv_tier.snapshot_slots)?
     let arena = ScratchArena.alloc(model_config, engine_config)?
     try { cuda_ffi.Cuda.memset_async(arena.counters, 0u8, 65536u64, stream)? } catch { e => fail from_cuda(move e) }
     try { cuda_ffi.Cuda.memset_async(arena.moe_scratch.offset(arena.moe_scratch_bytes - 8192u64), 0u8, 8192u64, stream)? } catch { e => fail from_cuda(move e) }
@@ -519,13 +512,6 @@ pub fn Qwen4Engine.load_from_dir(
         pending_commit_slots: Vec.with_capacity<u32>(64u64),
         pending_commit_row_off: Vec.with_capacity<u32>(64u64),
         pending_commit_acc_len: Vec.with_capacity<u32>(64u64),
-        cache_slot: ms,
-        cached_prompt_valid: false,
-        cached_prompt_tokens: [],
-        cached_first_tok: 0u32,
-        cached_ple_hist: [model_config.eos_token_id, model_config.eos_token_id],
-        cached_tap_pos: 0u32,
-        cached_tap_count: 0u32,
         prefill_taps_owner: 0u32,
         qsa_k_owner: 999999u32,
         qsa_k_valid_len: 0u32,
@@ -539,7 +525,7 @@ pub fn Qwen4Engine.load_synthetic(model_config: weights.Qwen4Config, engine_conf
     let stream = try { cuda_ffi.Cuda.stream_create()? } catch { e => fail from_cuda(move e) }
     let model_weights = try { weights.Qwen4Weights.alloc_synthetic(model_config)? } catch { e => fail from_weights(move e) }
     let kv_pool = PagedKvPool.alloc(model_config, engine_config.kv_tier)?
-    let gdn_pool = GdnStatePool.alloc(model_config, engine_config.kv_tier.max_slots + 1u32)?
+    let gdn_pool = GdnStatePool.alloc(model_config, engine_config.kv_tier.max_slots, engine_config.kv_tier.snapshot_slots)?
     let arena = ScratchArena.alloc(model_config, engine_config)?
     let ple_host_cap = engine_config.max_decode_rows.to_u64() * model_config.ple_embed_dim.to_u64() * 2u64
     let batch_i32_cap = engine_config.max_decode_rows.to_u64() * 4u64
@@ -583,13 +569,6 @@ pub fn Qwen4Engine.load_synthetic(model_config: weights.Qwen4Config, engine_conf
         pending_commit_slots: Vec.with_capacity<u32>(64u64),
         pending_commit_row_off: Vec.with_capacity<u32>(64u64),
         pending_commit_acc_len: Vec.with_capacity<u32>(64u64),
-        cache_slot: ms,
-        cached_prompt_valid: false,
-        cached_prompt_tokens: [],
-        cached_first_tok: 0u32,
-        cached_ple_hist: [model_config.eos_token_id, model_config.eos_token_id],
-        cached_tap_pos: 0u32,
-        cached_tap_count: 0u32,
         prefill_taps_owner: 0u32,
         qsa_k_owner: 999999u32,
         qsa_k_valid_len: 0u32,
@@ -1253,48 +1232,31 @@ priv fn Qwen4Engine.prefill_chunk_opt(
 /// Cold 8K / 32K / 131K multi-chunk prefill: sub-chunks arbitrary `tokens` into `<= max_prefill_chunk`
 /// slices starting at `kv_offset` (resetting slot state when `kv_offset == 0`) and returns the
 /// target model's predicted token ID after the last prompt token.
-/// Includes a bit-exact GPU Prompt Snapshot Cache (KV pages + 30-layer GDN + PLE state) so
-/// identical prompts (`copies.x4/x16`, `sparkdash.c32.*`) clone in <0.3 ms without recomputing prefill.
+/// `PromptCache.prefill` adds reuse of saved prompt states on top of this.
 pub fn Qwen4Engine.prefill_range(mut engine: Qwen4Engine, slot: u32, tokens: [u32], kv_offset: u64) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
+    engine.prefill_segment(slot, tokens, kv_offset, kv_offset + tokens.len())?
+}
+
+/// `prefill_range` for one piece of a longer prompt. `prompt_len` (the whole prompt's length)
+/// decides sparse attention, so every piece of a long prompt keeps the index the next one needs.
+pub fn Qwen4Engine.prefill_segment(
+    mut engine: Qwen4Engine,
+    slot: u32,
+    tokens: [u32],
+    kv_offset: u64,
+    prompt_len: u64,
+) -> u32 needs { cuda_ffi.Cuda } fails { Error } {
     if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
     if tokens.is_empty() { fail Error.InvalidArgument { msg: "empty prefill range" } }
     engine.flush_pending_gdn_commits()?
     if kv_offset == 0u64 {
-        // Exact GPU prompt snapshot cache lookup
-        let cache_hit: bool = if engine.cached_prompt_valid && tokens.len() == engine.cached_prompt_tokens.len() {
-            for i in 0u64..tokens.len() {
-                if tokens[i] != engine.cached_prompt_tokens[i] {
-                    break false
-                }
-            } else {
-                true
-            }
-        } else {
-            false
-        }
-        if cache_hit {
-            let si = slot.to_u64()
-            engine.kv_pool.clone_slot(engine.cache_slot, slot, engine.stream)?
-            engine.gdn_pool.clone_slot(engine.cache_slot, slot, engine.stream)?
-            engine.ple_id_hist[si] = engine.cached_ple_hist
-            engine.ple_id_hist_snap[si] = engine.cached_ple_hist
-            engine.last_verify_m[si] = 0u32
-            engine.last_verify_base_pos[si] = 0u32
-            engine.last_verify_row_off[si] = 0u32
-            engine.tap_pending_pos[si] = engine.cached_tap_pos
-            engine.tap_pending_count[si] = engine.cached_tap_count
-            engine.tap_pending_from_prefill[si] = true
-            engine.tap_pending_row_off[si] = 0u32
-            return engine.cached_first_tok
-        }
         engine.reset_slot(slot)?
     } else {
         engine.kv_pool.slot_seq_lens[slot.to_u64()] = kv_offset.to_u32()
     }
     let chunk_cap: u64 = engine.config.max_prefill_chunk.to_u64()
-    let total_end_pos: u64 = kv_offset + tokens.len()
-    let enable_qsa: bool = total_end_pos > engine.model_config.indexer_budget.to_u64()
-        && total_end_pos <= engine.arena.qsa_k_pool_max_tokens.to_u64()
+    let enable_qsa: bool = prompt_len > engine.model_config.indexer_budget.to_u64()
+        && prompt_len <= engine.arena.qsa_k_pool_max_tokens.to_u64()
     let last_tok: u32 = 0u32
     let off: u64 = 0u64
     while off < tokens.len() {
@@ -1304,28 +1266,69 @@ pub fn Qwen4Engine.prefill_range(mut engine: Qwen4Engine, slot: u32, tokens: [u3
         last_tok = engine.prefill_chunk_opt(slot, tokens[off..(off + step)], is_last, is_last, enable_qsa, false)?
         off += step
     }
-    // Save exact post-prefill GPU snapshot for prompts <= 2048 tokens (safe on OutOfPages: skip caching).
-    if kv_offset == 0u64 && tokens.len() <= 2048u64 {
-        let clone_ok: bool = try {
-            engine.kv_pool.clone_slot(slot, engine.cache_slot, engine.stream)?
-            engine.gdn_pool.clone_slot(slot, engine.cache_slot, engine.stream)?
-            true
-        } catch {
-            Error.OutOfPages | Error.InvalidSlot { .. } | Error.InvalidArgument { .. } | Error.Cuda { .. } | Error.Weights { .. } | Error.Io { .. } => false,
-        }
-        if clone_ok {
-            let si = slot.to_u64()
-            let saved: Vec<u32> = Vec.with_capacity<u32>(tokens.len())
-            for i in 0u64..tokens.len() { saved.push(tokens[i]) }
-            engine.cached_prompt_tokens = move saved
-            engine.cached_first_tok = last_tok
-            engine.cached_ple_hist = engine.ple_id_hist[si]
-            engine.cached_tap_pos = engine.tap_pending_pos[si]
-            engine.cached_tap_count = engine.tap_pending_count[si]
-            engine.cached_prompt_valid = true
-        }
-    }
     last_tok
+}
+
+/// Releases `slot`'s KV pages ahead of `copy_slot_state`, which replaces the rest of its state.
+pub fn Qwen4Engine.reset_slot_pages(mut engine: Qwen4Engine, slot: u32) -> () fails { Error } {
+    engine.clear_slot_tracking(slot)
+    engine.kv_pool.free_slot(slot)?
+}
+
+/// Copies `src`'s full sequence state into `dst`: KV pages (shared), recurrent state, and the
+/// n-gram history `ple_hist`. Either side may be a saved-prompt slot.
+pub fn Qwen4Engine.copy_slot_state(mut engine: Qwen4Engine, src: u32, dst: u32, ple_hist: [u32; 2]) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    engine.flush_pending_gdn_commits()?
+    engine.kv_pool.clone_slot(src, dst, engine.stream)?
+    engine.gdn_pool.clone_slot(src, dst, engine.stream)?
+    if dst < engine.config.kv_tier.max_slots {
+        engine.clear_slot_tracking(dst)
+        engine.ple_id_hist[dst.to_u64()] = ple_hist
+        engine.ple_id_hist_snap[dst.to_u64()] = ple_hist
+    }
+}
+
+/// Largest `rows` one `compute_row_logits` call accepts.
+pub const MAX_LOGIT_ROWS: u32 = 16u32
+
+/// Computes exact full-vocabulary `f32` logits for `rows` final hidden rows at `hidden`. Overwrites
+/// the head scratch buffer, where they stay readable through `read_row_logits` until the next forward pass.
+pub fn Qwen4Engine.compute_row_logits(mut engine: Qwen4Engine, hidden: cuda_ffi.DevPtr, rows: u32) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    if rows == 0u32 || rows > MAX_LOGIT_ROWS || rows > engine.config.max_decode_rows {
+        fail Error.InvalidArgument { msg: "compute_row_logits row count out of range" }
+    }
+    try {
+        cuda_ffi.Cuda.k_exl3_dense_decode_typed(
+            engine.stream,
+            engine.model_weights.head_screen.exact_head,
+            hidden,
+            engine.arena.head_scratch,
+            cuda_ffi.DevPtr.null(),
+            cuda_ffi.DevPtr.null(),
+            rows,
+            cuda_ffi.DTYPE_F32,
+            engine.decode_flags(),
+        )?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+}
+
+/// Copies row `row` of the last `compute_row_logits` into `out` (`vocab_size` little-endian `f32`s).
+pub fn Qwen4Engine.read_row_logits(mut engine: Qwen4Engine, row: u32, mut out: [u8]) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    let bytes = engine.model_config.vocab_size.to_u64() * 4u64
+    if out.len() != bytes || row >= MAX_LOGIT_ROWS { fail Error.InvalidArgument { msg: "read_row_logits buffer or row" } }
+    try {
+        cuda_ffi.Cuda.memcpy_dtoh_async(mut out, engine.arena.head_scratch.offset(row.to_u64() * bytes), engine.stream)?
+        cuda_ffi.Cuda.stream_sync(engine.stream)?
+    } catch {
+        e => fail from_cuda(move e)
+    }
+}
+
+/// Final hidden state of row `row` of the last forward pass.
+pub fn Qwen4Engine.hidden_row_ptr(engine: Qwen4Engine, row: u64) -> cuda_ffi.DevPtr {
+    engine.arena.x_buf.offset(row * engine.model_config.hidden_size.to_u64() * 2u64)
 }
 
 /// Batched multi-slot distinct prompt prefill (`N = 2..32` distinct prompts, `sum(T_i) <= min(max_prefill_chunk, dflash_prefill_cap)`).
@@ -1371,7 +1374,6 @@ pub fn Qwen4Engine.prefill_batch_slots(
         }
         return
     }
-    engine.cached_prompt_valid = false
 
     let s = engine.stream
     let flags = cuda_ffi.FLAG_EVICT_FIRST | cuda_ffi.FLAG_CAUSAL
@@ -1783,14 +1785,10 @@ pub fn Qwen4Engine.flush_pending_gdn_commits(mut engine: Qwen4Engine) -> () need
     }
 }
 
-/// Resets `slot`'s KV sequence cursor, PLE token history, and clears its 30-layer GDN + PLE conv state.
-pub fn Qwen4Engine.reset_slot(mut engine: Qwen4Engine, slot: u32) -> () needs { cuda_ffi.Cuda } fails { Error } {
-    if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+/// Forgets pending commits, drafter taps, and index state left over from `slot`'s previous sequence.
+priv fn Qwen4Engine.clear_slot_tracking(mut engine: Qwen4Engine, slot: u32) -> () {
     engine.drop_pending_commit(slot)
     let si = slot.to_u64()
-    engine.kv_pool.free_slot(slot)?
-    engine.ple_id_hist[si] = [engine.model_config.eos_token_id, engine.model_config.eos_token_id]
-    engine.ple_id_hist_snap[si] = [engine.model_config.eos_token_id, engine.model_config.eos_token_id]
     engine.last_verify_m[si] = 0u32
     engine.last_verify_base_pos[si] = 0u32
     engine.last_verify_row_off[si] = 0u32
@@ -1801,6 +1799,16 @@ pub fn Qwen4Engine.reset_slot(mut engine: Qwen4Engine, slot: u32) -> () needs { 
     if engine.qsa_k_owner == slot {
         engine.qsa_k_valid_len = 0u32
     }
+}
+
+/// Resets `slot`'s KV sequence cursor, PLE token history, and clears its 30-layer GDN + PLE conv state.
+pub fn Qwen4Engine.reset_slot(mut engine: Qwen4Engine, slot: u32) -> () needs { cuda_ffi.Cuda } fails { Error } {
+    if slot >= engine.config.kv_tier.max_slots { fail Error.InvalidSlot { slot } }
+    let si = slot.to_u64()
+    engine.kv_pool.free_slot(slot)?
+    engine.clear_slot_tracking(slot)
+    engine.ple_id_hist[si] = [engine.model_config.eos_token_id, engine.model_config.eos_token_id]
+    engine.ple_id_hist_snap[si] = [engine.model_config.eos_token_id, engine.model_config.eos_token_id]
     engine.gdn_pool.reset_slot(slot, engine.stream)?
 }
 

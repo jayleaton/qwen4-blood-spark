@@ -1,0 +1,220 @@
+/// Turns generated token IDs into OpenAI message parts as they arrive: reasoning text, answer text
+/// (cut at client `stop` strings), and tool calls. Streaming and non-streaming replies share it, so
+/// both always carry the same message.
+namespace server
+
+pub enum OutEvent {
+    Reasoning { text: str },
+    Content { text: str },
+    ToolCall { index: u64, call: ToolCallOut },
+}
+
+pub struct OutputAssembler {
+    pub content: std.bytes.Bytes,
+    pub reasoning: std.bytes.Bytes,
+    pub calls: Vec<ToolCallOut>,
+    /// A `stop` string was produced: nothing after it is part of the reply.
+    pub stopped: bool,
+    priv splitter: tokenizer.ResponseSplitter,
+    priv tools: Vec<ToolDef>,
+    priv stops: Vec<str>,
+    priv id_seed: u64,
+    priv open_id: u32,
+    priv close_id: u32,
+    priv in_call: bool,
+    priv call_dec: tokenizer.StreamingDecoder,
+    priv call_text: std.bytes.Bytes,
+    /// Answer text not yet released: a possible start of a `stop` string, or (with tools) blank
+    /// text that is dropped if a tool call follows it.
+    priv held: str,
+    priv seen_text: bool,
+}
+
+/// `call_prefix` is the tool-call text already forced into the prompt (`tool_choice` naming a
+/// function or `"required"`); `.None` when the model starts with an ordinary answer.
+pub fn OutputAssembler.new(
+    tok: tokenizer.Tokenizer,
+    starts_in_thinking: bool,
+    tools: Vec<ToolDef>,
+    stops: Vec<str>,
+    call_prefix: Option<str>,
+    id_seed: u64,
+) -> OutputAssembler {
+    let base: u32 = tok.first_special
+    let call_text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    if call_prefix is .Some(p) { call_text.push_str(p) }
+    OutputAssembler {
+        content: std.bytes.Bytes.with_capacity(256u64),
+        reasoning: std.bytes.Bytes.with_capacity(256u64),
+        calls: [],
+        stopped: false,
+        splitter: tokenizer.ResponseSplitter.new(tok, starts_in_thinking),
+        tools: tools.clone(),
+        stops: stops.clone(),
+        id_seed,
+        open_id: base + (tokenizer.TOOL_CALL_OPEN_ID - tokenizer.ENDOFTEXT_ID),
+        close_id: base + (tokenizer.TOOL_CALL_CLOSE_ID - tokenizer.ENDOFTEXT_ID),
+        in_call: call_prefix.is_some(),
+        call_dec: tokenizer.StreamingDecoder.new(),
+        call_text,
+        held: "",
+        seen_text: false,
+    }
+}
+
+/// Length of the longest tail of `text` that could still grow into one of `stops`.
+priv fn partial_stop_len(text: str, stops: [str]) -> u64 {
+    let best: u64 = 0u64
+    let n: u64 = text.len()
+    for i in 0u64..stops.len() {
+        let s: view str = stops[i]
+        let k: u64 = if s.len() > n { n } else { s.len() - 1u64 }
+        while k > best {
+            let same: bool = for j in 0u64..k {
+                if text.byte(n - k + j) != s.byte(j) { break false }
+            } else {
+                true
+            }
+            if same {
+                best = k
+                break
+            }
+            k -= 1u64
+        }
+    }
+    best
+}
+
+priv fn OutputAssembler.emit_content(mut a: OutputAssembler, text: str, mut out: Vec<OutEvent>) {
+    if text.is_empty() { return }
+    a.content.push_str(text)
+    out.push(OutEvent.Content { text: text.clone() })
+}
+
+priv fn OutputAssembler.push_content(mut a: OutputAssembler, text: str, mut out: Vec<OutEvent>) {
+    if text.is_empty() || a.stopped { return }
+    let buf: str = "${a.held}${text}"
+    a.held = ""
+
+    let cut: Option<u64> = .None
+    for i in 0u64..a.stops.len() {
+        if (try buf.find(a.stops[i])).ok() is .Some(at) {
+            if cut is .Some(c) {
+                if at < c { cut = .Some(at) }
+            } else {
+                cut = .Some(at)
+            }
+        }
+    }
+    if cut is .Some(at) {
+        a.stopped = true
+        a.emit_content(buf[0u64..at].clone(), mut out)
+        return
+    }
+
+    if a.tools.len() > 0u64 && !a.seen_text && buf.trim().is_empty() {
+        a.held = move buf
+        return
+    }
+    a.seen_text = true
+    let keep: u64 = partial_stop_len(buf, a.stops.view_of())
+    let ready: u64 = buf.len() - keep
+    a.held = buf[ready..buf.len()].clone()
+    a.emit_content(buf[0u64..ready].clone(), mut out)
+}
+
+priv fn OutputAssembler.push_delta(mut a: OutputAssembler, d: tokenizer.ChannelDelta, mut out: Vec<OutEvent>) {
+    if d.text.is_empty() { return }
+    match d.channel {
+        .Reasoning => {
+            a.reasoning.push_str(d.text)
+            out.push(OutEvent.Reasoning { text: d.text.clone() })
+        }
+        .Content => a.push_content(d.text, mut out),
+        .None => {}
+    }
+}
+
+priv fn call_id(seed: u64, index: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    out.push_str("call_")
+    let h: u64 = spec.splitmix64(seed ^ spec.splitmix64(index + 1u64))
+    for i in 0u64..16u64 {
+        let nib: u8 = ((h >> (60u64 - i * 4u64)) & 15u64).to_u8()
+        out.push_byte(if nib < 10u8 { 48u8 + nib } else { 87u8 + nib })
+    }
+    out.to_str() ?? "call_0"
+}
+
+priv fn OutputAssembler.close_call(mut a: OutputAssembler, mut out: Vec<OutEvent>) {
+    a.call_text.push_str(a.call_dec.flush())
+    let body: str = a.call_text.to_str() ?? ""
+    a.call_text.clear()
+    a.in_call = false
+    a.seen_text = false
+    match parse_tool_call_body(body, a.tools.view_of()) {
+        .Some((name, arguments)) => {
+            let index: u64 = a.calls.len()
+            let call: ToolCallOut = ToolCallOut { id: call_id(a.id_seed, index), name, arguments }
+            a.calls.push(call.clone())
+            out.push(OutEvent.ToolCall { index, call })
+        }
+        // Not a call the client could run: show what the model wrote instead of hiding it.
+        .None => a.push_content("<tool_call>${body}</tool_call>", mut out),
+    }
+}
+
+/// Feeds one generated token.
+pub fn OutputAssembler.push_token(mut a: OutputAssembler, tok: tokenizer.Tokenizer, id: u32, mut out: Vec<OutEvent>) {
+    if a.stopped { return }
+    if a.tools.len() > 0u64 {
+        if a.in_call {
+            if id == a.close_id {
+                a.close_call(mut out)
+            } else {
+                a.call_text.push_str(a.call_dec.push(tok, id, true))
+            }
+            return
+        }
+        if id == a.open_id && !a.splitter.in_thinking {
+            a.push_delta(a.splitter.flush(), mut out)
+            if a.stopped { return }
+            if a.seen_text { a.emit_content(a.held.clone(), mut out) }
+            a.held = ""
+            a.in_call = true
+            return
+        }
+    }
+    a.push_delta(a.splitter.push_token(tok, id), mut out)
+}
+
+/// Releases everything still held once generation has ended.
+pub fn OutputAssembler.finish(mut a: OutputAssembler, mut out: Vec<OutEvent>) {
+    if a.stopped { return }
+    if a.in_call {
+        // The call was cut off (usually by `max_tokens`), so it can't be run: show its text.
+        a.call_text.push_str(a.call_dec.flush())
+        let body: str = a.call_text.to_str() ?? ""
+        a.in_call = false
+        a.seen_text = true
+        a.push_content("<tool_call>${body}", mut out)
+    } else {
+        a.push_delta(a.splitter.flush(), mut out)
+    }
+    if a.stopped { return }
+    let rest: str = a.held.clone()
+    a.held = ""
+    // Blank text after a tool call is only the separator the model writes between calls.
+    if a.calls.len() > 0u64 && !a.seen_text { return }
+    a.emit_content(rest, mut out)
+}
+
+/// OpenAI `finish_reason` for this reply.
+pub fn OutputAssembler.finish_label(a: OutputAssembler, reason: spec.FinishReason) -> str {
+    if a.stopped { return "stop" }
+    match reason {
+        .Length => "length",
+        .Cancelled => "cancelled",
+        .Stop | .None => if a.calls.len() > 0u64 { "tool_calls" } else { "stop" },
+    }
+}

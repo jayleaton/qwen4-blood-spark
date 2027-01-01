@@ -16,6 +16,10 @@ priv fn oracle_next_token(seed: u64, pos: u64, prev_token: u32) -> u32 {
 
 /// Stateless deterministic mock target GPU layer (implements exact ReplaySSM verify semantics).
 priv layer MockTarget(seed: u64): TargetModel {
+    fn begin_prompt(_slot_id: u32, _prompt: [u32], _params: SamplingParams) -> PromptHit fails { Error } {
+        PromptHit {}
+    }
+
     fn prefill_chunk(slot_id: u32, tokens: [u32], kv_offset: u64) -> u32 fails { Error } {
         if slot_id.to_u64() >= MAX_SLOTS || tokens.len() == 0u64 { fail .InvalidArgument }
         let new_pos: u64 = kv_offset + tokens.len()
@@ -303,8 +307,8 @@ test "exact plain vs Option B drafted parity across x1, x4, and copy-heavy strea
     }
     // Option B must emit all 96 tokens in strictly fewer verify rounds than plain (94 rounds)
     assert draft_rounds < 94u64
-    // Prompt B shares 4-token prefix with prompt A (only hits after A prefills, or 0 if queued simultaneously)
-    assert prefix_hits >= 0u64
+    // This mock caches no prompts
+    assert prefix_hits == 0u64
 }
 
 test "pbt: speculative verify is always bit-identical to plain greedy decode" {
@@ -518,4 +522,46 @@ test "verify: exhaustive model check proves ReplaySSM GDN commit/rollback safety
     })
     assert space.is_exhausted()
     assert space.states_len() > 10u64
+}
+
+/// `MockTarget` whose slots report `cached` prompt tokens as already loaded.
+priv layer CachedTarget(cached: u64): TargetModel {
+    fn begin_prompt(_slot_id: u32, prompt: [u32], _params: SamplingParams) -> PromptHit fails { Error } {
+        if cached >= prompt.len() { return PromptHit { cached_tokens: prompt.len(), first_token: .Some(777u32) } }
+        PromptHit { cached_tokens: cached }
+    }
+    fn prefill_chunk(_slot_id: u32, tokens: [u32], kv_offset: u64) -> u32 fails { Error } {
+        // Only the part after the cached prefix may be computed.
+        if kv_offset < cached { fail .InvalidArgument }
+        (kv_offset + tokens.len()).to_u32()
+    }
+    fn prefill_batch_slots(_s: [u32], _o: [u64], _c: [u32], _t: [u32], mut _out: [u32]) -> () fails { Error } { fail .InvalidArgument }
+    fn verify_batch(_s: [u32], _k: [u64], _r: [u32], _t: [u32], _ro: bool, mut argmax_out: [u32]) -> () fails { Error } {
+        for i in 0u64..argmax_out.len() { argmax_out[i] = 5u32 }
+    }
+    fn commit_gdn(_slot_id: u32, _n: u32) -> () fails { Error } {}
+    fn rollback_gdn(_slot_id: u32) -> () fails { Error } {}
+    fn free_slot(_slot_id: u32) -> () {}
+}
+
+test "scheduler skips cached prompt tokens, including whole prompts and batched arrivals" {
+    for whole in [false, true] {
+        provide { CachedTarget(if whole { 99u64 } else { 3u64 }), MockDrafter(1u64, .Q4, 2u64) } {
+            let sched: Scheduler = Scheduler.new(SchedulerConfig {}, .Q4)
+            let params: SamplingParams = SamplingParams { max_tokens: 4u64, ignore_eos: true, draft_enabled: false }
+            let (a, _) = sched.enqueue([1u32, 2u32, 3u32, 4u32, 5u32], params)?
+            let (b, _) = sched.enqueue([1u32, 2u32, 3u32, 9u32, 9u32, 9u32], params)?
+            for _ in 0u64..40u64 {
+                if sched.active_count() == 0u64 { break }
+                let _ = sched.step_once()?
+            }
+            for s in [a, b] {
+                let slot = sched.slots[s.to_u64()]
+                assert slot.state == .Finished && slot.generated.len() == 4u64
+                let n: u64 = slot.prompt_tokens.len()
+                assert slot.generated[0] == (if whole { 777u32 } else { n.to_u32() })
+                assert slot.stats.prefix_cache_hits == (if whole { n } else { 3u64 })
+            }
+        }
+    }
 }

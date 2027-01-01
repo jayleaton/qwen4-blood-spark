@@ -92,6 +92,102 @@ pub fn parse_http_request(raw: [u8]) -> HttpRequest fails { Error } {
     }
 }
 
+/// Case-insensitive header lookup.
+pub fn header_value(req: HttpRequest, name: str) -> Option<str> {
+    for i in 0u64..req.headers.len() {
+        let (k, v): (str, str) = req.headers[i].clone()
+        if ascii_lower_eq(k, name) { return .Some(v) }
+    }
+    .None
+}
+
+/// True when no key is required, or the request carries `Authorization: Bearer <api_key>`.
+pub fn is_authorized(req: HttpRequest, api_key: Option<str>) -> bool {
+    let .Some(want) = api_key.clone() else { return true }
+    let auth: str = header_value(req, "authorization") ?? ""
+    if auth.len() < 7u64 || !ascii_lower_eq(auth[0u64..7u64].clone(), "bearer ") { return false }
+    let got: str = auth[7u64..auth.len()].trim()
+    if got.len() != want.len() { return false }
+    // Compare every byte, so timing doesn't show how much of a guess was right.
+    let diff: u8 = 0u8
+    for i in 0u64..got.len() { diff = diff | (got.byte(i) ^ want.byte(i)) }
+    diff == 0u8
+}
+
+/// Client-facing text for a chat request that couldn't be read.
+pub fn chat_request_error(e: Error) -> str {
+    if e == .UnsupportedContent {
+        "Only text content is supported; image, audio, and video parts are not."
+    } else {
+        "Invalid chat completion request"
+    }
+}
+
+/// Reply tokens this request may use: the client's limit, capped by the room left in the context.
+pub fn resolve_max_tokens(requested: u64, prompt_len: u64, context_len: u64) -> u64 {
+    let room: u64 = if prompt_len < context_len { context_len - prompt_len } else { 0u64 }
+    if requested < room { requested } else { room }
+}
+
+/// A chat request turned into model input.
+pub struct ChatPrompt {
+    pub ids: Vec<u32>,
+    pub starts_in_thinking: bool,
+    /// Tools the model may call this turn (none when `tool_choice` is `"none"`).
+    pub tools: Vec<ToolDef>,
+    /// Tool-call text already written into the prompt for a forced call.
+    pub call_prefix: Option<str>,
+}
+
+pub fn build_chat_prompt(tok: tokenizer.Tokenizer, req: ChatRequest) -> ChatPrompt fails { Error } {
+    let tools: Vec<ToolDef> = if req.tool_choice is .Off { [] } else { req.tools.clone() }
+    let specs: Vec<tokenizer.ToolSpec> = Vec.with_capacity<tokenizer.ToolSpec>(tools.len())
+    for i in 0u64..tools.len() { specs.push(tokenizer.ToolSpec { raw_json: tools[i].spec_json.clone() }) }
+    let call_prefix: Option<str> = match req.tool_choice {
+        // "=" and the start of the name share a token, so the model has to write the "=" itself.
+        .Required => .Some("\n<function"),
+        .Named { name } => .Some("\n<function=${name}>\n"),
+        .Auto | .Off => .None,
+    }
+    try {
+        let ids: Vec<u32> = tokenizer.encode_chat(tok, req.messages.view_of(), specs.view_of(), req.chat_options)?
+        let effort: tokenizer.ReasoningEffort = tokenizer.resolve_effort(req.chat_options)?
+        if call_prefix is .Some(text) {
+            ids.push(tok.first_special + (tokenizer.TOOL_CALL_OPEN_ID - tokenizer.ENDOFTEXT_ID))
+            tok.encode_into(text, false, mut ids)?
+        }
+        ChatPrompt { ids, starts_in_thinking: effort != .Off, tools, call_prefix }
+    } catch {
+        tokenizer.TemplateError.ConflictingThinkingSettings | tokenizer.TemplateError.EmptyToolName => fail .BadRequest,
+        _ => fail .EngineFailure,
+    }
+}
+
+/// Generation settings for a chat request (`max_tokens` already resolved).
+pub fn chat_sampling(req: ChatRequest, prompt: ChatPrompt, max_tokens: u64) -> spec.SamplingParams {
+    let json: spec.JsonMode = if prompt.call_prefix.is_some() {
+        .Off
+    } else {
+        match req.response_format {
+            .Text => .Off,
+            .JsonObject => .Object,
+            .JsonSchema { .. } => .Any,
+        }
+    }
+    spec.SamplingParams {
+        temperature: req.temperature,
+        top_p: req.top_p,
+        top_k: req.top_k,
+        seed: req.seed,
+        max_tokens,
+        ignore_eos: req.ignore_eos,
+        draft_enabled: req.draft,
+        json,
+        starts_in_thinking: prompt.starts_in_thinking,
+        allow_tool_call: prompt.tools.len() > 0u64,
+    }
+}
+
 pub fn content_length_header(req: HttpRequest) -> u64 {
     for i in 0u64..req.headers.len() {
         let (k, v): (str, str) = req.headers[i].clone()
@@ -105,6 +201,7 @@ pub fn content_length_header(req: HttpRequest) -> u64 {
 priv fn reason_phrase(status: u16) -> str {
     if status == 200u16 { return "OK" }
     if status == 400u16 { return "Bad Request" }
+    if status == 401u16 { return "Unauthorized" }
     if status == 404u16 { return "Not Found" }
     if status == 405u16 { return "Method Not Allowed" }
     if status == 503u16 { return "Service Unavailable" }
@@ -173,17 +270,16 @@ pub fn handle_request(req: HttpRequest) -> HttpResponse needs { InferenceEngine 
             return json_response(405u16, format_error_json("POST required", "invalid_request_error"))
         }
         let parsed: ChatRequest = parse_chat_request(req.body) catch {
-            Error.BadRequest | Error.JsonError => return json_response(400u16, format_error_json("Invalid chat completion JSON", "invalid_request_error")),
-            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure => return json_response(400u16, format_error_json("Malformed request", "invalid_request_error")),
+            e => return json_response(400u16, format_error_json(chat_request_error(e), "invalid_request_error")),
         }
         let stream: bool = parsed.stream
         let ret_ids: bool = parsed.return_token_ids
         let outcome: GenerationOutcome = InferenceEngine.generate_chat(parsed) catch {
             Error.BadRequest | Error.JsonError => return json_response(400u16, format_error_json("Invalid chat template options", "invalid_request_error")),
-            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure => return json_response(500u16, format_error_json("Inference engine failure", "server_error")),
+            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure | Error.UnsupportedContent => return json_response(500u16, format_error_json("Inference engine failure", "server_error")),
         }
         if stream {
-            return sse_response(format_chat_sse_stream(outcome, ret_ids))
+            return sse_response(format_sse_reply(outcome, true, ret_ids))
         }
         return json_response(200u16, format_chat_response_json(outcome, ret_ids))
     }
@@ -194,16 +290,16 @@ pub fn handle_request(req: HttpRequest) -> HttpResponse needs { InferenceEngine 
         }
         let parsed: CompletionRequest = parse_completion_request(req.body) catch {
             Error.BadRequest | Error.JsonError => return json_response(400u16, format_error_json("Invalid completion JSON", "invalid_request_error")),
-            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure => return json_response(400u16, format_error_json("Malformed request", "invalid_request_error")),
+            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure | Error.UnsupportedContent => return json_response(400u16, format_error_json("Malformed request", "invalid_request_error")),
         }
         let stream: bool = parsed.stream
         let ret_ids: bool = parsed.return_token_ids
         let outcome: GenerationOutcome = InferenceEngine.generate_completion(parsed) catch {
             Error.BadRequest | Error.JsonError => return json_response(400u16, format_error_json("Invalid completion request", "invalid_request_error")),
-            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure => return json_response(500u16, format_error_json("Inference engine failure", "server_error")),
+            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure | Error.UnsupportedContent => return json_response(500u16, format_error_json("Inference engine failure", "server_error")),
         }
         if stream {
-            return sse_response(format_completion_sse_stream(outcome, ret_ids))
+            return sse_response(format_sse_reply(outcome, false, ret_ids))
         }
         return json_response(200u16, format_completion_response_json(outcome, ret_ids))
     }
@@ -214,11 +310,11 @@ pub fn handle_request(req: HttpRequest) -> HttpResponse needs { InferenceEngine 
         }
         let parsed: TeacherForceRequest = parse_teacher_force_request(req.body) catch {
             Error.BadRequest | Error.JsonError => return json_response(400u16, format_error_json("Invalid teacher_force JSON", "invalid_request_error")),
-            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure => return json_response(400u16, format_error_json("Malformed request", "invalid_request_error")),
+            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure | Error.UnsupportedContent => return json_response(400u16, format_error_json("Malformed request", "invalid_request_error")),
         }
         let rows: Vec<TeacherForceRow> = InferenceEngine.teacher_force(parsed) catch {
             Error.BadRequest | Error.JsonError => return json_response(400u16, format_error_json("Invalid teacher_force input", "invalid_request_error")),
-            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure => return json_response(500u16, format_error_json("Teacher force failed", "server_error")),
+            Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure | Error.UnsupportedContent => return json_response(500u16, format_error_json("Teacher force failed", "server_error")),
         }
         return json_response(200u16, format_teacher_force_json(rows.view_of()))
     }
@@ -226,105 +322,99 @@ pub fn handle_request(req: HttpRequest) -> HttpResponse needs { InferenceEngine 
     json_response(404u16, format_error_json("Route not found", "not_found_error"))
 }
 
-priv fn finish_reason_str(fr: spec.FinishReason) -> str {
-    match fr {
-        .Stop => "stop",
-        .Length => "length",
-        .Cancelled => "cancelled",
-        .None => "stop",
-    }
-}
+/// Context length assumed by the single-request bridge (the live server uses the engine's own).
+pub const BRIDGE_CONTEXT_LEN: u64 = 131072u64
 
-/// Bridges `tokenizer.Tokenizer` + `spec.Scheduler` (backed by `TargetModel` + `DrafterModel`)
-/// to execute a single chat or completion request end-to-end and split `<think>...</think>` output.
-pub fn run_tokens_via_scheduler(
+/// Runs one chat request start to finish on a private scheduler.
+pub fn run_chat_via_scheduler(
     tok: tokenizer.Tokenizer,
-    prompt_ids: [u32],
-    params: spec.SamplingParams,
+    req: ChatRequest,
     model_name: str,
-    starts_in_thinking: bool,
-) -> GenerationOutcome needs { spec.TargetModel, spec.DrafterModel } fails { Error } {
-    run_tokens_via_scheduler_with_config(tok, prompt_ids, params, model_name, starts_in_thinking, spec.SchedulerConfig {})?
-}
-
-/// Same as `run_tokens_via_scheduler` with explicit `spec.SchedulerConfig` and clean
-/// `prefill_ms` vs `decode_ms` timing split per scheduler step.
-pub fn run_tokens_via_scheduler_with_config(
-    tok: tokenizer.Tokenizer,
-    prompt_ids: [u32],
-    params: spec.SamplingParams,
-    model_name: str,
-    starts_in_thinking: bool,
     sched_cfg: spec.SchedulerConfig,
 ) -> GenerationOutcome needs { spec.TargetModel, spec.DrafterModel } fails { Error } {
-    let prec: spec.DrafterPrecision = spec.DrafterModel.precision()
-    let sched: spec.Scheduler = spec.Scheduler.new(sched_cfg, prec)
-    let (slot_id, req_id): (u32, u64) = sched.enqueue(prompt_ids, params) catch {
-        spec.Error.InvalidArgument | spec.Error.SlotOutOfRange | spec.Error.SlotNotActive | spec.Error.BatchFull | spec.Error.BackendFailure | spec.Error.ReplayMismatch => fail .EngineFailure,
-    }
-    let prefill_ns: u64 = 0u64
-    let decode_ns: u64 = 0u64
-    let max_steps: u64 = params.max_tokens + prompt_ids.len() / 512u64 + 32u64
-    loop (steps: u64 = 0u64) {
-        if sched.active_count() == 0u64 || steps >= max_steps { break }
-        let t_step0: u64 = std.perf.now_ns()
-        let summary: spec.StepSummary = sched.step_once() catch {
-            spec.Error.InvalidArgument | spec.Error.SlotOutOfRange | spec.Error.SlotNotActive | spec.Error.BatchFull | spec.Error.BackendFailure | spec.Error.ReplayMismatch => fail .EngineFailure,
-        }
-        let dt_ns: u64 = std.perf.now_ns() - t_step0
-        if summary.did_prefill {
-            prefill_ns += dt_ns
-        } else {
-            decode_ns += dt_ns
-        }
-        continue(steps + 1u64)
-    }
+    let prompt: ChatPrompt = build_chat_prompt(tok, req)?
+    let max_tokens: u64 = resolve_max_tokens(req.max_tokens, prompt.ids.len(), BRIDGE_CONTEXT_LEN)
+    let asm: OutputAssembler = OutputAssembler.new(tok, prompt.starts_in_thinking, prompt.tools, req.stop, prompt.call_prefix, req.seed)
+    run_tokens_via_scheduler(tok, prompt.ids.view_of(), chat_sampling(req, prompt, max_tokens), model_name, move asm, sched_cfg)?
+}
 
-    let sidx: u64 = slot_id.to_u64()
-    let gen_ids: Vec<u32> = sched.slots[sidx].generated.clone()
-    let fr: str = finish_reason_str(sched.slots[sidx].finish_reason)
-    let stats_copy: spec.Stats = spec.Stats {
-        total_rounds: sched.slots[sidx].stats.total_rounds,
-        copy_rounds: sched.slots[sidx].stats.copy_rounds,
-        dflash2_rounds: sched.slots[sidx].stats.dflash2_rounds,
-        mtp_rounds: sched.slots[sidx].stats.mtp_rounds,
-        plain_rounds: sched.slots[sidx].stats.plain_rounds,
-        drafted_tokens: sched.slots[sidx].stats.drafted_tokens,
-        accepted_draft_tokens: sched.slots[sidx].stats.accepted_draft_tokens,
-        emitted_tokens: sched.slots[sidx].stats.emitted_tokens,
-        prefill_chunks: sched.slots[sidx].stats.prefill_chunks,
-        prefix_cache_hits: sched.slots[sidx].stats.prefix_cache_hits,
-    }
+/// Runs one raw completion request start to finish on a private scheduler.
+pub fn run_completion_via_scheduler(
+    tok: tokenizer.Tokenizer,
+    req: CompletionRequest,
+    model_name: str,
+    sched_cfg: spec.SchedulerConfig,
+) -> GenerationOutcome needs { spec.TargetModel, spec.DrafterModel } fails { Error } {
+    let ids: Vec<u32> = tok.encode(req.prompt, true) catch { _ => fail .EngineFailure }
+    let asm: OutputAssembler = OutputAssembler.new(tok, false, [], req.stop, .None, req.seed)
+    let params: spec.SamplingParams = completion_sampling(req, resolve_max_tokens(req.max_tokens, ids.len(), BRIDGE_CONTEXT_LEN))
+    run_tokens_via_scheduler(tok, ids.view_of(), params, model_name, move asm, sched_cfg)?
+}
 
-    let splitter: tokenizer.ResponseSplitter = tokenizer.ResponseSplitter.new(tok, starts_in_thinking)
-    let reason_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
-    let content_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
-    for i in 0u64..gen_ids.len() {
-        let delta: tokenizer.ChannelDelta = splitter.push_token(tok, gen_ids[i])
-        match delta.channel {
-            .Reasoning => reason_buf.push_str(delta.text),
-            .Content => content_buf.push_str(delta.text),
-            .None => {}
-        }
+/// Generation settings for a raw completion request (`max_tokens` already resolved).
+pub fn completion_sampling(req: CompletionRequest, max_tokens: u64) -> spec.SamplingParams {
+    spec.SamplingParams {
+        temperature: req.temperature,
+        top_p: req.top_p,
+        top_k: req.top_k,
+        seed: req.seed,
+        max_tokens,
+        ignore_eos: req.ignore_eos,
+        draft_enabled: req.draft,
     }
-    let tail: tokenizer.ChannelDelta = splitter.flush()
-    match tail.channel {
-        .Reasoning => reason_buf.push_str(tail.text),
-        .Content => content_buf.push_str(tail.text),
-        .None => {}
-    }
+}
 
+/// Builds the finished reply from an assembler that has seen every token and a finished slot.
+pub fn finished_outcome(
+    asm: OutputAssembler,
+    slot: spec.RequestSlot,
+    request_id: str,
+    model_name: str,
+    prefill_ns: u64,
+    decode_ns: u64,
+) -> GenerationOutcome {
     GenerationOutcome {
-        request_id: "cmpl-blood-${req_id}",
+        request_id: request_id.clone(),
         model: model_name.clone(),
-        prompt_tokens: prompt_ids.len(),
-        generated_tokens: gen_ids,
-        content: content_buf.to_str() ?? "",
-        reasoning_content: reason_buf.to_str() ?? "",
-        finish_reason: fr,
+        prompt_tokens: slot.prompt_tokens.len(),
+        generated_tokens: slot.generated.clone(),
+        content: asm.content.to_str() ?? "",
+        reasoning_content: asm.reasoning.to_str() ?? "",
+        tool_calls: asm.calls.clone(),
+        finish_reason: asm.finish_label(slot.finish_reason),
         prefill_ms: prefill_ns.to_f64() / 1_000_000.0,
         decode_ms: decode_ns.to_f64() / 1_000_000.0,
-        draft_enabled: params.draft_enabled,
-        spec_stats: stats_copy,
+        draft_enabled: slot.params.draft_enabled,
+        spec_stats: slot.stats.clone(),
     }
+}
+
+priv fn run_tokens_via_scheduler(
+    tok: tokenizer.Tokenizer,
+    prompt_ids: [u32],
+    params: spec.SamplingParams,
+    model_name: str,
+    move asm: OutputAssembler,
+    sched_cfg: spec.SchedulerConfig,
+) -> GenerationOutcome needs { spec.TargetModel, spec.DrafterModel } fails { Error } {
+    let sched: spec.Scheduler = spec.Scheduler.new(sched_cfg, spec.DrafterModel.precision())
+    let (slot_id, req_id): (u32, u64) = sched.enqueue(prompt_ids, params) catch { _ => fail .EngineFailure }
+    let sidx: u64 = slot_id.to_u64()
+    let prefill_ns: u64 = 0u64
+    let decode_ns: u64 = 0u64
+    let fed: u64 = 0u64
+    let events: Vec<OutEvent> = []
+    loop {
+        if sched.active_count() == 0u64 || asm.stopped { break }
+        let t_step0: u64 = std.perf.now_ns()
+        let summary: spec.StepSummary = sched.step_once() catch { _ => fail .EngineFailure }
+        let dt_ns: u64 = std.perf.now_ns() - t_step0
+        if summary.did_prefill { prefill_ns += dt_ns } else { decode_ns += dt_ns }
+        while fed < sched.slots[sidx].generated.len() {
+            asm.push_token(tok, sched.slots[sidx].generated[fed], mut events)
+            fed += 1u64
+        }
+    }
+    asm.finish(mut events)
+    finished_outcome(asm, sched.slots[sidx], "cmpl-blood-${req_id}", model_name, prefill_ns, decode_ns)
 }

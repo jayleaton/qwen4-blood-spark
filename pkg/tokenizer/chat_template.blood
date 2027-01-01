@@ -78,13 +78,36 @@ pub fn resolve_effort(options: ChatOptions) -> ReasoningEffort fails { TemplateE
     }
 }
 
+priv const TOOLS_INTRO: str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+priv const TOOLS_FORMAT: str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+priv const TOOLS_EXAMPLE: str = "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n"
+
 priv fn push_tools_block(mut out: std.bytes.Bytes, tools: [ToolSpec]) {
-    out.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+    out.push_str("\n\n")
+    out.push_str(TOOLS_INTRO)
     for i in 0u64..tools.len() {
         out.push_str(tools[i].raw_json)
         out.push_byte(10u8)
     }
-    out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>")
+    out.push_str(TOOLS_FORMAT)
+    out.push_str("<tool_call>")
+    out.push_str(TOOLS_EXAMPLE)
+    out.push_str("</tool_call>")
+}
+
+/// Token form of `push_tools_block`. Pieces are encoded separately at the same places as the
+/// checkpoint's reference encoder, because joining them gives different token IDs.
+priv fn encode_tools_block(tok: Tokenizer, tools: [ToolSpec], mut ids: Vec<u32>) -> () fails { Error } {
+    tok.encode_into("\n\n", false, mut ids)?
+    tok.encode_into(TOOLS_INTRO, false, mut ids)?
+    for i in 0u64..tools.len() {
+        tok.encode_into(tools[i].raw_json, false, mut ids)?
+        tok.encode_into("\n", false, mut ids)?
+    }
+    tok.encode_into(TOOLS_FORMAT, false, mut ids)?
+    ids.push(special_slot(tok, TOOL_CALL_OPEN_ID))
+    tok.encode_into(TOOLS_EXAMPLE, false, mut ids)?
+    ids.push(special_slot(tok, TOOL_CALL_CLOSE_ID))
 }
 
 priv fn push_tool_calls_text(mut out: std.bytes.Bytes, calls: [ToolCall]) {
@@ -275,10 +298,8 @@ pub fn encode_chat(
     sys_hdr.push_str("system\nReasoning effort is set to ")
     sys_hdr.push_str(effort.as_str())
     sys_hdr.push_str(".")
-    if tools.len() > 0u64 {
-        push_tools_block(mut sys_hdr, tools)
-    }
     tok.encode_into(sys_hdr.to_str() ?? "", false, mut ids)?
+    if tools.len() > 0u64 { encode_tools_block(tok, tools, mut ids)? }
     ids.push(im_end)
     tok.encode_into("\n", false, mut ids)?
 

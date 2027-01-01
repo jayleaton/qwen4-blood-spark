@@ -1,0 +1,382 @@
+/// OpenAI tool calling for Qwen4's XML-ish call format: tool definitions and past calls in
+/// (`tools[]`, `messages[].tool_calls`), model `<tool_call>` blocks out (`name` + JSON `arguments`).
+///
+/// Prompt text mirrors the checkpoint's reference encoder (`encoding_qwen4.py`): JSON is rendered the
+/// way Python's `json.dumps(..., ensure_ascii=False)` does, and string arguments are inserted verbatim.
+namespace server
+
+/// One callable function offered to the model.
+pub struct ToolDef {
+    pub name: str,
+    /// The full `{"type": "function", "function": {...}}` object, as shown to the model.
+    pub spec_json: str,
+    /// JSON Schema of `function.parameters` (`{}` when the client sent none).
+    pub params_json: str,
+}
+
+/// One parsed model tool call (`arguments` is a JSON object, as OpenAI clients expect).
+pub struct ToolCallOut {
+    pub id: str,
+    pub name: str,
+    pub arguments: str,
+}
+
+priv fn bytes_str(raw: [u8]) -> str fails { Error } {
+    std.bytes.to_str(raw) catch { std.Malformed { .. } => fail .JsonError }
+}
+
+/// Re-renders one JSON value with Python `json.dumps(..., ensure_ascii=False)` spacing and escapes.
+/// Numbers keep the client's own spelling.
+pub fn push_python_json(mut out: std.bytes.Bytes, c: std.json.Cursor) -> () fails { Error } {
+    try {
+        match c.kind()? {
+            .Object => {
+                out.push_byte('{')
+                let it: std.json.Cursor = c
+                let first: bool = true
+                loop {
+                    let .Some(f) = it.next_field()? else { break }
+                    if !first { out.push_str(", ") }
+                    first = false
+                    push_json_str(mut out, f.key_str()?)
+                    out.push_str(": ")
+                    push_python_json(mut out, f.value)?
+                }
+                out.push_byte('}')
+            }
+            .Array => {
+                out.push_byte('[')
+                let it: std.json.Cursor = c
+                let first: bool = true
+                loop {
+                    let .Some(e) = it.next_elem()? else { break }
+                    if !first { out.push_str(", ") }
+                    first = false
+                    push_python_json(mut out, e)?
+                }
+                out.push_byte(']')
+            }
+            .Str => push_json_str(mut out, c.as_str()?),
+            .Null | .Bool | .Number => out.push_bytes(c.raw()?),
+        }
+    } catch {
+        std.json.Bad { .. } => fail .JsonError,
+        _ => ?,
+    }
+}
+
+priv fn python_json(c: std.json.Cursor) -> str fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    push_python_json(mut out, c)?
+    bytes_str(out.view_of())?
+}
+
+/// Parses an OpenAI `tools` array. Accepts `{"type":"function","function":{...}}`,
+/// `{"function":{...}}`, and a bare function schema, like the reference encoder.
+pub fn parse_tools(arr: std.json.Cursor) -> Vec<ToolDef> fails { Error } {
+    let out: Vec<ToolDef> = []
+    try {
+        if arr.kind()? != .Array { fail .BadRequest }
+        let it: std.json.Cursor = arr
+        loop {
+            let .Some(t) = it.next_elem()? else { break }
+            if t.kind()? != .Object { fail .BadRequest }
+            let fn_opt: Option<std.json.Cursor> = t.opt_field("function")?
+            let func: std.json.Cursor = fn_opt ?? t
+            if func.kind()? != .Object { fail .BadRequest }
+            let name: str = func.str_or("name", "")?
+            if name.is_empty() { fail .BadRequest }
+            let whole: bool = fn_opt.is_some() && (t.str_or("type", "")?) == "function"
+            let spec_json: str = if whole {
+                python_json(t)?
+            } else {
+                let fj: str = python_json(func)?
+                "{\"type\": \"function\", \"function\": ${fj}}"
+            }
+            let params_json: str = match func.opt_field("parameters")? {
+                .Some(p) => bytes_str(p.raw()?)?,
+                .None => "{}",
+            }
+            out.push(ToolDef { name, spec_json, params_json })
+        }
+    } catch {
+        std.json.Bad { .. } => fail .JsonError,
+        _ => ?,
+    }
+    out
+}
+
+priv fn push_argument_pairs(obj: std.json.Cursor, mut out: Vec<(str, str)>) -> () fails { Error } {
+    try {
+        let it: std.json.Cursor = obj
+        loop {
+            let .Some(f) = it.next_field()? else { break }
+            let val: str = if f.value.kind()? is .Str { f.value.as_str()? } else { python_json(f.value)? }
+            out.push((f.key_str()?, val))
+        }
+    } catch {
+        std.json.Bad { .. } => fail .JsonError,
+        _ => ?,
+    }
+}
+
+/// Past-call `arguments` -> ordered prompt parameters. OpenAI sends a JSON string; some clients send
+/// the object itself. Text that isn't a JSON object is kept as one unnamed parameter.
+pub fn parse_call_arguments(args_opt: Option<std.json.Cursor>) -> Vec<(str, str)> fails { Error } {
+    let out: Vec<(str, str)> = []
+    let .Some(args) = args_opt else { return out }
+    let kind: std.json.Kind = args.kind() catch { std.json.Bad { .. } => fail .JsonError }
+    if kind is .Object {
+        push_argument_pairs(args, mut out)?
+        return out
+    }
+    if !(kind is .Str) { fail .BadRequest }
+    let text: str = args.as_str() catch { std.json.Bad { .. } => fail .JsonError }
+    if text.trim().is_empty() { return out }
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let inner: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let is_obj: bool = is_valid_json(raw.view_of()) && (((try inner.kind()).ok() ?? .Null) is .Object)
+    if is_obj {
+        push_argument_pairs(inner, mut out)?
+    } else {
+        out.push(("", text))
+    }
+    out
+}
+
+/// Parses `messages[].tool_calls`.
+pub fn parse_history_calls(msg: std.json.Cursor) -> Vec<tokenizer.ToolCall> fails { Error } {
+    let out: Vec<tokenizer.ToolCall> = []
+    try {
+        let .Some(arr) = msg.opt_field("tool_calls")? else { return out }
+        if arr.kind()? != .Array { fail .BadRequest }
+        let it: std.json.Cursor = arr
+        loop {
+            let .Some(tc) = it.next_elem()? else { break }
+            let func: std.json.Cursor = (tc.opt_field("function")?) ?? tc
+            out.push(tokenizer.ToolCall {
+                id: tc.str_or("id", "")?,
+                name: func.str_or("name", "")?,
+                arguments: parse_call_arguments(func.opt_field("arguments")?)?,
+            })
+        }
+    } catch {
+        std.json.Bad { .. } => fail .JsonError,
+        _ => ?,
+    }
+    out
+}
+
+/// True when `raw` is exactly one well-formed JSON value.
+pub fn is_valid_json(raw: [u8]) -> bool {
+    (try std.json.decode_value_bytes(raw, 64u64)).is_ok()
+}
+
+priv enum SchemaType {
+    Unknown,
+    Str,
+    Integer,
+    Number,
+    Bool,
+    Object,
+    Array,
+    Null,
+}
+
+priv fn schema_type_named(s: str) -> SchemaType {
+    if s == "string" { return .Str }
+    if s == "integer" { return .Integer }
+    if s == "number" { return .Number }
+    if s == "boolean" { return .Bool }
+    if s == "object" { return .Object }
+    if s == "array" { return .Array }
+    if s == "null" { return .Null }
+    .Unknown
+}
+
+/// Small JSON Schema type inference: `type`, `anyOf`/`oneOf`, `properties`, `items`, and `enum`.
+priv fn schema_type(schema: std.json.Cursor, depth: u64) -> SchemaType fails { std.json.Bad } {
+    if depth > 8u64 || schema.kind()? != .Object { return .Unknown }
+    if schema.opt_field("type")? is .Some(t) {
+        if t.kind()? is .Str { return schema_type_named(t.as_str()?) }
+        if t.kind()? is .Array {
+            let it: std.json.Cursor = t
+            loop {
+                let .Some(e) = it.next_elem()? else { break }
+                if e.kind()? is .Str {
+                    let st: SchemaType = schema_type_named(e.as_str()?)
+                    if !(st is .Null) { return st }
+                }
+            }
+            return .Null
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if schema.opt_field(key)? is .Some(alts) {
+            if alts.kind()? is .Array {
+                let it: std.json.Cursor = alts
+                loop {
+                    let .Some(e) = it.next_elem()? else { break }
+                    let st: SchemaType = schema_type(e, depth + 1u64)?
+                    if !(st is .Null) && !(st is .Unknown) { return st }
+                }
+            }
+        }
+    }
+    if (schema.opt_field("properties")?).is_some() { return .Object }
+    if (schema.opt_field("items")?).is_some() { return .Array }
+    if schema.opt_field("enum")? is .Some(vals) {
+        if vals.kind()? is .Array {
+            let all_str: bool = true
+            let n: u64 = 0u64
+            let it: std.json.Cursor = vals
+            loop {
+                let .Some(e) = it.next_elem()? else { break }
+                let k: std.json.Kind = e.kind()?
+                if k is .Null { continue }
+                n += 1u64
+                if !(k is .Str) { all_str = false }
+            }
+            if n > 0u64 && all_str { return .Str }
+        }
+    }
+    .Unknown
+}
+
+priv fn param_type(tools: [ToolDef], func: str, key: str) -> SchemaType {
+    for i in 0u64..tools.len() {
+        if tools[i].name != func { continue }
+        let raw: Vec<u8> = std.bytes.of_str(tools[i].params_json)
+        let res = try {
+            let c: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+            match c.opt_field("properties")? {
+                .Some(props) => match props.opt_field(key)? {
+                    .Some(p) => schema_type(p, 0u64)?,
+                    .None => SchemaType.Unknown,
+                },
+                .None => SchemaType.Unknown,
+            }
+        } catch {
+            std.json.Bad { .. } => SchemaType.Unknown,
+        }
+        return res
+    }
+    .Unknown
+}
+
+/// Writes one argument value as JSON: text stays a string unless the schema (or, when the schema
+/// says nothing, the text itself) makes it a number, boolean, null, object, or array.
+priv fn push_argument_value(mut out: std.bytes.Bytes, text: str, ty: SchemaType) {
+    if ty is .Str {
+        push_json_str(mut out, text)
+        return
+    }
+    let trimmed: str = text.trim()
+    let raw: Vec<u8> = std.bytes.of_str(trimmed)
+    let kind_opt: Option<std.json.Kind> = if is_valid_json(raw.view_of()) {
+        (try std.json.Cursor.new(raw.view_of()).kind()).ok()
+    } else {
+        .None
+    }
+    let .Some(kind) = kind_opt else {
+        push_json_str(mut out, text)
+        return
+    }
+    let fits: bool = match ty {
+        .Unknown => true,
+        .Str => false,
+        .Integer | .Number => kind is .Number,
+        .Bool => kind is .Bool,
+        .Object => kind is .Object,
+        .Array => kind is .Array,
+        .Null => kind is .Null,
+    }
+    if !fits {
+        push_json_str(mut out, text)
+        return
+    }
+    if ty is .Integer && (trimmed.contains(".") || trimmed.contains("e") || trimmed.contains("E")) {
+        // `3.0` for an integer parameter means 3; `3.5` isn't an integer, so the text is passed on.
+        let v: f64 = (try std.num.parse_f64(trimmed)).ok() ?? 0.5
+        if v > -9.0e15 && v < 9.0e15 && v.to_i64().to_f64() == v {
+            out.push_i64(v.to_i64())
+        } else {
+            push_json_str(mut out, text)
+        }
+        return
+    }
+    out.push_str(trimmed)
+}
+
+priv fn skip_newline(s: str, at: u64) -> u64 {
+    if at < s.len() && s.byte(at) == 10u8 { return at + 1u64 }
+    if at + 1u64 < s.len() && s.byte(at) == 13u8 && s.byte(at + 1u64) == 10u8 { return at + 2u64 }
+    at
+}
+
+priv fn find_at(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    (try s.find_from(needle, from)).ok()
+}
+
+/// Parses the text between `<tool_call>` and `</tool_call>` into `(name, arguments JSON object)`.
+/// `.None` when the block has no `<function=...>`.
+pub fn parse_tool_call_body(body: str, tools: [ToolDef]) -> Option<(str, str)> {
+    let open: str = "<function="
+    let .Some(f0) = find_at(body, open, 0u64) else { return .None }
+    let name_at: u64 = f0 + open.len()
+    let .Some(name_end) = find_at(body, ">", name_at) else { return .None }
+    let name: str = body[name_at..name_end].trim()
+    if name.is_empty() { return .None }
+
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    let p_open: str = "<parameter="
+    let p_close: str = "</parameter>"
+    let at: u64 = name_end + 1u64
+    loop {
+        let .Some(p0) = find_at(body, p_open, at) else { break }
+        let key_at: u64 = p0 + p_open.len()
+        let .Some(key_end) = find_at(body, ">", key_at) else { break }
+        let key: str = body[key_at..key_end].clone()
+        let val_at: u64 = skip_newline(body, key_end + 1u64)
+        // Values end at a close tag on its own line, so a value may mention `</parameter>` inline.
+        let val_end: u64 = val_at
+        let next_at: u64 = body.len()
+        if val_at > key_end + 1u64 && find_at(body, p_close, val_at) is .Some(c0) && c0 == val_at {
+            next_at = val_at + p_close.len()
+        } else if find_at(body, "\n</parameter>", val_at) is .Some(c1) {
+            val_end = if c1 > val_at && body.byte(c1 - 1u64) == 13u8 { c1 - 1u64 } else { c1 }
+            next_at = c1 + 1u64 + p_close.len()
+        } else if find_at(body, p_close, val_at) is .Some(c2) {
+            val_end = c2
+            next_at = c2 + p_close.len()
+        } else {
+            break
+        }
+        let val: str = body[val_at..val_end].clone()
+        let dup: bool = false
+        for i in 0u64..keys.len() {
+            if keys[i] == key {
+                vals[i] = val.clone()
+                dup = true
+            }
+        }
+        if !dup {
+            keys.push(key)
+            vals.push(val)
+        }
+        at = next_at
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    out.push_byte('{')
+    for i in 0u64..keys.len() {
+        if i > 0u64 { out.push_str(", ") }
+        push_json_str(mut out, keys[i])
+        out.push_str(": ")
+        push_argument_value(mut out, vals[i], param_type(tools, name, keys[i]))
+    }
+    out.push_byte('}')
+    .Some((name, out.to_str() ?? "{}"))
+}

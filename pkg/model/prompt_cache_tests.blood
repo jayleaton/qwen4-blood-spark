@@ -1,0 +1,56 @@
+/// Tests for prompt reuse: exact and partial hits, save points, eviction, and page accounting.
+namespace model
+
+priv fn numbered(n: u32, salt: u32) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity<u32>(n.to_u64())
+    for i in 0u32..n { v.push(65u32 + ((i * 7u32 + salt) % 50u32)) }
+    v
+}
+
+test "prompt cache resumes the longest saved prefix and evicts the oldest" {
+    provide { cuda_ffi.Mock } {
+        let engine = Qwen4Engine.load_synthetic(weights.Qwen4Config.qwen4_35b_a3b(), EngineConfig.compact_test())?
+        let drafter = Dflash2Drafter.load_synthetic(weights.Dflash2Config.qwen4_default(), 4u32)?
+        let cache = PromptCache.alloc(engine, drafter)?
+
+        let p: Vec<u32> = numbered(40u32, 0u32)
+        assert cache.begin(mut engine, mut drafter, 0u32, p.view_of())?.cached_tokens == 0u64
+        let next = cache.prefill(mut engine, mut drafter, 0u32, p.view_of(), 0u64)?
+
+        // The same prompt again is a full hit with the same next token and n-gram history.
+        let full = cache.begin(mut engine, mut drafter, 1u32, p.view_of())?
+        assert full.cached_tokens == 40u64
+        assert full.full_entry is .Some(_)
+        assert cache.entries[full.full_entry ?? 0u64].next_token == next
+        assert engine.kv_pool.slot_seq_lens[1] == 40u32
+        assert engine.ple_id_hist[1][0] == engine.ple_id_hist[0][0] && engine.ple_id_hist[1][1] == engine.ple_id_hist[0][1]
+
+        // A longer conversation runs only its new tokens; a different one starts over.
+        let longer: Vec<u32> = p.clone()
+        for i in 0u32..9u32 { longer.push(70u32 + i) }
+        let part = cache.begin(mut engine, mut drafter, 2u32, longer.view_of())?
+        assert part.cached_tokens == 40u64 && part.full_entry.is_none()
+        let resumed = cache.prefill(mut engine, mut drafter, 2u32, longer.view_of()[40u64..49u64], 40u64)?
+        assert engine.kv_pool.slot_seq_lens[2] == 49u32
+        let other: Vec<u32> = numbered(30u32, 11u32)
+        assert cache.begin(mut engine, mut drafter, 3u32, other.view_of())?.cached_tokens == 0u64
+        assert engine.prefill_range(3u32, longer.view_of(), 0u64)? == resumed
+
+        // Three entries fit. Filling them with others drops the first prompt.
+        for salt in 20u32..23u32 {
+            let q: Vec<u32> = numbered(20u32, salt)
+            let _ = cache.begin(mut engine, mut drafter, 0u32, q.view_of())?
+            let _ = cache.prefill(mut engine, mut drafter, 0u32, q.view_of(), 0u64)?
+        }
+        assert cache.begin(mut engine, mut drafter, 1u32, p.view_of())?.cached_tokens == 0u64
+
+        // With every slot and entry released, no page is lost.
+        for s in 0u32..4u32 { engine.reset_slot(s)? }
+        cache.make_room(mut engine, 64u64, .None)?
+        assert engine.kv_pool.free_pages.len() == 64u64
+
+        PromptCache.free_all(move cache)?
+        Dflash2Drafter.free_all(move drafter)?
+        Qwen4Engine.free_all(move engine)?
+    }
+}
