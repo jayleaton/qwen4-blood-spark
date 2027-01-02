@@ -319,14 +319,17 @@ pub fn Dflash2Drafter.absorb_pending_taps(
 ) -> () needs { cuda_ffi.Cuda } fails { Error } {
     let si = slot.to_u64()
     let rsi = (slot % drafter.ring_slots).to_u64()
-    let count = engine.tap_pending_count[si]
-    if count == 0u32 { return }
-    let base_pos = engine.tap_pending_pos[si]
+    let pending = engine.tap_pending_count[si]
+    if pending == 0u32 { return }
+    // Rows older than the ring would only be overwritten by the later ones.
+    let skip: u32 = if pending > drafter.ring_rows { pending - drafter.ring_rows } else { 0u32 }
+    let count = pending - skip
+    let base_pos = engine.tap_pending_pos[si] + skip
     let from_prefill = engine.tap_pending_from_prefill[si]
-    let base_row_off = engine.tap_pending_row_off[si]
+    let base_row_off = engine.tap_pending_row_off[si] + skip
 
-    // Reset ring on fresh prompt / slot reuse
-    if base_pos == 0u32 || base_pos < drafter.ring_end[rsi] {
+    // Restart the ring on a fresh prompt, or when skipped positions would leave a hole in it
+    if base_pos == 0u32 || base_pos != drafter.ring_end[rsi] {
         drafter.ring_begin[rsi] = base_pos
         drafter.ring_end[rsi] = base_pos
     }
@@ -1029,7 +1032,7 @@ pub fn Dflash2Drafter.absorb_pending_taps_batch(
             let rsi = (slot % drafter.ring_slots).to_u64()
             let base_pos = engine.tap_pending_pos[si]
             let roff = engine.tap_pending_row_off[si]
-            if base_pos == 0u32 || base_pos < drafter.ring_end[rsi] {
+            if base_pos == 0u32 || base_pos != drafter.ring_end[rsi] {
                 drafter.ring_begin[rsi] = base_pos
                 drafter.ring_end[rsi] = base_pos
             }
@@ -1123,7 +1126,7 @@ pub fn Dflash2Drafter.absorb_pending_taps_batch(
         if cnt == 0u32 || engine.tap_pending_from_prefill[si] { continue }
         let base_pos = engine.tap_pending_pos[si]
         let row_off = engine.tap_pending_row_off[si]
-        if base_pos == 0u32 || base_pos < drafter.ring_end[rsi] {
+        if base_pos == 0u32 || base_pos != drafter.ring_end[rsi] {
             drafter.ring_begin[rsi] = base_pos
             drafter.ring_end[rsi] = base_pos
         }

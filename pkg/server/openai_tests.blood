@@ -1,0 +1,174 @@
+/// Tests for tool calling, `stop`, JSON replies, sampling, content parts, and API keys.
+namespace server
+
+priv const TOOLS_JSON: str = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"},\"opts\":{\"type\":\"object\"}}}}}]"
+
+priv fn test_tools() -> Vec<ToolDef> fails { Error } {
+    let raw: Vec<u8> = std.bytes.of_str(TOOLS_JSON)
+    parse_tools(std.json.Cursor.new(raw.view_of()))?
+}
+
+priv fn special_id(tok: tokenizer.Tokenizer, canonical: u32) -> u32 {
+    tok.first_special + (canonical - tokenizer.ENDOFTEXT_ID)
+}
+
+/// Feeds `text` one byte token at a time, with `<tool_call>` tags as their control tokens.
+priv fn feed(mut a: OutputAssembler, tok: tokenizer.Tokenizer, text: str, mut out: Vec<OutEvent>) {
+    let open: str = "<tool_call>"
+    let close: str = "</tool_call>"
+    let i: u64 = 0u64
+    while i < text.len() {
+        let rest: view str = text[i..text.len()]
+        if rest.starts_with(open) {
+            a.push_token(tok, special_id(tok, tokenizer.TOOL_CALL_OPEN_ID), mut out)
+            i += open.len()
+        } else if rest.starts_with(close) {
+            a.push_token(tok, special_id(tok, tokenizer.TOOL_CALL_CLOSE_ID), mut out)
+            i += close.len()
+        } else {
+            a.push_token(tok, text.byte(i).to_u32(), mut out)
+            i += 1u64
+        }
+    }
+}
+
+test "tool calls become typed JSON arguments and never leak into content" {
+    let tok: tokenizer.Tokenizer = make_server_test_tokenizer()?
+    let a: OutputAssembler = OutputAssembler.new(tok, false, test_tools()?, [], .None, 7u64)
+    let ev: Vec<OutEvent> = []
+    feed(mut a, tok, "Checking.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\n12\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=opts>\n{\"x\": [1]}\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_weather>\n<parameter=city>\na \"b\"\nc\n</parameter>\n</function>\n</tool_call>", mut ev)
+    a.finish(mut ev)
+    assert a.calls.len() == 2u64
+    assert a.calls[0].name == "get_weather"
+    let raw: Vec<u8> = std.bytes.of_str(a.calls[0].arguments)
+    let args: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    assert args.field("city")?.as_str()? == "12"
+    assert args.field("days")?.as_u64()? == 3u64
+    assert args.field("opts")?.field("x")?.index(0u64)?.as_u64()? == 1u64
+    let raw1: Vec<u8> = std.bytes.of_str(a.calls[1].arguments)
+    assert std.json.Cursor.new(raw1.view_of()).field("city")?.as_str()? == "a \"b\"\nc"
+    assert a.calls[0].id != a.calls[1].id
+    assert a.content.to_str()?.trim() == "Checking."
+    assert a.finish_label(.Stop) == "tool_calls"
+}
+
+test "a forced call, a cut-off call, and an unparsable call are each reported correctly" {
+    let tok: tokenizer.Tokenizer = make_server_test_tokenizer()?
+    let forced: OutputAssembler = OutputAssembler.new(tok, false, test_tools()?, [], .Some("\n<function"), 1u64)
+    let ev: Vec<OutEvent> = []
+    feed(mut forced, tok, "=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call>", mut ev)
+    forced.finish(mut ev)
+    assert forced.calls.len() == 1u64
+    assert forced.calls[0].arguments.contains("Oslo")
+    assert forced.content.to_str()? == ""
+
+    let cut: OutputAssembler = OutputAssembler.new(tok, false, test_tools()?, [], .None, 1u64)
+    feed(mut cut, tok, "<tool_call>\n<function=get_weather>\n<param", mut ev)
+    cut.finish(mut ev)
+    assert cut.calls.is_empty()
+    assert cut.content.to_str()?.contains("<function=get_weather>")
+    assert cut.finish_label(.Length) == "length"
+
+    let bad: OutputAssembler = OutputAssembler.new(tok, false, test_tools()?, [], .None, 1u64)
+    feed(mut bad, tok, "<tool_call>nonsense</tool_call>", mut ev)
+    bad.finish(mut ev)
+    assert bad.calls.is_empty()
+    assert bad.content.to_str()?.contains("nonsense")
+}
+
+test "stop strings split across tokens end the reply, and near misses are released" {
+    let tok: tokenizer.Tokenizer = make_server_test_tokenizer()?
+    let a: OutputAssembler = OutputAssembler.new(tok, false, [], ["END", "\n\n"], .None, 1u64)
+    let ev: Vec<OutEvent> = []
+    feed(mut a, tok, "an EN route\nENEND tail", mut ev)
+    a.finish(mut ev)
+    assert a.stopped
+    assert a.content.to_str()? == "an EN route\nEN"
+    let streamed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..ev.len() {
+        if ev[i] is .Content { text } { streamed.push_str(text) }
+    }
+    assert streamed.to_str()? == "an EN route\nEN"
+
+    let b: OutputAssembler = OutputAssembler.new(tok, false, [], ["END"], .None, 1u64)
+    feed(mut b, tok, "the E", mut ev)
+    b.finish(mut ev)
+    assert !b.stopped && b.content.to_str()? == "the E"
+}
+
+test "chat requests accept text parts and refuse images; API keys are checked" {
+    let parts: ChatRequest = parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"}]}],\"stop\":\"X\"}")?
+    assert parts.messages[0].content.contains("a") && parts.messages[0].content.contains("b")
+    assert parts.stop.len() == 1u64
+    let img = try parse_chat_request("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"x\"}}]}]}")
+    assert img is .Err(.UnsupportedContent)
+
+    let req: HttpRequest = HttpRequest { method: "GET", path: "/v1/models", headers: [("Authorization", "Bearer s3cret")], body: "" }
+    assert is_authorized(req, .None)
+    assert is_authorized(req, .Some("s3cret"))
+    assert !is_authorized(req, .Some("s3creT"))
+    assert !is_authorized(HttpRequest { method: "GET", path: "/", headers: [], body: "" }, .Some("s3cret"))
+}
+
+/// A row of logits where `peaks[i]` gets `10 - i` and every other token gets -5.
+priv fn row_of(n: u64, peaks: [u32]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 4u64)
+    for i in 0u64..n {
+        let v: f32 = -5.0f32
+        for k in 0u64..peaks.len() {
+            if peaks[k].to_u64() == i { v = (10.0 - k.to_f64()).to_f32() }
+        }
+        out.push_u32_le(v.to_bits())
+    }
+    let bytes: Vec<u8> = []
+    for i in 0u64..out.len() { bytes.push(out.view_of()[i]) }
+    bytes
+}
+
+test "JSON replies stay well formed whatever the model prefers, and may start after thinking" {
+    let tok: tokenizer.Tokenizer = make_server_test_tokenizer()?
+    let n: u64 = tok.first_special.to_u64() + 64u64
+    let end: u32 = special_id(tok, tokenizer.IM_END_ID)
+    let c: TokenChooser = TokenChooser.new(spec.SamplingParams { json: .Object })
+    // The model wants prose, then to stop early; the guide allows neither.
+    assert !c.try_greedy(tok, 'H')
+    let first: u32 = c.choose(tok, row_of(n, ['H', end, '{']).view_of(), 0u64)
+    assert first == '{'
+    assert !c.try_greedy(tok, end)
+    let text: str = "\"a\": [1, true]}"
+    for i in 0u64..text.len() { assert c.try_greedy(tok, text.byte(i).to_u32()) }
+    // The object is complete: only the end is allowed now.
+    assert !c.try_greedy(tok, ' ')
+    assert c.choose(tok, row_of(n, ['x', ' ']).view_of(), 9u64) >= tok.first_special
+    assert c.try_greedy(tok, end)
+
+    // No blanks before the value, and no empty lines inside it.
+    let b: TokenChooser = TokenChooser.new(spec.SamplingParams { json: .Any })
+    assert !b.try_greedy(tok, ' ') && b.try_greedy(tok, '[')
+    assert b.try_greedy(tok, 10u32) && b.try_greedy(tok, ' ') && !b.try_greedy(tok, 10u32)
+    assert b.try_greedy(tok, '1') && b.try_greedy(tok, 10u32) && b.try_greedy(tok, ']')
+
+    let t: TokenChooser = TokenChooser.new(spec.SamplingParams { json: .Object, starts_in_thinking: true })
+    assert t.try_greedy(tok, 'H')
+    assert t.try_greedy(tok, special_id(tok, tokenizer.THINK_CLOSE_ID))
+    assert !t.try_greedy(tok, 'H')
+    assert t.try_greedy(tok, '{')
+}
+
+test "sampling is seeded, respects top_k and top_p, and follows the probabilities" {
+    let row: Vec<u8> = row_of(300u64, [5u32, 9u32, 200u32])
+    let cold: spec.SamplingParams = spec.SamplingParams { temperature: 0.01 }
+    let warm: spec.SamplingParams = spec.SamplingParams { temperature: 1.0, seed: 3u64 }
+    let count: [u64; 2] = [0u64; 2]
+    for i in 0u64..4000u64 {
+        let u: f64 = spec.uniform_unit(3u64, i)
+        assert spec.sample_logits(row.view_of(), cold, u) == 5u32
+        assert spec.sample_logits(row.view_of(), spec.SamplingParams { top_k: 1u32, ..warm }, u) == 5u32
+        assert spec.sample_logits(row.view_of(), spec.SamplingParams { top_p: 0.5, ..warm }, u) == 5u32
+        let two: u32 = spec.sample_logits(row.view_of(), spec.SamplingParams { top_k: 2u32, ..warm }, u)
+        assert two == 5u32 || two == 9u32
+        if two == 5u32 { count[0] += 1u64 } else { count[1] += 1u64 }
+    }
+    // exp(0) : exp(-1) is 73.1% : 26.9%.
+    assert count[0] > 2800u64 && count[0] < 3050u64
+}

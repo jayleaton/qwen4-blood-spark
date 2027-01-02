@@ -28,6 +28,10 @@ priv fn make_server_test_tokenizer() -> tokenizer.Tokenizer fails { tokenizer.Er
 /// Deterministic mock target model that emits:
 /// `"plan"` -> `</think>` -> `"hello"` -> `" world"` -> `<|im_end|>`
 priv layer MockServerTarget(think_close_slot: u32, im_end_slot: u32): spec.TargetModel {
+    fn begin_prompt(_slot_id: u32, _prompt: [u32], _params: spec.SamplingParams) -> spec.PromptHit fails { spec.Error } {
+        spec.PromptHit {}
+    }
+
     fn prefill_chunk(_slot_id: u32, _tokens: [u32], _kv_offset: u64) -> u32 fails { spec.Error } {
         258u32
     }
@@ -140,46 +144,14 @@ priv layer MockSchedulerEngine(tok: tokenizer.Tokenizer): InferenceEngine {
     fn health_ready() -> bool { true }
 
     fn generate_chat(req: ChatRequest) -> GenerationOutcome fails { Error } {
-        let prompt_ids: Vec<u32> = tokenizer.encode_chat(tok, req.messages.view_of(), [], req.chat_options) catch {
-            tokenizer.TemplateError.ConflictingThinkingSettings | tokenizer.TemplateError.EmptyToolName => fail .BadRequest,
-            tokenizer.Error.BadModelLine | tokenizer.Error.BadBase64 | tokenizer.Error.BadRank | tokenizer.Error.MissingByteToken | tokenizer.Error.UnknownPiece | tokenizer.Error.IoFailure => fail .EngineFailure,
-        }
-        let effort: tokenizer.ReasoningEffort = tokenizer.resolve_effort(req.chat_options) catch {
-            tokenizer.TemplateError.ConflictingThinkingSettings | tokenizer.TemplateError.EmptyToolName => fail .BadRequest,
-        }
-        let think_close_slot: u32 = tok.first_special + (tokenizer.THINK_CLOSE_ID - tokenizer.ENDOFTEXT_ID)
-        let im_end_slot: u32 = tok.first_special + (tokenizer.IM_END_ID - tokenizer.ENDOFTEXT_ID)
-        let params: spec.SamplingParams = spec.SamplingParams {
-            temperature: req.temperature,
-            top_p: req.top_p,
-            top_k: req.top_k,
-            seed: req.seed,
-            max_tokens: req.max_tokens,
-            ignore_eos: req.ignore_eos,
-            draft_enabled: req.draft,
-        }
-        provide { MockServerTarget(think_close_slot, im_end_slot), MockServerDrafter(think_close_slot) } {
-            run_tokens_via_scheduler(tok, prompt_ids.view_of(), params, req.model, effort != .Off)?
+        provide { MockServerTarget(tok.first_special + 25u32, tok.first_special + 2u32), MockServerDrafter(tok.first_special + 25u32) } {
+            run_chat_via_scheduler(tok, req, req.model, spec.SchedulerConfig {})?
         }
     }
 
     fn generate_completion(req: CompletionRequest) -> GenerationOutcome fails { Error } {
-        let prompt_ids: Vec<u32> = tok.encode(req.prompt, false) catch {
-            tokenizer.Error.BadModelLine | tokenizer.Error.BadBase64 | tokenizer.Error.BadRank | tokenizer.Error.MissingByteToken | tokenizer.Error.UnknownPiece | tokenizer.Error.IoFailure => fail .EngineFailure,
-        }
-        let think_close_slot: u32 = tok.first_special + (tokenizer.THINK_CLOSE_ID - tokenizer.ENDOFTEXT_ID)
-        let im_end_slot: u32 = tok.first_special + (tokenizer.IM_END_ID - tokenizer.ENDOFTEXT_ID)
-        let params: spec.SamplingParams = spec.SamplingParams {
-            temperature: req.temperature,
-            top_p: req.top_p,
-            top_k: req.top_k,
-            seed: req.seed,
-            max_tokens: req.max_tokens,
-            ignore_eos: req.ignore_eos,
-            draft_enabled: req.draft,
-        }
-        provide { MockServerTarget(think_close_slot, im_end_slot), MockServerDrafter(think_close_slot) } {
-            run_tokens_via_scheduler(tok, prompt_ids.view_of(), params, req.model, false)?
+        provide { MockServerTarget(tok.first_special + 25u32, tok.first_special + 2u32), MockServerDrafter(tok.first_special + 25u32) } {
+            run_completion_via_scheduler(tok, req, req.model, spec.SchedulerConfig {})?
         }
     }
 

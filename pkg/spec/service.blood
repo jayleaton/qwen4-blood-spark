@@ -46,11 +46,35 @@ pub struct SamplingParams {
     pub max_tokens: u64 = 256u64,
     pub ignore_eos: bool = false,
     pub draft_enabled: bool = true,
+    /// Keep the answer well-formed JSON.
+    pub json: JsonMode = .Off,
+    /// The prompt ends inside the thinking part, so `json` applies only after `</think>`.
+    pub starts_in_thinking: bool = false,
+    /// The model may open a tool call instead of answering in JSON.
+    pub allow_tool_call: bool = false,
+}
+
+/// True when the backend must choose tokens itself instead of returning the plain argmax.
+pub fn SamplingParams.needs_logits(p: SamplingParams) -> bool {
+    p.temperature > 0.0 || p.json != .Off
+}
+
+/// What `TargetModel.begin_prompt` found in the prompt cache.
+@derive(Copy, std.Eq, std.Show)
+pub struct PromptHit {
+    /// Leading prompt tokens whose state is already loaded into the slot.
+    pub cached_tokens: u64 = 0u64,
+    /// The first reply token, known only when the whole prompt was cached.
+    pub first_token: Option<u32> = .None,
 }
 
 /// Abstract target model service (implemented by CUDA GPU backend in production or Mock in tests).
 /// Matches CONTRACTS.md ReplaySSM + multi-row verify protocol.
 pub service TargetModel {
+    /// Announces a request before any of its prompt runs: loads the longest cached prefix into
+    /// `slot_id` and sets how the slot picks tokens. Every token later returned for the slot by
+    /// `prefill_chunk`, `prefill_batch_slots`, and `verify_batch` is chosen under `params`.
+    fn begin_prompt(slot_id: u32, prompt: [u32], params: SamplingParams) -> PromptHit fails { Error }
     fn prefill_chunk(slot_id: u32, tokens: [u32], kv_offset: u64) -> u32 fails { Error }
     fn prefill_batch_slots(
         slot_ids: [u32],

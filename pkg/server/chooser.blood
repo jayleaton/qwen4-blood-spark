@@ -1,0 +1,86 @@
+/// Picks each slot's tokens from the model's output: greedy, seeded sampling, and JSON-only replies.
+namespace server
+
+/// Candidates tried in order before scanning the whole vocabulary for one that fits the JSON.
+priv const GUIDE_CANDIDATES: u64 = 512u64
+/// Separates the random number of a JSON re-draw from the first draw at the same position.
+priv const REDRAW_SALT: u64 = 0x5851_F42D_4C95_7F2Du64
+
+pub struct TokenChooser {
+    pub params: spec.SamplingParams,
+    priv guide: spec.JsonGuide,
+    /// The reply is being held to JSON right now.
+    priv guiding: bool,
+    /// JSON applies once thinking ends.
+    priv after_think: bool,
+}
+
+pub fn TokenChooser.new(params: spec.SamplingParams) -> TokenChooser {
+    TokenChooser {
+        params,
+        guide: spec.JsonGuide.new(params.json == .Object),
+        guiding: params.json != .Off && !params.starts_in_thinking,
+        after_think: params.json != .Off && params.starts_in_thinking,
+    }
+}
+
+priv fn special(tok: tokenizer.Tokenizer, canonical: u32) -> u32 {
+    tok.first_special + (canonical - tokenizer.ENDOFTEXT_ID)
+}
+
+/// Accepts `id` if it can come next, and moves the JSON state past it.
+priv fn TokenChooser.accept(mut c: TokenChooser, tok: tokenizer.Tokenizer, id: u32) -> bool {
+    if c.after_think {
+        if id == special(tok, tokenizer.THINK_CLOSE_ID) {
+            c.after_think = false
+            c.guiding = true
+        }
+        return true
+    }
+    if !c.guiding { return true }
+    let done: bool = c.guide.is_done()
+    if id == special(tok, tokenizer.IM_END_ID) || id == tok.first_special { return done }
+    if id == special(tok, tokenizer.TOOL_CALL_OPEN_ID) && c.params.allow_tool_call && c.guide.at_start() {
+        c.guiding = false
+        return true
+    }
+    if id >= tok.first_special { return false }
+    let bytes: [u8] = tok.tokens[id.to_u64()].view_of()
+    if bytes.len() == 0u64 { return false }
+    // A finished value must be followed by the end of the reply, not by more blanks.
+    if done && (bytes[0] == ' ' || bytes[0] == 10u8 || bytes[0] == 13u8 || bytes[0] == 9u8) { return false }
+    c.guide.push_bytes(bytes)
+}
+
+/// Settles the next token without logits when the greedy token `best` is the answer.
+pub fn TokenChooser.try_greedy(mut c: TokenChooser, tok: tokenizer.Tokenizer, best: u32) -> bool {
+    c.params.temperature <= 0.0 && c.accept(tok, best)
+}
+
+/// Chooses the token at `position` from a full row of little-endian `f32` logits.
+pub fn TokenChooser.choose(mut c: TokenChooser, tok: tokenizer.Tokenizer, logits: [u8], position: u64) -> u32 {
+    let first: u32 = spec.sample_logits(logits, c.params, spec.uniform_unit(c.params.seed, position))
+    if c.accept(tok, first) { return first }
+
+    let fits: Vec<spec.Candidate> = []
+    let cands: Vec<spec.Candidate> = spec.top_candidates(logits, GUIDE_CANDIDATES)
+    for i in 0u64..cands.len() {
+        let t: TokenChooser = c.clone()
+        if t.accept(tok, cands[i].id) { fits.push(cands[i]) }
+    }
+    if fits.is_empty() {
+        let all: Vec<spec.Candidate> = spec.top_candidates(logits, logits.len() / 4u64)
+        for i in 0u64..all.len() {
+            let t: TokenChooser = c.clone()
+            if t.accept(tok, all[i].id) {
+                fits.push(all[i])
+                break
+            }
+        }
+    }
+    // Every JSON state has a one-byte continuation, so this only guards a broken vocabulary.
+    if fits.is_empty() { return special(tok, tokenizer.IM_END_ID) }
+    let id: u32 = spec.sample_candidates(fits.view_of(), c.params, spec.uniform_unit(c.params.seed ^ REDRAW_SALT, position))
+    let _ = c.accept(tok, id)
+    id
+}

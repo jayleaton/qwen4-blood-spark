@@ -10,6 +10,27 @@ pub enum Error {
     EngineFailure,
     IoFailure,
     JsonError,
+    UnsupportedContent,
+}
+
+/// `max_tokens` when the client sends none: answer until the model stops or the context is full.
+pub const MAX_TOKENS_UNSET: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// How the client lets the model use `tools`.
+@derive(std.Eq, std.Show)
+pub enum ToolChoice {
+    Auto,
+    Off,
+    Required,
+    Named { name: str },
+}
+
+@derive(std.Eq, std.Show)
+pub enum ResponseFormat {
+    Text,
+    JsonObject,
+    /// The reply is always well-formed JSON; `schema` is shown to the model but not enforced.
+    JsonSchema { schema: str },
 }
 
 pub struct HttpRequest {
@@ -38,6 +59,10 @@ pub struct ChatRequest {
     pub ignore_eos: bool,
     pub draft: bool,
     pub return_token_ids: bool,
+    pub stop: Vec<str>,
+    pub tools: Vec<ToolDef>,
+    pub tool_choice: ToolChoice,
+    pub response_format: ResponseFormat,
     pub chat_options: tokenizer.ChatOptions,
 }
 
@@ -53,6 +78,7 @@ pub struct CompletionRequest {
     pub ignore_eos: bool,
     pub draft: bool,
     pub return_token_ids: bool,
+    pub stop: Vec<str>,
 }
 
 pub struct TeacherForceRequest {
@@ -73,6 +99,7 @@ pub struct GenerationOutcome {
     pub generated_tokens: Vec<u32>,
     pub content: str,
     pub reasoning_content: str,
+    pub tool_calls: Vec<ToolCallOut>,
     pub finish_reason: str,
     pub prefill_ms: f64,
     pub decode_ms: f64,
@@ -163,6 +190,113 @@ priv fn parse_effort_opt(s_opt: Option<str>) -> Option<tokenizer.ReasoningEffort
 // JSON request parsers (via std.json.Cursor)
 // ---------------------------------------------------------------------------
 
+/// Text of a `content`-like field: a string, `null`, or an array of text parts.
+/// Image, audio, and video parts fail with `UnsupportedContent` (this server reads text only).
+priv fn text_field(msg: std.json.Cursor, key: str) -> str fails { Error } {
+    try {
+        let .Some(c) = msg.opt_field(key)? else { return "" }
+        match c.kind()? {
+            .Str => c.as_str()?,
+            .Array => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                let it: std.json.Cursor = c
+                loop {
+                    let .Some(part) = it.next_elem()? else { break }
+                    if part.kind()? is .Str {
+                        out.push_str(part.as_str()?)
+                        continue
+                    }
+                    if !(part.kind()? is .Object) { fail .BadRequest }
+                    let ty: str = part.str_or("type", "text")?
+                    if ty != "text" && ty != "input_text" && ty != "output_text" { fail .UnsupportedContent }
+                    out.push_str(part.str_or("text", "")?)
+                }
+                out.to_str() ?? ""
+            }
+            _ => fail .BadRequest,
+        }
+    } catch {
+        std.json.Bad { .. } => fail .JsonError,
+        _ => ?,
+    }
+}
+
+/// `stop`: absent, `null`, one string, or an array of strings.
+priv fn parse_stop(cur: std.json.Cursor) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    try {
+        let .Some(c) = cur.opt_field("stop")? else { return out }
+        match c.kind()? {
+            .Str => out.push(c.as_str()?),
+            .Array => {
+                let it: std.json.Cursor = c
+                loop {
+                    let .Some(e) = it.next_elem()? else { break }
+                    out.push(e.as_str()?)
+                }
+            }
+            _ => fail .BadRequest,
+        }
+    } catch {
+        std.json.Bad { .. } => fail .JsonError,
+        _ => ?,
+    }
+    let kept: Vec<str> = []
+    for i in 0u64..out.len() {
+        if !out[i].is_empty() { kept.push(out[i].clone()) }
+    }
+    kept
+}
+
+priv fn parse_tool_choice(cur: std.json.Cursor, tools: [ToolDef]) -> ToolChoice fails { Error } {
+    try {
+        let .Some(c) = cur.opt_field("tool_choice")? else { return .Auto }
+        if c.kind()? is .Str {
+            let s: str = c.as_str()?
+            if s == "auto" { return .Auto }
+            if s == "none" { return .Off }
+            if s == "required" {
+                if tools.len() == 0u64 { fail .BadRequest }
+                return .Required
+            }
+            fail .BadRequest
+        }
+        if !(c.kind()? is .Object) { fail .BadRequest }
+        let func: std.json.Cursor = (c.opt_field("function")?) ?? c
+        let name: str = func.str_or("name", "")?
+        for i in 0u64..tools.len() {
+            if tools[i].name == name { return ToolChoice.Named { name } }
+        }
+        fail .BadRequest
+    } catch {
+        std.json.Bad { .. } => fail .JsonError,
+        _ => ?,
+    }
+}
+
+priv fn parse_response_format(cur: std.json.Cursor) -> ResponseFormat fails { Error } {
+    try {
+        let .Some(c) = cur.opt_field("response_format")? else { return .Text }
+        let ty: str = c.str_or("type", "text")?
+        if ty == "text" { return .Text }
+        if ty == "json_object" { return .JsonObject }
+        if ty != "json_schema" { fail .BadRequest }
+        let wrap: std.json.Cursor = (c.opt_field("json_schema")?) ?? c
+        let .Some(schema) = wrap.opt_field("schema")? else { return .JsonObject }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        push_python_json(mut out, schema)?
+        ResponseFormat.JsonSchema { schema: out.to_str() ?? "{}" }
+    } catch {
+        std.json.Bad { .. } => fail .JsonError,
+        _ => ?,
+    }
+}
+
+/// Seed for a request that names none, so repeated sampled requests differ.
+priv fn fresh_seed() -> u64 {
+    spec.splitmix64(std.perf.now_ns())
+}
+
 pub fn parse_chat_request(body: str) -> ChatRequest fails { Error } {
     let raw_vec: Vec<u8> = std.bytes.of_str(body)
     let cur: std.json.Cursor = std.json.Cursor.new(raw_vec.view_of())
@@ -173,11 +307,15 @@ pub fn parse_chat_request(body: str) -> ChatRequest fails { Error } {
     let stream: bool = cur.bool_or("stream", false) catch { std.json.Bad { .. } => fail .JsonError }
     let max_tok_a: Option<u64> = cur.opt_u64("max_tokens") catch { std.json.Bad { .. } => fail .JsonError }
     let max_tok_b: Option<u64> = cur.opt_u64("max_completion_tokens") catch { std.json.Bad { .. } => fail .JsonError }
-    let max_tokens: u64 = max_tok_b ?? (max_tok_a ?? 256u64)
+    let max_tokens: u64 = max_tok_b ?? (max_tok_a ?? MAX_TOKENS_UNSET)
     let temperature: f64 = cur.f64_or("temperature", 0.0) catch { std.json.Bad { .. } => fail .JsonError }
     let top_p: f64 = cur.f64_or("top_p", 1.0) catch { std.json.Bad { .. } => fail .JsonError }
     let top_k: u32 = (cur.u64_or("top_k", 0u64) catch { std.json.Bad { .. } => fail .JsonError }).to_u32()
-    let seed: u64 = cur.u64_or("seed", 0u64) catch { std.json.Bad { .. } => fail .JsonError }
+    let seed_opt: Option<i64> = cur.opt_i64("seed") catch { std.json.Bad { .. } => fail .JsonError }
+    let seed: u64 = match seed_opt {
+        .Some(v) => v.to_u64(),
+        .None => fresh_seed(),
+    }
     let ignore_eos: bool = cur.bool_or("ignore_eos", false) catch { std.json.Bad { .. } => fail .JsonError }
     let draft: bool = cur.bool_or("draft", true) catch { std.json.Bad { .. } => fail .JsonError }
     let return_token_ids: bool = cur.bool_or("return_token_ids", false) catch { std.json.Bad { .. } => fail .JsonError }
@@ -197,28 +335,55 @@ pub fn parse_chat_request(body: str) -> ChatRequest fails { Error } {
     let mk: std.json.Kind = msgs_cur.kind() catch { std.json.Bad { .. } => fail .JsonError }
     if mk != .Array { fail .BadRequest }
     let messages: Vec<tokenizer.ChatMessage> = []
-    loop (idx: u64 = 0u64) {
-        let elem_opt: Option<std.json.Cursor> = try {
-            .Some(msgs_cur.index(idx)?)
-        } catch {
-            std.json.Bad { .. } => .None,
-        }
+    let msgs_it: std.json.Cursor = msgs_cur
+    loop {
+        let elem_opt: Option<std.json.Cursor> = msgs_it.next_elem() catch { std.json.Bad { .. } => fail .JsonError }
         let .Some(mc) = elem_opt else { break }
         let role_s: str = mc.str_or("role", "") catch { std.json.Bad { .. } => fail .JsonError }
         let role: tokenizer.Role = parse_role(role_s)?
-        let content: str = mc.str_or("content", "") catch { std.json.Bad { .. } => fail .JsonError }
-        let reasoning: str = mc.str_or("reasoning_content", "") catch { std.json.Bad { .. } => fail .JsonError }
-        let tool_call_id: str = mc.str_or("tool_call_id", "") catch { std.json.Bad { .. } => fail .JsonError }
+        let reasoning_a: str = text_field(mc, "reasoning_content")?
         messages.push(tokenizer.ChatMessage {
             role,
-            content,
-            reasoning,
-            tool_calls: [],
-            tool_call_id,
+            content: text_field(mc, "content")?,
+            reasoning: if reasoning_a.is_empty() { text_field(mc, "reasoning")? } else { reasoning_a },
+            tool_calls: parse_history_calls(mc)?,
+            tool_call_id: mc.str_or("tool_call_id", "") catch { std.json.Bad { .. } => fail .JsonError },
         })
-        continue(idx + 1u64)
     }
     if messages.len() == 0u64 { fail .BadRequest }
+
+    let tools_opt: Option<std.json.Cursor> = cur.opt_field("tools") catch { std.json.Bad { .. } => fail .JsonError }
+    let tools: Vec<ToolDef> = match tools_opt {
+        .Some(t) => parse_tools(t)?,
+        .None => [],
+    }
+    let tool_choice: ToolChoice = parse_tool_choice(cur, tools.view_of())?
+    let response_format: ResponseFormat = parse_response_format(cur)?
+    let json_rule: str = match response_format {
+        .Text => "",
+        .JsonObject => "Reply with a single JSON object and nothing else.",
+        .JsonSchema { schema } => "Reply with a single JSON value that follows this JSON Schema, and nothing else:\n${schema}",
+    }
+    if !json_rule.is_empty() {
+        messages.push(tokenizer.ChatMessage {
+            role: .System,
+            content: json_rule,
+        })
+        // Keep the instruction with the other system text, ahead of the conversation.
+        let at: u64 = for i in 0u64..messages.len() {
+            if messages[i].role != .System && messages[i].role != .Developer { break i }
+        } else {
+            messages.len() - 1u64
+        }
+        for i in 0u64..(messages.len() - 1u64 - at) {
+            messages.swap(messages.len() - 1u64 - i, messages.len() - 2u64 - i)
+        }
+    }
+    // A forced call starts inside the call itself, so that turn has no thinking part.
+    if tool_choice is .Required | .Named { .. } {
+        enable_thinking = .Some(false)
+        effort = .None
+    }
 
     ChatRequest {
         model,
@@ -232,6 +397,10 @@ pub fn parse_chat_request(body: str) -> ChatRequest fails { Error } {
         ignore_eos,
         draft,
         return_token_ids,
+        stop: parse_stop(cur)?,
+        tools,
+        tool_choice,
+        response_format,
         chat_options: tokenizer.ChatOptions {
             enable_thinking,
             reasoning_effort: effort,
@@ -254,7 +423,11 @@ pub fn parse_completion_request(body: str) -> CompletionRequest fails { Error } 
     let temperature: f64 = cur.f64_or("temperature", 0.0) catch { std.json.Bad { .. } => fail .JsonError }
     let top_p: f64 = cur.f64_or("top_p", 1.0) catch { std.json.Bad { .. } => fail .JsonError }
     let top_k: u32 = (cur.u64_or("top_k", 0u64) catch { std.json.Bad { .. } => fail .JsonError }).to_u32()
-    let seed: u64 = cur.u64_or("seed", 0u64) catch { std.json.Bad { .. } => fail .JsonError }
+    let seed_opt: Option<i64> = cur.opt_i64("seed") catch { std.json.Bad { .. } => fail .JsonError }
+    let seed: u64 = match seed_opt {
+        .Some(v) => v.to_u64(),
+        .None => fresh_seed(),
+    }
     let ignore_eos: bool = cur.bool_or("ignore_eos", false) catch { std.json.Bad { .. } => fail .JsonError }
     let draft: bool = cur.bool_or("draft", true) catch { std.json.Bad { .. } => fail .JsonError }
     let return_token_ids: bool = cur.bool_or("return_token_ids", false) catch { std.json.Bad { .. } => fail .JsonError }
@@ -271,6 +444,7 @@ pub fn parse_completion_request(body: str) -> CompletionRequest fails { Error } 
         ignore_eos,
         draft,
         return_token_ids,
+        stop: parse_stop(cur)?,
     }
 }
 
@@ -284,16 +458,11 @@ pub fn parse_teacher_force_request(body: str) -> TeacherForceRequest fails { Err
     let ak: std.json.Kind = arr_cur.kind() catch { std.json.Bad { .. } => fail .JsonError }
     if ak != .Array { fail .BadRequest }
     let ids: Vec<u32> = []
-    loop (idx: u64 = 0u64) {
-        let elem_opt: Option<std.json.Cursor> = try {
-            .Some(arr_cur.index(idx)?)
-        } catch {
-            std.json.Bad { .. } => .None,
-        }
+    loop {
+        let elem_opt: Option<std.json.Cursor> = arr_cur.next_elem() catch { std.json.Bad { .. } => fail .BadRequest }
         let .Some(ec) = elem_opt else { break }
         let v: u64 = ec.as_u64() catch { std.json.Bad { .. } => fail .BadRequest }
         ids.push(v.to_u32())
-        continue(idx + 1u64)
     }
     if ids.len() == 0u64 { fail .BadRequest }
     TeacherForceRequest { token_ids: ids, top_k }
@@ -312,7 +481,9 @@ priv fn push_telemetry_fields(mut out: std.bytes.Bytes, g: GenerationOutcome) {
     out.push_u64(comp_toks)
     out.push_str(",\"total_tokens\":")
     out.push_u64(total_toks)
-    out.push_str("},\"tensorfold\":{\"engine\":\"qwen4-blood-spark\",\"draft_enabled\":")
+    out.push_str(",\"prompt_tokens_details\":{\"cached_tokens\":")
+    out.push_u64(g.spec_stats.prefix_cache_hits)
+    out.push_str("}},\"tensorfold\":{\"engine\":\"qwen4-blood-spark\",\"draft_enabled\":")
     out.push_str(if g.draft_enabled { "true" } else { "false" })
     out.push_str(",\"prefill_ms\":")
     push_f64(mut out, g.prefill_ms)
@@ -333,6 +504,22 @@ priv fn push_telemetry_fields(mut out: std.bytes.Bytes, g: GenerationOutcome) {
     out.push_str("}")
 }
 
+priv fn push_tool_call(mut out: std.bytes.Bytes, call: ToolCallOut, stream_index: Option<u64>) {
+    out.push_byte('{')
+    if stream_index is .Some(i) {
+        out.push_str("\"index\":")
+        out.push_u64(i)
+        out.push_byte(',')
+    }
+    out.push_str("\"id\":")
+    push_json_str(mut out, call.id)
+    out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+    push_json_str(mut out, call.name)
+    out.push_str(",\"arguments\":")
+    push_json_str(mut out, call.arguments)
+    out.push_str("}}")
+}
+
 pub fn format_chat_response_json(g: GenerationOutcome, return_token_ids: bool) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
     out.push_str("{\"id\":")
@@ -340,10 +527,22 @@ pub fn format_chat_response_json(g: GenerationOutcome, return_token_ids: bool) -
     out.push_str(",\"object\":\"chat.completion\",\"model\":")
     push_json_str(mut out, g.model)
     out.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
-    push_json_str(mut out, g.content)
+    if g.tool_calls.len() > 0u64 && g.content.is_empty() {
+        out.push_str("null")
+    } else {
+        push_json_str(mut out, g.content)
+    }
     if !g.reasoning_content.is_empty() {
         out.push_str(",\"reasoning_content\":")
         push_json_str(mut out, g.reasoning_content)
+    }
+    if g.tool_calls.len() > 0u64 {
+        out.push_str(",\"tool_calls\":[")
+        for i in 0u64..g.tool_calls.len() {
+            if i > 0u64 { out.push_byte(',') }
+            push_tool_call(mut out, g.tool_calls[i], .None)
+        }
+        out.push_byte(']')
     }
     out.push_str("},\"finish_reason\":")
     push_json_str(mut out, g.finish_reason)
@@ -357,32 +556,60 @@ pub fn format_chat_response_json(g: GenerationOutcome, return_token_ids: bool) -
     out.to_str() ?? "{}"
 }
 
-pub fn format_chat_sse_stream(g: GenerationOutcome, return_token_ids: bool) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(768u64)
-    // Chunk 1: role + optional reasoning_content delta
-    if !g.reasoning_content.is_empty() {
-        out.push_str("data: {\"id\":")
-        push_json_str(mut out, g.request_id)
-        out.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
-        push_json_str(mut out, g.model)
-        out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":")
-        push_json_str(mut out, g.reasoning_content)
+priv fn push_chunk_head(mut out: std.bytes.Bytes, is_chat: bool, request_id: str, model: str) {
+    out.push_str("data: {\"id\":")
+    push_json_str(mut out, request_id)
+    out.push_str(",\"object\":\"")
+    out.push_str(if is_chat { "chat.completion.chunk" } else { "text_completion" })
+    out.push_str("\",\"model\":")
+    push_json_str(mut out, model)
+    out.push_str(",\"choices\":[{\"index\":0,")
+}
+
+/// Encodes newly produced message parts as SSE chunks. `first` adds the assistant role to the
+/// first chat chunk of a reply.
+pub fn format_sse_events(events: [OutEvent], is_chat: bool, request_id: str, model: str, first: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(events.len() * 192u64)
+    for i in 0u64..events.len() {
+        push_chunk_head(mut out, is_chat, request_id, model)
+        if !is_chat {
+            out.push_str("\"text\":")
+            match events[i] {
+                .Reasoning { text } => push_json_str(mut out, text),
+                .Content { text } => push_json_str(mut out, text),
+                .ToolCall { .. } => out.push_str("\"\""),
+            }
+            out.push_str(",\"finish_reason\":null}]}\n\n")
+            continue
+        }
+        out.push_str("\"delta\":{")
+        if first && i == 0u64 { out.push_str("\"role\":\"assistant\",") }
+        match events[i] {
+            .Reasoning { text } => {
+                out.push_str("\"reasoning_content\":")
+                push_json_str(mut out, text)
+            }
+            .Content { text } => {
+                out.push_str("\"content\":")
+                push_json_str(mut out, text)
+            }
+            .ToolCall { index, call } => {
+                out.push_str("\"tool_calls\":[")
+                push_tool_call(mut out, call, .Some(index))
+                out.push_byte(']')
+            }
+        }
         out.push_str("},\"finish_reason\":null}]}\n\n")
     }
-    // Chunk 2: content delta
-    out.push_str("data: {\"id\":")
-    push_json_str(mut out, g.request_id)
-    out.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
-    push_json_str(mut out, g.model)
-    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":")
-    push_json_str(mut out, g.content)
-    out.push_str("},\"finish_reason\":null}]}\n\n")
-    // Chunk 3: final finish_reason + usage + telemetry (+ optional token_ids)
-    out.push_str("data: {\"id\":")
-    push_json_str(mut out, g.request_id)
-    out.push_str(",\"object\":\"chat.completion.chunk\",\"model\":")
-    push_json_str(mut out, g.model)
-    out.push_str(",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":")
+    out.to_str() ?? ""
+}
+
+/// Last SSE chunk (finish reason, usage, telemetry) and the `[DONE]` marker.
+pub fn format_sse_end(g: GenerationOutcome, is_chat: bool, return_token_ids: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(768u64)
+    push_chunk_head(mut out, is_chat, g.request_id, g.model)
+    out.push_str(if is_chat { "\"delta\":{}" } else { "\"text\":\"\"" })
+    out.push_str(",\"finish_reason\":")
     push_json_str(mut out, g.finish_reason)
     if return_token_ids {
         out.push_str(",\"token_ids\":")
@@ -392,6 +619,24 @@ pub fn format_chat_sse_stream(g: GenerationOutcome, return_token_ids: bool) -> s
     push_telemetry_fields(mut out, g)
     out.push_str("}\n\ndata: [DONE]\n\n")
     out.to_str() ?? ""
+}
+
+/// SSE error event for a reply that fails after streaming has begun.
+pub fn format_sse_error(message: str) -> str {
+    "data: ${format_error_json(message, "server_error")}\n\ndata: [DONE]\n\n"
+}
+
+/// A finished reply as one SSE body (used by the single-request server).
+pub fn format_sse_reply(g: GenerationOutcome, is_chat: bool, return_token_ids: bool) -> str {
+    let events: Vec<OutEvent> = []
+    if !g.reasoning_content.is_empty() { events.push(OutEvent.Reasoning { text: g.reasoning_content.clone() }) }
+    if !g.content.is_empty() { events.push(OutEvent.Content { text: g.content.clone() }) }
+    for i in 0u64..g.tool_calls.len() {
+        events.push(OutEvent.ToolCall { index: i, call: g.tool_calls[i].clone() })
+    }
+    let body: str = format_sse_events(events.view_of(), is_chat, g.request_id, g.model, true)
+    let tail: str = format_sse_end(g, is_chat, return_token_ids)
+    "${body}${tail}"
 }
 
 pub fn format_completion_response_json(g: GenerationOutcome, return_token_ids: bool) -> str {
@@ -412,31 +657,6 @@ pub fn format_completion_response_json(g: GenerationOutcome, return_token_ids: b
     push_telemetry_fields(mut out, g)
     out.push_str("}")
     out.to_str() ?? "{}"
-}
-
-pub fn format_completion_sse_stream(g: GenerationOutcome, return_token_ids: bool) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
-    out.push_str("data: {\"id\":")
-    push_json_str(mut out, g.request_id)
-    out.push_str(",\"object\":\"text_completion\",\"model\":")
-    push_json_str(mut out, g.model)
-    out.push_str(",\"choices\":[{\"index\":0,\"text\":")
-    push_json_str(mut out, g.content)
-    out.push_str(",\"finish_reason\":null}]}\n\n")
-    out.push_str("data: {\"id\":")
-    push_json_str(mut out, g.request_id)
-    out.push_str(",\"object\":\"text_completion\",\"model\":")
-    push_json_str(mut out, g.model)
-    out.push_str(",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":")
-    push_json_str(mut out, g.finish_reason)
-    if return_token_ids {
-        out.push_str(",\"token_ids\":")
-        push_u32_array(mut out, g.generated_tokens.view_of())
-    }
-    out.push_str("}]")
-    push_telemetry_fields(mut out, g)
-    out.push_str("}\n\ndata: [DONE]\n\n")
-    out.to_str() ?? ""
 }
 
 pub fn format_teacher_force_json(rows: [TeacherForceRow]) -> str {

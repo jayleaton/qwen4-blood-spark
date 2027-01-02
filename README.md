@@ -62,14 +62,30 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
+### API Features
+
+`/v1/chat/completions` and `/v1/completions` follow the OpenAI format:
+
+- **Streaming:** `"stream": true` sends tokens as they are generated. If the client disconnects, its request is cancelled.
+- **Tool calls:** `tools`, `tool_choice` (`auto`, `none`, `required`, or a named function), and tool history in `messages`. `required` and named functions turn thinking off for that reply.
+- **Sampling:** `temperature`, `top_p`, `top_k`, and `seed`. The default is greedy (`temperature` 0). The same seed gives the same text, with or without drafting.
+- **JSON:** `response_format` of `json_object` or `json_schema` keeps the reply well-formed JSON, unless `max_tokens` cuts it short. A short instruction (with the schema, if any) is added to the system text. The schema itself is not enforced.
+- **Other fields:** `stop`, and message `content` as a string or a list of text parts. Without `max_tokens`, a chat reply may use the rest of the 131,072-token context.
+- **Prompt reuse:** up to 16 prompts stay in GPU memory, so a follow-up turn only runs its new tokens. A long shared start (1,024+ tokens, such as a system prompt or document) is saved when a second prompt repeats it, and reused from the third on. See `usage.prompt_tokens_details.cached_tokens`.
+- **API key:** set `QWEN4_API_KEY` before `./run.sh start` to require `Authorization: Bearer <key>` on everything but `/health`.
+
+All running requests share 131,072 tokens of KV memory. New requests wait for room, and if running replies outgrow it together, the newest one ends early with `finish_reason` `"length"`.
+
+Not supported: image, audio, or video input, `n`, `logprobs`, frequency and presence penalties, `/v1/responses`, and `/v1/embeddings`.
+
 ## Architecture
 
 - **`pkg/cuda_ffi`** — Zero-overhead CUDA Driver API (`libcuda.so.1`) + kernel ABI bridge (`cuda_shim.c`, companion `q4_glue.cu`), linear RAII device buffers/streams/graphs, and effect-typed `Cuda` service (`Live` / `Mock`).
 - **`pkg/weights`** — Zero-copy `mmap` safetensors loader, resident PLE 3-gram embedding table prewarm, and load-time MXFP8/EXL3 weight upload.
 - **`pkg/model`** — Full 40-layer Qwen4 hybrid engine: 30 GDN (Gated DeltaNet, `C=32` 1-wave WY prefill + native FP16 SSM decode + `ReplaySSM`) + 10 QSA sparse-attention layers, 81 Hyper-Connections, 256-expert top-8 EXL3 MoE + shared expert, certified 4-bit LM-head screen + exact 8-bit rescore, CUDA Graph capture/replay, and 5-layer DFlash2 drafter with 64K shortlist + Step-2 read-only chaining.
 - **`pkg/tokenizer`** — Pure-Blood BPE tokenizer + Qwen4 chat template.
-- **`pkg/spec`** — Option B continuous batching scheduler, greedy verification (`@budget(max_heap_allocs: 0)`), `VL3` adaptive draft width, and `LiveWindow`.
-- **`pkg/server`** — OpenAI-compatible HTTP server (`/health`, `/v1/models`, `/v1/chat/completions`, streaming & non-streaming).
+- **`pkg/spec`** — Option B continuous batching scheduler, greedy verification (`@budget(max_heap_allocs: 0)`), seeded sampling, JSON guide, `VL3` adaptive draft width, and `LiveWindow`.
+- **`pkg/server`** — OpenAI-compatible HTTP server (`/health`, `/v1/models`, `/v1/chat/completions`, streaming & non-streaming), tool-call parsing, and token choice.
 - **`pkg/app`** — CLI entrypoint (`inspect-checkpoint`, `bench-decode`, `kl-eval`, `serve`).
 - **`kernels/`** — Hand-tuned `sm_121a` CUDA kernel library (`libq4_kernels.so`, ABI v1, 50 exported C entry points).
 - **`bench/`** — Paired ABBA Wave-8 benchmark harness (`abba_bench.py`), 24/24 exact SHA-256 parity verifier (`parity_check.py`), and harness unit tests (`test_harness.py`).

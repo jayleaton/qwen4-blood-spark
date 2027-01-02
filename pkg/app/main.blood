@@ -429,6 +429,9 @@ priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
 
 priv fn parse_serve_options() -> ServeOptions needs { std.sys.Env } {
     let opts = ServeOptions.default()
+    if std.sys.Env.var("QWEN4_API_KEY") is .Some(key) {
+        if !key.is_empty() { opts.api_key = .Some(key) }
+    }
     let i: u64 = 1u64
     loop {
         let .Some(arg) = std.sys.Env.arg(i) else { break }
@@ -471,6 +474,9 @@ priv fn parse_serve_options() -> ServeOptions needs { std.sys.Env } {
             if std.sys.Env.arg(i + 1u64) is .Some(v) {
                 opts.port = parse_u32_or(v, 8000u32).to_u16()
             }
+            i += 2u64
+        } else if arg == "--api-key" {
+            opts.api_key = std.sys.Env.arg(i + 1u64)
             i += 2u64
         } else if arg == "--max-requests" {
             if std.sys.Env.arg(i + 1u64) is .Some(v) {
@@ -541,7 +547,7 @@ pub fn dispatch_cli() -> u8 needs { cuda_ffi.Cuda, std.sys.Env, std.sys.Fs, std.
     print_line("  probe [kernels_so]")
     print_line("  bench-decode <model_dir> <kernels_so> [steps]")
     print_line("  kl-eval <model_dir> <kernels_so> <ref_safetensors>")
-    print_line("  serve [--mock] [--model <dir>] [--kernels <so>] [--drafter <dir>] [--drafter-bits 0|4|8] [--host 127.0.0.1] [--port 8000] [--max-requests N]")
+    print_line("  serve [--mock] [--model <dir>] [--kernels <so>] [--drafter <dir>] [--drafter-bits 0|4|8] [--host 127.0.0.1] [--port 8000] [--api-key KEY] [--max-requests N]")
     0u8
 }
 

@@ -27,6 +27,8 @@ pub struct KvTierConfig {
     pub max_seq_len: u32
     pub kv_fp8: bool
     pub spill_dir: Option<str>
+    /// Extra slots that hold saved prompt states for `PromptCache` (0 turns prompt reuse off).
+    pub snapshot_slots: u32 = 0u32
 }
 
 pub fn KvTierConfig.default() -> KvTierConfig {
@@ -37,6 +39,7 @@ pub fn KvTierConfig.default() -> KvTierConfig {
         max_seq_len: 131072u32,
         kv_fp8: false,
         spill_dir: .None,
+        snapshot_slots: 16u32,
     }
 }
 
@@ -48,6 +51,7 @@ pub fn KvTierConfig.compact_test() -> KvTierConfig {
         max_seq_len: 512u32,
         kv_fp8: false,
         spill_dir: .None,
+        snapshot_slots: 3u32,
     }
 }
 
@@ -101,8 +105,8 @@ pub fn PagedKvPool.alloc(model_config: weights.Qwen4Config, tier: KvTierConfig) 
         total_vram += layer_bytes * 2u64
     }
 
-    // Reserve 1 extra internal slot (`tier.max_slots`) for the exact GPU prompt snapshot cache.
-    let total_slots = tier.max_slots + 1u32
+    // Slots `max_slots..` hold saved prompt states (see `PromptCache`).
+    let total_slots = tier.max_slots + tier.snapshot_slots
     let max_pages_per_slot = (tier.max_seq_len + tier.page_size - 1u32) / tier.page_size
     let dev_page_tables: Vec<cuda_ffi.DevPtr> = Vec.with_capacity<cuda_ffi.DevPtr>(total_slots.to_u64())
     let slot_pages: Vec<Vec<PageEntry>> = Vec.with_capacity<Vec<PageEntry>>(total_slots.to_u64())
@@ -344,6 +348,8 @@ pub fn PagedKvPool.free_all(move pool: PagedKvPool) -> () needs { cuda_ffi.Cuda 
 pub struct GdnStatePool {
     pub num_gdn_layers: u32
     pub max_slots: u32
+    /// Slots below this one can verify drafts; the rest only store state.
+    pub snap_slots: u32
     pub ssm_bytes_per_layer: u64
     pub conv_bytes_per_layer: u64
     pub ple_conv_bytes_per_slot: u64
@@ -356,7 +362,9 @@ pub struct GdnStatePool {
     pub total_vram_bytes: u64
 }
 
-pub fn GdnStatePool.alloc(model_config: weights.Qwen4Config, max_slots: u32) -> GdnStatePool needs { cuda_ffi.Cuda } fails { Error } {
+/// `store_slots` more slots get live state only (no verify snapshot), for saved prompts.
+pub fn GdnStatePool.alloc(model_config: weights.Qwen4Config, verify_slots: u32, store_slots: u32) -> GdnStatePool needs { cuda_ffi.Cuda } fails { Error } {
+    let max_slots = verify_slots + store_slots
     let num_gdn = model_config.gdn_layer_count()
     let nv = model_config.linear_num_value_heads.to_u64()
     let dv = model_config.linear_value_head_dim.to_u64()
@@ -375,16 +383,21 @@ pub fn GdnStatePool.alloc(model_config: weights.Qwen4Config, max_slots: u32) -> 
     let conv_total = max_slots.to_u64() * num_gdn.to_u64() * conv_per_layer
     let ple_total = max_slots.to_u64() * ple_conv_per_slot
 
+    let ssm_snap_total = verify_slots.to_u64() * num_gdn.to_u64() * ssm_per_layer
+    let conv_snap_total = verify_slots.to_u64() * num_gdn.to_u64() * conv_per_layer
+    let ple_snap_total = verify_slots.to_u64() * ple_conv_per_slot
+
     let ssm_live = try { cuda_ffi.Cuda.mem_alloc(ssm_total)? } catch { e => fail from_cuda(move e) }
-    let ssm_snap = try { cuda_ffi.Cuda.mem_alloc(ssm_total)? } catch { e => fail from_cuda(move e) }
+    let ssm_snap = try { cuda_ffi.Cuda.mem_alloc(ssm_snap_total)? } catch { e => fail from_cuda(move e) }
     let conv_live = try { cuda_ffi.Cuda.mem_alloc(conv_total)? } catch { e => fail from_cuda(move e) }
-    let conv_snap = try { cuda_ffi.Cuda.mem_alloc(conv_total)? } catch { e => fail from_cuda(move e) }
+    let conv_snap = try { cuda_ffi.Cuda.mem_alloc(conv_snap_total)? } catch { e => fail from_cuda(move e) }
     let ple_conv = try { cuda_ffi.Cuda.mem_alloc(ple_total)? } catch { e => fail from_cuda(move e) }
-    let ple_conv_snap = try { cuda_ffi.Cuda.mem_alloc(ple_total)? } catch { e => fail from_cuda(move e) }
+    let ple_conv_snap = try { cuda_ffi.Cuda.mem_alloc(ple_snap_total)? } catch { e => fail from_cuda(move e) }
 
     GdnStatePool {
         num_gdn_layers: num_gdn,
         max_slots,
+        snap_slots: verify_slots,
         ssm_bytes_per_layer: ssm_per_layer,
         conv_bytes_per_layer: conv_per_layer,
         ple_conv_bytes_per_slot: ple_conv_per_slot,
@@ -394,7 +407,7 @@ pub fn GdnStatePool.alloc(model_config: weights.Qwen4Config, max_slots: u32) -> 
         conv_snap,
         ple_conv,
         ple_conv_snap,
-        total_vram_bytes: ssm_total * 2u64 + conv_total * 2u64 + ple_total * 2u64,
+        total_vram_bytes: ssm_total + ssm_snap_total + conv_total + conv_snap_total + ple_total + ple_snap_total,
     }
 }
 
@@ -440,7 +453,7 @@ pub fn GdnStatePool.reset_slot(pool: GdnStatePool, slot: u32, stream: cuda_ffi.S
 
 /// Captures a ReplaySSM snapshot of `slot`'s 30-layer GDN state before speculative verification.
 pub fn GdnStatePool.snapshot_slot(pool: GdnStatePool, slot: u32, stream: cuda_ffi.StreamHandle) -> () needs { cuda_ffi.Cuda } fails { Error } {
-    if slot >= pool.max_slots { fail Error.InvalidSlot { slot } }
+    if slot >= pool.snap_slots { fail Error.InvalidSlot { slot } }
     let ssm_slot_bytes = pool.num_gdn_layers.to_u64() * pool.ssm_bytes_per_layer
     let conv_slot_bytes = pool.num_gdn_layers.to_u64() * pool.conv_bytes_per_layer
     let ssm_off = slot.to_u64() * ssm_slot_bytes
@@ -457,7 +470,7 @@ pub fn GdnStatePool.snapshot_slot(pool: GdnStatePool, slot: u32, stream: cuda_ff
 
 /// Commits the verified ReplaySSM boundary state (`ssm_snap -> ssm_live`).
 pub fn GdnStatePool.commit_slot(pool: GdnStatePool, slot: u32, stream: cuda_ffi.StreamHandle) -> () needs { cuda_ffi.Cuda } fails { Error } {
-    if slot >= pool.max_slots { fail Error.InvalidSlot { slot } }
+    if slot >= pool.snap_slots { fail Error.InvalidSlot { slot } }
     let ssm_slot_bytes = pool.num_gdn_layers.to_u64() * pool.ssm_bytes_per_layer
     let ssm_off = slot.to_u64() * ssm_slot_bytes
     try {
@@ -469,7 +482,7 @@ pub fn GdnStatePool.commit_slot(pool: GdnStatePool, slot: u32, stream: cuda_ffi.
 
 /// Restores `slot`'s pre-verify GDN + PLE conv state snapshot on full rollback.
 pub fn GdnStatePool.rollback_slot(pool: GdnStatePool, slot: u32, stream: cuda_ffi.StreamHandle) -> () needs { cuda_ffi.Cuda } fails { Error } {
-    if slot >= pool.max_slots { fail Error.InvalidSlot { slot } }
+    if slot >= pool.snap_slots { fail Error.InvalidSlot { slot } }
     let ssm_slot_bytes = pool.num_gdn_layers.to_u64() * pool.ssm_bytes_per_layer
     let conv_slot_bytes = pool.num_gdn_layers.to_u64() * pool.conv_bytes_per_layer
     let ssm_off = slot.to_u64() * ssm_slot_bytes

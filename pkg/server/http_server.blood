@@ -64,7 +64,7 @@ pub fn serve_one(listener: std.os.Fd) -> () needs { std.sys.Net, InferenceEngine
         let req: HttpRequest = parse_http_request(raw.view_of())?
         handle_request(req)
     } catch {
-        Error.BadRequest | Error.JsonError | Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure => HttpResponse {
+        Error.BadRequest | Error.JsonError | Error.NotFound | Error.MethodNotAllowed | Error.EngineFailure | Error.IoFailure | Error.UnsupportedContent => HttpResponse {
             status: 400u16,
             content_type: "application/json",
             body: format_error_json("Malformed HTTP request", "invalid_request_error"),

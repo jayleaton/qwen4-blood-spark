@@ -1,0 +1,173 @@
+/// Seeded token sampling from full-vocabulary logits (temperature, top-k, top-p).
+///
+/// Each position's random number depends only on `(seed, position)`. The target model's sample is
+/// what gets emitted whether or not a draft guessed it, so drafting changes speed, never the text.
+namespace spec
+
+/// Tokens whose probability is below `exp(-SAMPLE_CUT)` of the best token's are ignored. All of them
+/// together hold less than 0.0002% of the probability.
+priv const SAMPLE_CUT: f64 = 26.0
+priv const SAMPLE_BUCKETS: u64 = 1024u64
+
+@derive(Copy)
+pub struct Candidate {
+    pub id: u32,
+    pub logit: f64,
+}
+
+priv fn sort_candidates(mut xs: Vec<Candidate>) {
+    xs.sort_unstable_by { (a: Candidate, b: Candidate) -> std.Ordering =>
+        if a.logit > b.logit { .Less }
+        else if a.logit < b.logit { .Greater }
+        else { a.id.cmp(b.id) }
+    }
+}
+
+priv fn logit_at(logits: [u8], i: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(logits, i * 4u64))
+}
+
+/// Index of the largest logit (`logits` holds little-endian `f32`s); ties go to the lowest ID.
+pub fn argmax_logits(logits: [u8]) -> u32 {
+    let n: u64 = logits.len() / 4u64
+    let best: u64 = 0u64
+    let best_v: f32 = std.f32.from_bits(0xFF80_0000u32)
+    for i in 0u64..n {
+        let v: f32 = logit_at(logits, i)
+        if v > best_v {
+            best_v = v
+            best = i
+        }
+    }
+    best.to_u32()
+}
+
+/// Draws from `cands` (sorted, best first) after top-k and then top-p.
+pub fn sample_candidates(cands: [Candidate], params: SamplingParams, u: f64) -> u32 {
+    if cands.len() == 0u64 { return 0u32 }
+    if params.temperature <= 0.0 { return cands[0].id }
+    let n: u64 = if params.top_k > 0u32 && params.top_k.to_u64() < cands.len() { params.top_k.to_u64() } else { cands.len() }
+    let best: f64 = cands[0].logit
+    let probs: Vec<f64> = Vec.with_capacity<f64>(n)
+    let total: f64 = 0.0
+    for i in 0u64..n {
+        let p: f64 = std.f64.exp((cands[i].logit - best) / params.temperature)
+        probs.push(p)
+        total += p
+    }
+    let kept: u64 = n
+    if params.top_p < 1.0 {
+        let want: f64 = params.top_p * total
+        let acc: f64 = 0.0
+        for i in 0u64..n {
+            acc += probs[i]
+            if acc >= want {
+                kept = i + 1u64
+                break
+            }
+        }
+        total = acc
+    }
+    let target: f64 = u * total
+    let acc: f64 = 0.0
+    for i in 0u64..kept {
+        acc += probs[i]
+        if target < acc { return cands[i].id }
+    }
+    cands[kept - 1u64].id
+}
+
+/// Samples one token ID from a full row of logits; `u` is uniform in `[0, 1)`.
+pub fn sample_logits(logits: [u8], params: SamplingParams, u: f64) -> u32 {
+    let n: u64 = logits.len() / 4u64
+    let best_id: u32 = argmax_logits(logits)
+    if params.temperature <= 0.0 || params.top_k == 1u32 { return best_id }
+    let best: f64 = logit_at(logits, best_id.to_u64()).to_f64()
+    let floor: f32 = (best - SAMPLE_CUT * params.temperature).to_f32()
+    let top_k: u64 = params.top_k.to_u64()
+    let plain: bool = top_k == 0u64 && params.top_p >= 1.0
+
+    // Probability mass and token count by distance below the best logit. This finds how deep top-k
+    // and top-p can reach without sorting the whole vocabulary.
+    let mass: [f64; 1024] = [0.0; 1024]
+    let count: [u64; 1024] = [0u64; 1024]
+    let scale: f64 = SAMPLE_BUCKETS.to_f64() / SAMPLE_CUT
+    let total: f64 = 0.0
+    for i in 0u64..n {
+        let v: f32 = logit_at(logits, i)
+        if v >= floor {
+            let d: f64 = (best - v.to_f64()) / params.temperature
+            let p: f64 = std.f64.exp(-d)
+            total += p
+            let b: u64 = (d * scale).to_u64()
+            let bi: u64 = if b < SAMPLE_BUCKETS { b } else { SAMPLE_BUCKETS - 1u64 }
+            mass[bi] += p
+            count[bi] += 1u64
+        }
+    }
+    if plain {
+        let target: f64 = u * total
+        let acc: f64 = 0.0
+        for i in 0u64..n {
+            let v: f32 = logit_at(logits, i)
+            if v >= floor {
+                acc += std.f64.exp((v.to_f64() - best) / params.temperature)
+                if target < acc { return i.to_u32() }
+            }
+        }
+        return best_id
+    }
+
+    // With top-k, top-p applies to the kept tokens only, which needs less mass than this bound.
+    let want: f64 = if params.top_p < 1.0 { params.top_p * total } else { total * 2.0 }
+    let last: u64 = SAMPLE_BUCKETS - 1u64
+    let acc_m: f64 = 0.0
+    let acc_n: u64 = 0u64
+    for b in 0u64..SAMPLE_BUCKETS {
+        acc_m += mass[b]
+        acc_n += count[b]
+        if acc_m >= want || (top_k > 0u64 && acc_n >= top_k) {
+            last = b
+            break
+        }
+    }
+    // One extra bucket absorbs rounding at the edge.
+    let reach: f64 = (last + 2u64).to_f64() / scale * params.temperature
+    let low: f32 = (best - reach).to_f32()
+    let cands: Vec<Candidate> = Vec.with_capacity<Candidate>(acc_n + 64u64)
+    for i in 0u64..n {
+        let v: f32 = logit_at(logits, i)
+        if v >= low && v >= floor { cands.push(Candidate { id: i.to_u32(), logit: v.to_f64() }) }
+    }
+    sort_candidates(mut cands)
+    if params.top_p < 1.0 && top_k == 0u64 {
+        // `sample_candidates` measures top-p against the listed tokens; rescale to the whole row.
+        let listed: f64 = 0.0
+        for i in 0u64..cands.len() { listed += std.f64.exp((cands[i].logit - best) / params.temperature) }
+        let p2: f64 = params.top_p * total / listed
+        return sample_candidates(cands.view_of(), SamplingParams { top_p: if p2 < 1.0 { p2 } else { 1.0 }, ..params }, u)
+    }
+    sample_candidates(cands.view_of(), params, u)
+}
+
+/// The `k` largest logits, best first.
+pub fn top_candidates(logits: [u8], k: u64) -> Vec<Candidate> {
+    let n: u64 = logits.len() / 4u64
+    let best: f64 = logit_at(logits, argmax_logits(logits).to_u64()).to_f64()
+    // Widen the window below the best logit until it holds enough tokens.
+    let reach: f64 = 8.0
+    let cands: Vec<Candidate> = []
+    loop {
+        cands.clear()
+        let low: f32 = (best - reach).to_f32()
+        for i in 0u64..n {
+            let v: f32 = logit_at(logits, i)
+            if v >= low { cands.push(Candidate { id: i.to_u32(), logit: v.to_f64() }) }
+        }
+        if cands.len() >= k || cands.len() >= n || reach > 1.0e6 { break }
+        reach = reach * 2.0
+    }
+    sort_candidates(mut cands)
+    if cands.len() > k { cands.truncate(k) }
+    cands
+}

@@ -1,0 +1,251 @@
+/// Byte-level JSON recognizer used to keep `response_format` replies well-formed. It is small and
+/// `Copy`, so each candidate token is tried on a copy and the copy is kept only if the token fits.
+namespace spec
+
+/// Deepest nesting a guided reply may use (one bit of `JsonGuide.stack` per level).
+pub const JSON_GUIDE_MAX_DEPTH: u32 = 60u32
+/// Longest run of blanks allowed between JSON tokens (enough for indented output), so a reply can't
+/// drift into endless spaces.
+pub const JSON_GUIDE_MAX_BLANKS: u32 = 64u32
+
+@derive(Copy, std.Eq, std.Show)
+pub enum JsonMode {
+    Off,
+    /// The reply is one JSON object.
+    Object,
+    /// The reply is one JSON value of any kind.
+    Any,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum JsonState {
+    Value,
+    ValueOrClose,
+    KeyOrClose,
+    Key,
+    Colon,
+    CommaOrClose,
+    Str,
+    Escape,
+    Hex,
+    Minus,
+    Zero,
+    Int,
+    Dot,
+    Frac,
+    Exp,
+    ExpSign,
+    ExpInt,
+    Literal,
+    Done,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct JsonGuide {
+    priv state: JsonState,
+    /// Bit `i` is set when nesting level `i` is an object.
+    priv stack: u64,
+    priv depth: u32,
+    /// The open string is an object key.
+    priv is_key: bool,
+    priv object_only: bool,
+    /// Bytes still due: `\u` hex digits, UTF-8 continuation bytes, or literal letters.
+    priv due: u32,
+    priv literal: u32,
+    priv blanks: u32,
+    /// The current run of blanks already has a line break.
+    priv new_line: bool,
+}
+
+pub fn JsonGuide.new(object_only: bool) -> JsonGuide {
+    JsonGuide {
+        state: .Value,
+        stack: 0u64,
+        depth: 0u32,
+        is_key: false,
+        object_only,
+        due: 0u32,
+        literal: 0u32,
+        blanks: 0u32,
+        new_line: false,
+    }
+}
+
+/// The value is complete, so the reply may (and must) end here.
+pub fn JsonGuide.is_done(g: JsonGuide) -> bool {
+    match g.state {
+        .Done => true,
+        .Zero | .Int | .Frac | .ExpInt => g.depth == 0u32,
+        _ => false,
+    }
+}
+
+/// Nothing of the value has been written yet.
+pub fn JsonGuide.at_start(g: JsonGuide) -> bool {
+    g.depth == 0u32 && g.state == .Value
+}
+
+priv fn JsonGuide.in_object(g: JsonGuide) -> bool {
+    g.depth > 0u32 && ((g.stack >> (g.depth - 1u32).to_u64()) & 1u64) == 1u64
+}
+
+priv fn JsonGuide.after_value(mut g: JsonGuide) {
+    g.state = if g.depth == 0u32 { .Done } else { .CommaOrClose }
+}
+
+priv fn JsonGuide.open(mut g: JsonGuide, object: bool) -> bool {
+    if g.depth >= JSON_GUIDE_MAX_DEPTH { return false }
+    let bit: u64 = 1u64 << g.depth.to_u64()
+    g.stack = if object { g.stack | bit } else { g.stack & (bit ^ 0xFFFF_FFFF_FFFF_FFFFu64) }
+    g.depth += 1u32
+    g.state = if object { .KeyOrClose } else { .ValueOrClose }
+    true
+}
+
+priv fn JsonGuide.close(mut g: JsonGuide, object: bool) -> bool {
+    if g.depth == 0u32 || g.in_object() != object { return false }
+    g.depth -= 1u32
+    g.after_value()
+    true
+}
+
+priv fn JsonGuide.begin_str(mut g: JsonGuide, is_key: bool) -> bool {
+    g.state = .Str
+    g.is_key = is_key
+    g.due = 0u32
+    true
+}
+
+priv fn JsonGuide.begin_value(mut g: JsonGuide, b: u8) -> bool {
+    if b == '{' { return g.open(true) }
+    if g.object_only && g.depth == 0u32 { return false }
+    if b == '[' { return g.open(false) }
+    if b == '"' { return g.begin_str(false) }
+    if b == '-' { g.state = .Minus; return true }
+    if b == '0' { g.state = .Zero; return true }
+    if b >= '1' && b <= '9' { g.state = .Int; return true }
+    // Remaining letters, last one in the top byte: "rue", "alse", "ull".
+    if b == 't' { g.literal = 0x0065_7572u32; g.due = 3u32; g.state = .Literal; return true }
+    if b == 'f' { g.literal = 0x6573_6C61u32; g.due = 4u32; g.state = .Literal; return true }
+    if b == 'n' { g.literal = 0x006C_6C75u32; g.due = 3u32; g.state = .Literal; return true }
+    false
+}
+
+priv fn JsonGuide.string_byte(mut g: JsonGuide, b: u8) -> bool {
+    if g.due > 0u32 {
+        if b < 0x80u8 || b > 0xBFu8 { return false }
+        g.due -= 1u32
+        return true
+    }
+    if b == '"' {
+        if g.is_key { g.state = .Colon } else { g.after_value() }
+        return true
+    }
+    if b == 92u8 { g.state = .Escape; return true }
+    if b < 0x20u8 { return false }
+    if b < 0x80u8 { return true }
+    if b >= 0xC2u8 && b <= 0xDFu8 { g.due = 1u32; return true }
+    if b >= 0xE0u8 && b <= 0xEFu8 { g.due = 2u32; return true }
+    if b >= 0xF0u8 && b <= 0xF4u8 { g.due = 3u32; return true }
+    false
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Advances by one byte; `false` means the byte can't continue a well-formed value.
+pub fn JsonGuide.push_byte(mut g: JsonGuide, b: u8) -> bool {
+    match g.state {
+        .Str => return g.string_byte(b),
+        .Escape => {
+            if b == 'u' { g.state = .Hex; g.due = 4u32; return true }
+            if b == '"' || b == 92u8 || b == '/' || b == 'b' || b == 'f' || b == 'n' || b == 'r' || b == 't' {
+                g.state = .Str
+                return true
+            }
+            return false
+        }
+        .Hex => {
+            if !(is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+            g.due -= 1u32
+            if g.due == 0u32 { g.state = .Str }
+            return true
+        }
+        .Literal => {
+            if b.to_u32() != (g.literal & 255u32) { return false }
+            g.literal = g.literal >> 8u32
+            g.due -= 1u32
+            if g.due == 0u32 { g.after_value() }
+            return true
+        }
+        .Minus => {
+            if b == '0' { g.state = .Zero; return true }
+            if is_digit(b) { g.state = .Int; return true }
+            return false
+        }
+        .Dot => {
+            if is_digit(b) { g.state = .Frac; return true }
+            return false
+        }
+        .Exp => {
+            if b == '+' || b == '-' { g.state = .ExpSign; return true }
+            if is_digit(b) { g.state = .ExpInt; return true }
+            return false
+        }
+        .ExpSign => {
+            if is_digit(b) { g.state = .ExpInt; return true }
+            return false
+        }
+        .Zero | .Int | .Frac | .ExpInt => {
+            if is_digit(b) && g.state != .Zero { return true }
+            if b == '.' && (g.state == .Zero || g.state == .Int) { g.state = .Dot; return true }
+            if (b == 'e' || b == 'E') && g.state != .ExpInt { g.state = .Exp; return true }
+            // The number ended; `b` belongs to whatever follows it.
+            g.after_value()
+        }
+        _ => {}
+    }
+
+    if b == ' ' || b == 10u8 || b == 13u8 || b == 9u8 {
+        // No blanks before the value and no empty lines: a model that would rather write prose
+        // otherwise stalls there.
+        if g.at_start() { return false }
+        if b == 10u8 {
+            if g.new_line { return false }
+            g.new_line = true
+        }
+        g.blanks += 1u32
+        return g.blanks <= JSON_GUIDE_MAX_BLANKS
+    }
+    g.blanks = 0u32
+    g.new_line = false
+    match g.state {
+        .Value => g.begin_value(b),
+        .ValueOrClose => if b == ']' { g.close(false) } else { g.begin_value(b) },
+        .KeyOrClose => if b == '}' { g.close(true) } else { b == '"' && g.begin_str(true) },
+        .Key => b == '"' && g.begin_str(true),
+        .Colon => {
+            if b != ':' { return false }
+            g.state = .Value
+            true
+        }
+        .CommaOrClose => {
+            if b == '}' { return g.close(true) }
+            if b == ']' { return g.close(false) }
+            if b != ',' { return false }
+            g.state = if g.in_object() { .Key } else { .Value }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Advances by a whole token's bytes, leaving `g` unchanged when they don't fit.
+pub fn JsonGuide.push_bytes(mut g: JsonGuide, bytes: [u8]) -> bool {
+    if bytes.len() == 0u64 { return false }
+    let t: JsonGuide = g
+    for i in 0u64..bytes.len() {
+        if !t.push_byte(bytes[i]) { return false }
+    }
+    g = t
+    true
+}
