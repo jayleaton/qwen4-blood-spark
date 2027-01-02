@@ -171,7 +171,7 @@ priv layer LiveTargetAndDrafter(
 ): spec.TargetModel, spec.DrafterModel needs { cuda_ffi.Cuda, std.sys.Stdio } {
     fn begin_prompt(slot_id: u32, prompt: [u32], params: spec.SamplingParams) -> spec.PromptHit fails { spec.Error } {
         let res = std.sync.Shared.with_mutex<EngineBundle, Result<spec.PromptHit, model.Error>>(bundle, |mut b: EngineBundle| -> Result<spec.PromptHit, model.Error> {
-            let found = match (try b.cache.begin(mut b.engine, mut b.drafter, slot_id, prompt)) {
+            let found = match (try b.cache.begin(mut b.engine, mut b.drafter, slot_id, prompt, params.draft_enabled)) {
                 .Ok(m) => m,
                 .Err(e) => return Result.Err(move e),
             }
@@ -761,7 +761,7 @@ priv fn ClientConn.deliver(
     model_name: str,
     slot: spec.RequestSlot,
 ) -> bool needs { cuda_ffi.Cuda } {
-    let .Some(asm) = conn.reply.clone() else { return true }
+    let .Some(asm) = std.mem.replace(mut conn.reply, .None) else { return true }
     let events: Vec<server.OutEvent> = []
     while conn.fed < slot.generated.len() && !asm.stopped {
         asm.push_token(tok, slot.generated[conn.fed], mut events)
@@ -792,6 +792,26 @@ priv fn ClientConn.deliver(
     if !over && reachable { return false }
     let _ = (try cuda_ffi.Cuda.net_close(conn.fd)).ok()
     conn.state = .Closed
+    true
+}
+
+/// Passes on `conn`'s new tokens and, once its request is over, frees its slot and KV pages.
+/// Returns true if the request is over.
+priv fn ClientConn.settle(
+    mut conn: ClientConn,
+    mut sched: spec.Scheduler,
+    tok: tokenizer.Tokenizer,
+    model_name: str,
+) -> bool needs { cuda_ffi.Cuda, spec.TargetModel } {
+    let sidx: u64 = conn.slot_id.to_u64()
+    if !conn.client_left() {
+        if !conn.deliver(tok, model_name, sched.slots[sidx]) { return false }
+    } else {
+        let _ = (try cuda_ffi.Cuda.net_close(conn.fd)).ok()
+        conn.state = .Closed
+    }
+    if sched.slots[sidx].state != .Finished { let _ = (try sched.cancel_slot(conn.slot_id)).ok() }
+    let _ = (try sched.reclaim_slot(conn.slot_id)).ok()
     true
 }
 
@@ -1028,10 +1048,16 @@ priv fn run_serve_batched(
 
             // 6. Execute one continuous-batching GPU scheduler step
             // Replies can outgrow the shared KV memory together: end the newest one early, as if it
-            // had reached `max_tokens`, so the others can go on.
+            // had reached `max_tokens`, so the others can go on. Its pages must be free before the next step.
             while sched.active_count() > 1u64 && sched.live_tokens() > kv_tokens {
                 let .Some(newest) = sched.newest_slot() else { break }
                 sched.finish_early(newest)
+                for i in 0u64..conns.len() {
+                    if conns[i].state == .Running && conns[i].slot_id == newest {
+                        if conns[i].settle(mut sched, tok, model_name) { served += 1u64 }
+                        break
+                    }
+                }
             }
             let act: u64 = sched.active_count()
             prev_active = act
@@ -1059,15 +1085,7 @@ priv fn run_serve_batched(
                             } else if was_decoding[sidx] {
                                 conns[i].decode_ns += dt_ns
                             }
-                            if !conns[i].client_left() {
-                                if !conns[i].deliver(tok, model_name, sched.slots[sidx]) { continue }
-                            } else {
-                                let _ = (try cuda_ffi.Cuda.net_close(conns[i].fd)).ok()
-                                conns[i].state = .Closed
-                            }
-                            if sched.slots[sidx].state != .Finished { let _ = (try sched.cancel_slot(conns[i].slot_id)).ok() }
-                            let _ = (try sched.reclaim_slot(conns[i].slot_id)).ok()
-                            served += 1u64
+                            if conns[i].settle(mut sched, tok, model_name) { served += 1u64 }
                         }
                     }
                     .Err(e) => {

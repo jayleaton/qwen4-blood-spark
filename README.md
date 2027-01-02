@@ -71,7 +71,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 - **Sampling:** `temperature`, `top_p`, `top_k`, and `seed`. The default is greedy (`temperature` 0). The same seed gives the same text, with or without drafting.
 - **JSON:** `response_format` of `json_object` or `json_schema` keeps the reply well-formed JSON, unless `max_tokens` cuts it short. A short instruction (with the schema, if any) is added to the system text. The schema itself is not enforced.
 - **Other fields:** `stop`, and message `content` as a string or a list of text parts. Without `max_tokens`, a chat reply may use the rest of the 131,072-token context.
-- **Prompt reuse:** up to 16 prompts stay in GPU memory, so a follow-up turn, the same document with another question, or a shared system prompt only runs its new tokens. See `usage.prompt_tokens_details.cached_tokens`.
+- **Prompt reuse:** up to 16 prompts stay in GPU memory, so a follow-up turn only runs its new tokens. A long shared start (1,024+ tokens, such as a system prompt or document) is saved when a second prompt repeats it, and reused from the third on. See `usage.prompt_tokens_details.cached_tokens`.
 - **API key:** set `QWEN4_API_KEY` before `./run.sh start` to require `Authorization: Bearer <key>` on everything but `/health`.
 
 All running requests share 131,072 tokens of KV memory. New requests wait for room, and if running replies outgrow it together, the newest one ends early with `finish_reason` `"length"`.

@@ -2,14 +2,10 @@
 ///
 /// The recurrent (GDN) layers keep one running state, so unlike a plain KV cache a prompt can only be
 /// resumed at a position whose state was saved. This cache saves that state at the end of every prompt
-/// (where the next turn of the same chat continues), shortly before the end of long prompts (so the same
-/// document with another question is a hit), and at the point where two prompts were seen to part
-/// (a shared system prompt or tool list).
+/// (where the next turn of the same chat continues), and at the point where two prompts were seen to part
+/// (a shared system prompt, tool list, or document). A first-seen prompt never pays for an extra pass.
 namespace model
 
-/// Prompts at least this long also get a save point `TAIL_TOKENS` before their end.
-priv const TAIL_SAVE_MIN_PROMPT: u64 = 4096u64
-priv const TAIL_TOKENS: u64 = 320u64
 /// A shared prefix must spare at least this many tokens to be worth an extra prefill pass.
 priv const MIN_BRANCH_GAIN: u64 = 1024u64
 /// Prompts in a batched prefill are saved only from this length, so bursts of short ones don't flush the cache.
@@ -21,6 +17,9 @@ pub struct PromptSnapshot {
     pub ple_hist: [u32; 2]
     pub ring_begin: u32
     pub ring_end: u32
+    /// The drafter's context was saved too. Prompts run without drafting skip that work, and requests
+    /// that draft don't resume from them.
+    pub has_ring: bool
     /// Most likely next token.
     pub next_token: u32
     pub last_used: u64
@@ -39,6 +38,8 @@ pub struct PromptCache {
     /// Whole prompt announced for each engine slot, and where it parts from a prompt seen earlier (0: nowhere).
     pub prompts: Vec<Vec<u32>>
     pub branch_at: Vec<u64>
+    /// Whether each engine slot's request uses the drafter.
+    pub drafts: Vec<bool>
 }
 
 /// A cached prefix loaded by `PromptCache.begin`.
@@ -70,7 +71,7 @@ pub fn PromptCache.alloc(engine: Qwen4Engine, drafter: Dflash2Drafter) -> Prompt
     } else { cuda_ffi.DevPtr.null() }
     let entries: Vec<PromptSnapshot> = []
     for _ in 0u64..n {
-        entries.push(PromptSnapshot { tokens: [], ple_hist: [0u32; 2], ring_begin: 0u32, ring_end: 0u32, next_token: 0u32, last_used: 0u64 })
+        entries.push(PromptSnapshot { tokens: [], ple_hist: [0u32; 2], ring_begin: 0u32, ring_end: 0u32, has_ring: false, next_token: 0u32, last_used: 0u64 })
     }
     let prompts: Vec<Vec<u32>> = []
     for _ in 0u32..tier.max_slots { prompts.push([]) }
@@ -84,6 +85,7 @@ pub fn PromptCache.alloc(engine: Qwen4Engine, drafter: Dflash2Drafter) -> Prompt
         clock: 0u64,
         prompts,
         branch_at: Vec.filled(tier.max_slots.to_u64(), 0u64),
+        drafts: Vec.filled(tier.max_slots.to_u64(), true),
     }
 }
 
@@ -155,13 +157,15 @@ priv fn PromptCache.copy_rings(
     }
 }
 
-/// Registers `prompt` for `slot` and loads the longest saved prefix of it, if any.
+/// Registers `prompt` for `slot` and loads the longest saved prefix of it, if any. `draft` tells
+/// whether the request will use the drafter.
 pub fn PromptCache.begin(
     mut pc: PromptCache,
     mut engine: Qwen4Engine,
     mut drafter: Dflash2Drafter,
     slot: u32,
     prompt: [u32],
+    draft: bool,
 ) -> PromptMatch needs { cuda_ffi.Cuda } fails { Error } {
     if slot >= engine.config.kv_tier.max_slots || slot >= drafter.ring_slots && !drafter.mock_mode { fail Error.InvalidSlot { slot } }
     let si: u64 = slot.to_u64()
@@ -169,6 +173,7 @@ pub fn PromptCache.begin(
     for i in 0u64..prompt.len() { copy.push(prompt[i]) }
     pc.prompts[si] = move copy
     pc.branch_at[si] = 0u64
+    pc.drafts[si] = draft
 
     let hit: Option<u64> = .None
     let hit_len: u64 = 0u64
@@ -178,7 +183,7 @@ pub fn PromptCache.begin(
         if saved.len() == 0u64 { continue }
         let n: u64 = shared_len(saved, prompt)
         if n > widest { widest = n }
-        if n == saved.len() && n > hit_len {
+        if n == saved.len() && n > hit_len && (pc.entries[i].has_ring || !draft) {
             hit = .Some(i)
             hit_len = n
         }
@@ -187,7 +192,8 @@ pub fn PromptCache.begin(
     if branch >= hit_len + MIN_BRANCH_GAIN && branch < prompt.len() { pc.branch_at[si] = branch }
 
     let .Some(idx) = hit else {
-        engine.reset_slot(slot)?
+        // The prefill that follows clears the recurrent state itself.
+        engine.reset_slot_pages(slot)?
         if !drafter.mock_mode {
             drafter.ring_begin[si] = 0u32
             drafter.ring_end[si] = 0u32
@@ -200,7 +206,7 @@ pub fn PromptCache.begin(
     pc.make_room(mut engine, 2u64, .Some(idx))?
     engine.copy_slot_state(pc.first_slot + idx.to_u32(), slot, pc.entries[idx].ple_hist)?
     if !drafter.mock_mode {
-        pc.copy_rings(drafter, idx, slot, false, engine.stream)?
+        if pc.entries[idx].has_ring { pc.copy_rings(drafter, idx, slot, false, engine.stream)? }
         drafter.ring_begin[si] = pc.entries[idx].ring_begin
         drafter.ring_end[si] = pc.entries[idx].ring_end
     }
@@ -220,14 +226,18 @@ priv fn PromptCache.save(
 ) -> () needs { cuda_ffi.Cuda } fails { Error } {
     if pc.entries.is_empty() || len == 0u64 || len > pc.prompts[slot.to_u64()].len() { return }
     let si: u64 = slot.to_u64()
-    if !drafter.mock_mode { drafter.absorb_pending_taps(mut engine, slot)? }
+    if pc.drafts[si] && !drafter.mock_mode { drafter.absorb_pending_taps(mut engine, slot)? }
+    let has_ring: bool = if drafter.mock_mode { pc.drafts[si] } else { drafter.ring_end[si].to_u64() == len }
     pc.clock += 1u64
     let target: Option<u64> = .None
     for i in 0u64..pc.entries.len() {
         let saved: [u32] = pc.entries[i].tokens.view_of()
         if saved.len() == len && shared_len(saved, pc.prompts[si].view_of()) == len {
             pc.entries[i].last_used = pc.clock
-            return
+            if pc.entries[i].has_ring || !has_ring { return }
+            // Saved by a request that didn't draft: replace it with the complete state.
+            target = .Some(i)
+            break
         }
         if saved.len() == 0u64 && target.is_none() { target = .Some(i) }
     }
@@ -235,7 +245,8 @@ priv fn PromptCache.save(
     pc.evict(mut engine, idx)?
     if engine.kv_pool.free_pages.len() < 2u64 { return }
     engine.copy_slot_state(slot, pc.first_slot + idx.to_u32(), engine.ple_id_hist[si])?
-    if !drafter.mock_mode { pc.copy_rings(drafter, idx, slot, true, engine.stream)? }
+    let copy_ring: bool = has_ring && !drafter.mock_mode
+    if copy_ring { pc.copy_rings(drafter, idx, slot, true, engine.stream)? }
     try {
         cuda_ffi.Cuda.memcpy_dtod_async(pc.hidden_ptr(idx), engine.hidden_row_ptr(hidden_row), pc.hidden_bytes, engine.stream)?
     } catch {
@@ -246,8 +257,9 @@ priv fn PromptCache.save(
     pc.entries[idx] = PromptSnapshot {
         tokens: move tokens,
         ple_hist: engine.ple_id_hist[si],
-        ring_begin: if drafter.mock_mode { 0u32 } else { drafter.ring_begin[si] },
-        ring_end: if drafter.mock_mode { 0u32 } else { drafter.ring_end[si] },
+        ring_begin: if copy_ring { drafter.ring_begin[si] } else { 0u32 },
+        ring_end: if copy_ring { drafter.ring_end[si] } else { 0u32 },
+        has_ring,
         next_token,
         last_used: pc.clock,
     }
@@ -270,15 +282,11 @@ pub fn PromptCache.prefill(
     if tokens.is_empty() || end > total { fail Error.InvalidArgument { msg: "prefill piece outside the announced prompt" } }
     pc.make_room(mut engine, tokens.len() / engine.config.kv_tier.page_size.to_u64() + 2u64, .None)?
 
-    let tail_raw: u64 = if total >= TAIL_SAVE_MIN_PROMPT { total - TAIL_TOKENS } else { 0u64 }
-    let tail: u64 = tail_raw - tail_raw % 4u64
-    let tail_cut: u64 = if tail >= kv_offset + MIN_BRANCH_GAIN { tail } else { 0u64 }
     let branch: u64 = if pc.entries.is_empty() { 0u64 } else { pc.branch_at[si] }
     let pos: u64 = kv_offset
     let next: u32 = 0u32
     while pos < end {
         let stop: u64 = end
-        if !pc.entries.is_empty() && tail_cut > pos && tail_cut < stop { stop = tail_cut }
         if branch > pos && branch < stop { stop = branch }
         // Hidden states may still be waiting for the drafter in the buffer this pass overwrites.
         let owner: u32 = engine.prefill_taps_owner
@@ -288,7 +296,9 @@ pub fn PromptCache.prefill(
             drafter.absorb_pending_taps(mut engine, owner)?
         }
         next = engine.prefill_segment(slot, tokens[(pos - kv_offset)..(stop - kv_offset)], pos, total)?
-        if stop == total || stop == tail_cut || stop == branch {
+        // Without drafting nobody reads this pass's hidden states.
+        if !pc.drafts[si] { engine.tap_pending_count[si] = 0u32 }
+        if stop == total || stop == branch {
             pc.save(mut engine, mut drafter, slot, stop, next, 0u64)?
         }
         pos = stop
